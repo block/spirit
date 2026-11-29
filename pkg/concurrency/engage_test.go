@@ -551,7 +551,7 @@ func TestEngageReadSources(t *testing.T) {
 		threadsKept bool
 	}{
 		"no read sources":       {2, nil, vcpus(4), unbounded.ReadStart, unbounded.MaxReadThreads, "", false},
-		"source not aurora":     {2, []Source{{DB: sourceDB}}, vcpus(0), 2, 2, "capped by --threads", true},
+		"source not aurora":     {2, []Source{{DB: sourceDB}}, vcpus(0), 2, 2, "level=INFO msg=\"source is not Aurora, so its capacity is unknown; read threads are capped by --threads and cannot grow past it\"", true},
 		"programmatic zero":     {0, []Source{{DB: sourceDB}}, vcpus(0), flags.DefaultThreads, flags.DefaultThreads, "capped by --threads", true},
 		"probe failed":          {2, []Source{{DB: sourceDB}}, func(context.Context, *sql.DB) (int, error) { return 0, errors.New("denied") }, 2, 2, "level=WARN msg=\"could not read the source's capacity; read threads are capped by --threads and cannot grow past it\" error=denied", true},
 		"source below MinVCPUs": {64, []Source{{DB: sourceDB}}, vcpus(autoscale.MinVCPUs - 1), autoscale.SmallInstanceThreads, autoscale.SmallInstanceThreads, "small instance", false},
@@ -586,9 +586,9 @@ func TestEngageReadSources(t *testing.T) {
 			require.Contains(t, logs, tc.log)
 			switch {
 			case tc.threadsKept:
-				require.Contains(t, logs, "read threads are capped by the sources and --threads; --write-threads is ignored")
+				require.Contains(t, logs, "read threads are bounded by the sources and --threads; --write-threads is ignored")
 			case tc.sources != nil:
-				require.Contains(t, logs, "read threads are capped by the sources; --threads and --write-threads are ignored")
+				require.Contains(t, logs, "read threads are bounded by the sources; --threads and --write-threads are ignored")
 			default:
 				require.Contains(t, logs, "thread counts are derived from the targets; --threads and --write-threads are ignored")
 			}
@@ -681,8 +681,8 @@ func TestEngageReadSourcesShareSourceServer(t *testing.T) {
 	}
 }
 
-// auroraSourceVCPUs is the probe production runs; every other test replaces it.
-// It answers zero for anything not confirmed Aurora and passes a failed probe
+// TestAuroraSourceVCPUs covers auroraSourceVCPUs, the probe production runs;
+// every other test replaces it. The probe answers zero for anything not confirmed Aurora and passes a failed probe
 // on, so capReadsBySources can tell an unknown source from a broken one. The
 // Aurora branch needs an Aurora instance, which CI does not have.
 func TestAuroraSourceVCPUs(t *testing.T) {

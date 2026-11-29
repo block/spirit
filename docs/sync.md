@@ -222,7 +222,7 @@ How many chunks to copy in parallel from the source during the initial copy, and
 
 Replaced on an Aurora target, by autoscaling or, below 4 vCPUs, by small-instance mode. Set `--skip-autoscaling` to keep it.
 
-When autoscaling engages and the source is a separate server whose capacity is unknown (not Aurora, for example a Vitess vtgate, or its Aurora probe failed), `--threads` caps the read threads instead: they start at most at `--threads` and never grow past it. See [Autoscaling](#autoscaling).
+When autoscaling engages and the source is a separate server whose capacity is unknown (not Aurora, for example a Vitess vtgate, or its Aurora probe failed), `--threads` caps the read threads instead: they start at most at `--threads` and never grow past it. An Aurora source below four vCPUs runs one reader whatever `--threads` says. See [Autoscaling](#autoscaling).
 
 ### write-threads
 

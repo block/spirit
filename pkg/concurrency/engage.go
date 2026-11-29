@@ -402,9 +402,9 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 	msg := "autoscaling engaged: thread counts are derived from the targets; --threads and --write-threads are ignored"
 	switch {
 	case readsHonorThreads:
-		msg = "autoscaling engaged: write threads are derived from the targets and read threads are capped by the sources and --threads; --write-threads is ignored"
+		msg = "autoscaling engaged: write threads are derived from the targets and read threads are bounded by the sources and --threads; --write-threads is ignored"
 	case readsCappedBySources:
-		msg = "autoscaling engaged: write threads are derived from the targets and read threads are capped by the sources; --threads and --write-threads are ignored"
+		msg = "autoscaling engaged: write threads are derived from the targets and read threads are bounded by the sources; --threads and --write-threads are ignored"
 	}
 	logger.Info(msg,
 		"vcpus", topology.VCPUs, "targets", topology.Targets,
