@@ -960,10 +960,8 @@ func (r *Runner) setupAutoscaling(ctx context.Context, groups []host.Group, resu
 	// by the sources rather than the targets, unless a source is also a target
 	// server.
 	sourceConfigs := make([]*mysql.Config, len(r.sources))
-	sourceDBs := make([]*sql.DB, len(r.sources))
 	for i := range r.sources {
 		sourceConfigs[i] = r.sources[i].config
-		sourceDBs[i] = r.sources[i].db
 	}
 	targetConfigs := make([]*mysql.Config, len(r.targets))
 	for i, target := range r.targets {
@@ -979,7 +977,14 @@ func (r *Runner) setupAutoscaling(ctx context.Context, groups []host.Group, resu
 		Logger:      r.logger,
 	}
 	if independentReads {
-		req.ReadSources = sourceDBs
+		// Disjoint has already refused a nil config, so every source groups.
+		// Schemas on one source server share its checksum read budget.
+		for _, group := range host.GroupConfigs(sourceConfigs) {
+			req.ReadSources = append(req.ReadSources, concurrency.Source{
+				DB:      r.sources[group.Indices[0]].db,
+				Handles: len(group.Indices),
+			})
+		}
 	}
 	plan, err := concurrency.Engage(ctx, &r.move.Common, req)
 	if err != nil {

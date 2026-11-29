@@ -45,6 +45,17 @@ type Target struct {
 	Name string
 }
 
+// Source is one distinct source server the readers read when it is not a
+// target server.
+type Source struct {
+	// DB reads the server's vCPU count.
+	DB *sql.DB
+	// Handles is how many sources (schemas) live on this server. Zero means
+	// one. A checksum worker queries every source handle at once, so they share
+	// the server's checksum read budget; a copy reader reads one per chunk.
+	Handles int
+}
+
 // Request is everything Engage needs beyond the flags.
 type Request struct {
 	// Targets holds one entry per distinct target server. Autoscaling engages
@@ -58,12 +69,12 @@ type Request struct {
 	// VCPUs reads a target's vCPU count. Nil means throttler.AuroraVCPUs; tests
 	// replace it because CI has no Aurora instance.
 	VCPUs func(context.Context, *sql.DB) (int, error)
-	// ReadSources holds the source servers the readers read, set only when no
-	// source is also a target server (host.Disjoint). The read bounds are then
-	// capped by the sources (see capReadsBySources). Nil means the readers read
-	// a watched target server, as a migration's do, and the target bounds
-	// apply to them.
-	ReadSources []*sql.DB
+	// ReadSources holds one entry per distinct source server the readers read,
+	// set only when no source is also a target server (host.Disjoint). The read
+	// bounds are then capped by the sources (see capReadsBySources). Nil means
+	// the readers read a watched target server, as a migration's do, and the
+	// target bounds apply to them.
+	ReadSources []Source
 	// SourceVCPUs reads a source's vCPU count, zero when the source is not
 	// Aurora. Nil means throttler.IsAurora then throttler.AuroraVCPUs; tests
 	// replace it.
@@ -426,47 +437,44 @@ func configuredThreads(f *flags.Common) int {
 // size, and let the queue-driven read controller grow, a reader pool its
 // source was never measured for.
 //
-// When every source is Aurora with at least autoscale.MinVCPUs, the cap is
-// autoscale.ReadBounds of the smallest source. Otherwise (a source that is not
-// Aurora, such as a vtgate, or a failed probe) the source's capacity is unknown
-// and the cap is the configured --threads: readers start at it at most and
-// never grow past it. Either way the bounds only ever go down. It reports
-// whether --threads is the cap.
+// Each source server has a read budget. For Aurora with at least
+// autoscale.MinVCPUs it is autoscale.ReadBounds of that server. Otherwise (a
+// source that is not Aurora, such as a vtgate, or a failed probe) the server's
+// capacity is unknown and the budget is the configured --threads, as both
+// start and ceiling, so the readers never grow past it. A copy reader reads one
+// source per chunk, so the copy is capped by the budget whole. A checksum
+// worker queries every source handle at once, so the checksum is capped by the
+// budget divided by the handles on that server (Source.Handles), floored at
+// one. The lowest bounds across the servers apply, and they only ever lower
+// the plan. It reports whether --threads is the budget of any server.
 func capReadsBySources(ctx context.Context, plan *Plan, req Request, configured int, logger *slog.Logger) bool {
 	probe := req.SourceVCPUs
 	if probe == nil {
 		probe = auroraSourceVCPUs
 	}
-	smallest := 0
-	for _, db := range req.ReadSources {
-		n, err := probe(ctx, db)
+	honorsThreads := false
+	for _, source := range req.ReadSources {
+		handles := max(1, source.Handles)
+		n, err := probe(ctx, source.DB)
+		start, ceiling := configured, configured
 		if err != nil || n < autoscale.MinVCPUs {
-			args := []any{"threads", configured, "source_vcpus", n}
+			args := []any{"threads", configured, "source_vcpus", n, "source_handles", handles}
 			if err != nil {
 				args = append(args, "error", err.Error())
 			}
 			logger.Info("source capacity unknown or too small to size readers from; read threads are capped by --threads", args...)
-			applyReadCap(plan, configured, configured)
-			return true
+			honorsThreads = true
+		} else {
+			start, ceiling = autoscale.ReadBounds(n)
+			logger.Info("read threads are capped by the source instance", "source_vcpus", n,
+				"source_handles", handles, "source_read_threads", start, "source_max_read_threads", ceiling)
 		}
-		if smallest == 0 || n < smallest {
-			smallest = n
-		}
+		plan.MaxCopyReadThreads = min(plan.MaxCopyReadThreads, ceiling)
+		plan.CopyReadStart = min(plan.CopyReadStart, start, plan.MaxCopyReadThreads)
+		plan.MaxReadThreads = min(plan.MaxReadThreads, max(1, ceiling/handles))
+		plan.ReadStart = min(plan.ReadStart, max(1, start/handles), plan.MaxReadThreads)
 	}
-	start, ceiling := autoscale.ReadBounds(smallest)
-	logger.Info("read threads are capped by the source instance", "source_vcpus", smallest,
-		"source_read_threads", start, "source_max_read_threads", ceiling)
-	applyReadCap(plan, start, ceiling)
-	return false
-}
-
-// applyReadCap lowers plan's read bounds, checksum and copy alike, to at most
-// start and ceiling, keeping every start at or below its ceiling.
-func applyReadCap(plan *Plan, start, ceiling int) {
-	plan.MaxReadThreads = min(plan.MaxReadThreads, ceiling)
-	plan.ReadStart = min(plan.ReadStart, start, plan.MaxReadThreads)
-	plan.MaxCopyReadThreads = min(plan.MaxCopyReadThreads, ceiling)
-	plan.CopyReadStart = min(plan.CopyReadStart, start, plan.MaxCopyReadThreads)
+	return honorsThreads
 }
 
 // auroraSourceVCPUs is the default Request.SourceVCPUs: the source's vCPU

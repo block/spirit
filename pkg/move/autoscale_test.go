@@ -306,6 +306,41 @@ func TestMoveCopyReadsIndependentOfTargetLoad(t *testing.T) {
 	}
 }
 
+// Schemas on one source server share its checksum read budget, because a
+// checksum worker queries every source handle at once; the copy, which reads
+// one source per chunk, keeps the budget whole.
+func TestMoveChecksumReadsShareSourceServer(t *testing.T) {
+	t.Parallel()
+	config, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	sourceA, sourceB := *config, *config
+	sourceA.Addr, sourceA.DBName = "source-host:3306", "a"
+	sourceB.Addr, sourceB.DBName = "source-host:3306", "b"
+	targetA, targetB := *config, *config
+	targetA.Addr, targetB.Addr = "target-a:3306", "target-b:3306"
+
+	r, err := NewRunner(&Move{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	r.sources = []sourceInfo{{config: &sourceA}, {config: &sourceB}}
+	r.targets = []applier.Target{{Config: &targetA, KeyRange: "-80"}, {Config: &targetB, KeyRange: "80-"}}
+	r.move.Threads = 4
+	r.auroraVCPUs = func(context.Context, *sql.DB) (int, error) { return 64, nil }
+	r.sourceVCPUs = func(context.Context, *sql.DB) (int, error) { return 0, nil }
+	groups := []host.Group{{Indices: []int{0}}, {Indices: []int{1}}}
+	results := []throttler.AuroraResult{
+		{Throttlers: []throttler.Throttler{&closeCountingThrottler{}}},
+		{Throttlers: []throttler.Throttler{&closeCountingThrottler{}}},
+	}
+	require.NoError(t, r.applyAuroraResults(t.Context(), groups, results))
+
+	require.True(t, r.autoscale.IndependentReads)
+	require.Equal(t, 4, r.autoscale.MaxReadThreads, "copy: --threads whole")
+	require.Equal(t, 4, r.copyThreads)
+	require.Equal(t, 2, r.maxChecksumThreads, "checksum: --threads over the two schemas")
+	require.Equal(t, 2, r.move.Threads)
+}
+
 // A target below autoscale.MinVCPUs (2 vCPUs, too small to autoscale)
 // runs the whole move at one reader, one writer and one flush, with small copy
 // chunks, even when the other target is not Aurora.

@@ -909,7 +909,7 @@ func (r *Runner) setupAutoscaling(ctx context.Context, result throttler.AuroraRe
 		Logger:      r.logger,
 	}
 	if independentReads {
-		req.ReadSources = []*sql.DB{r.source.db}
+		req.ReadSources = []concurrency.Source{{DB: r.source.db}}
 	}
 	plan, err := concurrency.Engage(ctx, &r.sync.Common, req)
 	if err != nil || (!plan.Engaged && !plan.SmallInstance) {
