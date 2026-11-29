@@ -33,8 +33,10 @@ jobs:
 
   # Opens a formula update in block/homebrew-tap for this release, so
   # `brew install block/tap/spirit` tracks every release. A separate job that
-  # runs after the release has published, so a tap failure turns the run red,
-  # which notifies whoever pushed the tag, and leaves the release in place.
+  # runs after the release has published, so a failure to dispatch the tap's
+  # bump turns the run red, which notifies whoever pushed the tag, and leaves
+  # the release in place. The dispatch returns once the tap accepts it: a
+  # later failure inside the tap's own bump run shows only in the tap.
   homebrew:
     needs: release
     # A pre-release tag (one with a hyphen, such as v1.2.0-rc.1) must not
