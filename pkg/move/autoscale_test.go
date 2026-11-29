@@ -284,6 +284,10 @@ func TestMoveCopyReadsIndependentOfTargetLoad(t *testing.T) {
 			r.sources = []sourceInfo{{config: tc.source}}
 			r.targets = []applier.Target{{Config: config, KeyRange: "-80"}, {Config: config, KeyRange: "80-"}}
 			r.auroraVCPUs = func(context.Context, *sql.DB) (int, error) { return 8, nil }
+			// The source is not Aurora, so readers that read only it are
+			// capped by --threads (1 here) instead of the target's bounds.
+			r.move.Threads = 1
+			r.sourceVCPUs = func(context.Context, *sql.DB) (int, error) { return 0, nil }
 			group := host.Group{Indices: []int{0, 1}}
 			results := []throttler.AuroraResult{{Throttlers: []throttler.Throttler{&closeCountingThrottler{}}}}
 			require.NoError(t, r.applyAuroraResults(t.Context(), []host.Group{group}, results))
@@ -291,8 +295,50 @@ func TestMoveCopyReadsIndependentOfTargetLoad(t *testing.T) {
 			require.True(t, r.autoscale.Enabled)
 			require.Equal(t, tc.want, r.autoscale.IndependentReads)
 			require.Equal(t, tc.want, r.copierConfig().Autoscale.IndependentReads)
+			_, targetCeiling := autoscale.ReadBounds(8)
+			wantCopyCeiling := targetCeiling
+			if tc.want {
+				wantCopyCeiling = 1
+			}
+			require.Equal(t, wantCopyCeiling, r.autoscale.MaxReadThreads)
+			require.LessOrEqual(t, r.copyThreads, wantCopyCeiling)
 		})
 	}
+}
+
+// Schemas on one source server share its checksum read budget, because a
+// checksum worker queries every source handle at once; the copy, which reads
+// one source per chunk, keeps the budget whole.
+func TestMoveChecksumReadsShareSourceServer(t *testing.T) {
+	t.Parallel()
+	config, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	sourceA, sourceB := *config, *config
+	sourceA.Addr, sourceA.DBName = "source-host:3306", "a"
+	sourceB.Addr, sourceB.DBName = "source-host:3306", "b"
+	targetA, targetB := *config, *config
+	targetA.Addr, targetB.Addr = "target-a:3306", "target-b:3306"
+
+	r, err := NewRunner(&Move{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	r.sources = []sourceInfo{{config: &sourceA}, {config: &sourceB}}
+	r.targets = []applier.Target{{Config: &targetA, KeyRange: "-80"}, {Config: &targetB, KeyRange: "80-"}}
+	r.move.Threads = 4
+	r.auroraVCPUs = func(context.Context, *sql.DB) (int, error) { return 64, nil }
+	r.sourceVCPUs = func(context.Context, *sql.DB) (int, error) { return 0, nil }
+	groups := []host.Group{{Indices: []int{0}}, {Indices: []int{1}}}
+	results := []throttler.AuroraResult{
+		{Throttlers: []throttler.Throttler{&closeCountingThrottler{}}},
+		{Throttlers: []throttler.Throttler{&closeCountingThrottler{}}},
+	}
+	require.NoError(t, r.applyAuroraResults(t.Context(), groups, results))
+
+	require.True(t, r.autoscale.IndependentReads)
+	require.Equal(t, 4, r.autoscale.MaxReadThreads, "copy: --threads whole")
+	require.Equal(t, 4, r.copyThreads)
+	require.Equal(t, 2, r.maxChecksumThreads, "checksum: --threads over the two schemas")
+	require.Equal(t, 2, r.move.Threads)
 }
 
 // A target below autoscale.MinVCPUs (2 vCPUs, too small to autoscale)

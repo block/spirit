@@ -183,6 +183,9 @@ type Runner struct {
 	// because CI has no Aurora to probe.
 	buildAurora func(context.Context, throttler.AuroraSetup) (throttler.AuroraResult, error)
 	auroraVCPUs func(context.Context, *sql.DB) (int, error)
+	// sourceVCPUs reads a source's vCPU count when the readers read only the
+	// sources; nil is concurrency.Request.SourceVCPUs' default. Tests replace it.
+	sourceVCPUs func(context.Context, *sql.DB) (int, error)
 	// userDataBytes is detectNewHosts' measurement: Move.userDataBytes when
 	// a test set it, otherwise dbconn.UserDataBytes.
 	userDataBytes func(context.Context, *sql.DB, func(schema, table string) bool) (int64, error)
@@ -952,13 +955,38 @@ func (r *Runner) setupAutoscaling(ctx context.Context, groups []host.Group, resu
 			})
 		}
 	}
-	plan, err := concurrency.Engage(ctx, &r.move.Common, concurrency.Request{
-		Targets:  targets,
-		Sources:  len(r.sources),
-		VCPUs:    r.auroraVCPUs,
-		NewHosts: r.newHosts,
-		Logger:   r.logger,
-	})
+	// The throttler watches the targets and the copy readers read the
+	// sources, so the readers scale on the applier queue alone, and are bounded
+	// by the sources rather than the targets, unless a source is also a target
+	// server.
+	sourceConfigs := make([]*mysql.Config, len(r.sources))
+	for i := range r.sources {
+		sourceConfigs[i] = r.sources[i].config
+	}
+	targetConfigs := make([]*mysql.Config, len(r.targets))
+	for i, target := range r.targets {
+		targetConfigs[i] = target.Config
+	}
+	independentReads := host.Disjoint(sourceConfigs, targetConfigs)
+	req := concurrency.Request{
+		Targets:     targets,
+		Sources:     len(r.sources),
+		VCPUs:       r.auroraVCPUs,
+		SourceVCPUs: r.sourceVCPUs,
+		NewHosts:    r.newHosts,
+		Logger:      r.logger,
+	}
+	if independentReads {
+		// Disjoint has already refused a nil config, so every source groups.
+		// Schemas on one source server share its checksum read budget.
+		for _, group := range host.GroupConfigs(sourceConfigs) {
+			req.ReadSources = append(req.ReadSources, concurrency.Source{
+				DB:      r.sources[group.Indices[0]].db,
+				Handles: len(group.Indices),
+			})
+		}
+	}
+	plan, err := concurrency.Engage(ctx, &r.move.Common, req)
 	if err != nil {
 		return err
 	}
@@ -973,18 +1001,7 @@ func (r *Runner) setupAutoscaling(ctx context.Context, groups []host.Group, resu
 	if plan.Engaged {
 		r.copyThreads, r.maxChecksumThreads = plan.CopyReadStart, plan.MaxReadThreads
 	}
-	// The throttler watches the targets and the copy readers read the
-	// sources, so the readers scale on the applier queue alone unless a source
-	// is also a target server.
-	sourceConfigs := make([]*mysql.Config, len(r.sources))
-	for i := range r.sources {
-		sourceConfigs[i] = r.sources[i].config
-	}
-	targetConfigs := make([]*mysql.Config, len(r.targets))
-	for i, target := range r.targets {
-		targetConfigs[i] = target.Config
-	}
-	r.autoscale.IndependentReads = host.Disjoint(sourceConfigs, targetConfigs)
+	r.autoscale.IndependentReads = independentReads
 	r.flushConcurrency, r.flushBatchSize = plan.FlushConcurrency, plan.FlushBatchSize
 	return nil
 }

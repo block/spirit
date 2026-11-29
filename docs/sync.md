@@ -142,7 +142,12 @@ using target load and the applier queue, and read workers using the applier
 queue alone: a reader reads only the source, which the target load does not
 measure. While the target is throttled, the readers are paused, and their
 count holds. When the source and target are one server, the read workers
-follow its load as in `migrate`. After copying, the continuous
+follow its load as in `migrate`. Otherwise the source also bounds the read
+workers, copy and checksum alike: an Aurora source with at least four vCPUs
+caps them at its own read bounds (a quarter to half of its vCPUs), and a source
+whose capacity is unknown (not Aurora, for example a Vitess vtgate, or a failed
+probe) caps them at `--threads`, which they then start at most and never grow
+past. These caps only lower the target-derived bounds. After copying, the continuous
 checksum controller adjusts concurrent checks using target load and change-feed
 backlog. Target overload pauses new checks, while in-flight repairs finish.
 A write controller also remains active for the initial verification's repairs.
