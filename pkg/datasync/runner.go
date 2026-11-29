@@ -78,6 +78,9 @@ type Runner struct {
 	// because CI has no Aurora to probe.
 	buildAurora func(context.Context, throttler.AuroraSetup) (throttler.AuroraResult, error)
 	auroraVCPUs func(context.Context, *sql.DB) (int, error)
+	// sourceVCPUs reads a source's vCPU count when the readers read only the
+	// sources; nil is concurrency.Request.SourceVCPUs' default. Tests replace it.
+	sourceVCPUs func(context.Context, *sql.DB) (int, error)
 
 	sourceUUID string // server owning file:position checkpoints
 	sync       *Sync
@@ -894,20 +897,27 @@ func (r *Runner) openLoadSignal(ctx context.Context, result throttler.AuroraResu
 // enabled and the target provides a load signal (concurrency.Engage). result is
 // the probe that built that signal.
 func (r *Runner) setupAutoscaling(ctx context.Context, result throttler.AuroraResult) error {
-	plan, err := concurrency.Engage(ctx, &r.sync.Common, concurrency.Request{
-		Targets: []concurrency.Target{{DB: r.target.DB, Aurora: result}},
-		VCPUs:   r.auroraVCPUs,
-		Logger:  r.logger,
-	})
+	// The throttler watches the target and the copy readers read the source,
+	// so the readers scale on the applier queue alone, and are bounded by the
+	// source rather than the target, unless both are on one server (or either
+	// endpoint is unknown).
+	independentReads := host.Disjoint([]*mysql.Config{r.source.config}, []*mysql.Config{r.target.Config})
+	req := concurrency.Request{
+		Targets:     []concurrency.Target{{DB: r.target.DB, Aurora: result}},
+		VCPUs:       r.auroraVCPUs,
+		SourceVCPUs: r.sourceVCPUs,
+		Logger:      r.logger,
+	}
+	if independentReads {
+		req.ReadSources = []*sql.DB{r.source.db}
+	}
+	plan, err := concurrency.Engage(ctx, &r.sync.Common, req)
 	if err != nil || (!plan.Engaged && !plan.SmallInstance) {
 		return err
 	}
 	// Small-instance mode sets only the flush shape: plan.Copier() is zero.
 	r.autoscale = plan.Copier()
-	// The throttler watches the target and the copy readers read the source,
-	// so the readers scale on the applier queue alone unless both are on one
-	// server (or either endpoint is unknown).
-	r.autoscale.IndependentReads = host.Disjoint([]*mysql.Config{r.source.config}, []*mysql.Config{r.target.Config})
+	r.autoscale.IndependentReads = independentReads
 	r.flushConcurrency, r.flushBatchSize = plan.FlushConcurrency, plan.FlushBatchSize
 	return nil
 }

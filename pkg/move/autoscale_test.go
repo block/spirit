@@ -284,6 +284,10 @@ func TestMoveCopyReadsIndependentOfTargetLoad(t *testing.T) {
 			r.sources = []sourceInfo{{config: tc.source}}
 			r.targets = []applier.Target{{Config: config, KeyRange: "-80"}, {Config: config, KeyRange: "80-"}}
 			r.auroraVCPUs = func(context.Context, *sql.DB) (int, error) { return 8, nil }
+			// The source is not Aurora, so readers that read only it are
+			// capped by --threads (1 here) instead of the target's bounds.
+			r.move.Threads = 1
+			r.sourceVCPUs = func(context.Context, *sql.DB) (int, error) { return 0, nil }
 			group := host.Group{Indices: []int{0, 1}}
 			results := []throttler.AuroraResult{{Throttlers: []throttler.Throttler{&closeCountingThrottler{}}}}
 			require.NoError(t, r.applyAuroraResults(t.Context(), []host.Group{group}, results))
@@ -291,6 +295,13 @@ func TestMoveCopyReadsIndependentOfTargetLoad(t *testing.T) {
 			require.True(t, r.autoscale.Enabled)
 			require.Equal(t, tc.want, r.autoscale.IndependentReads)
 			require.Equal(t, tc.want, r.copierConfig().Autoscale.IndependentReads)
+			_, targetCeiling := autoscale.ReadBounds(8)
+			wantCopyCeiling := targetCeiling
+			if tc.want {
+				wantCopyCeiling = 1
+			}
+			require.Equal(t, wantCopyCeiling, r.autoscale.MaxReadThreads)
+			require.LessOrEqual(t, r.copyThreads, wantCopyCeiling)
 		})
 	}
 }
