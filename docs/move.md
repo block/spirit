@@ -262,9 +262,11 @@ The failure is therefore immediate, but it still arrives later than it needs to:
 - Type: Integer
 - Default value: `4` (`2` before these flags were shared with `migrate` and `sync`)
 
-How many chunks to copy in parallel from the source.
+How many chunks to copy in parallel from the source, and how many checksum workers to run.
 
 Replaced on Aurora targets, by autoscaling or, below 4 vCPUs, by small-instance mode. Set `--skip-autoscaling` to keep it.
+
+When autoscaling engages and the sources are on servers separate from the targets, the sources also cap the read threads (see [skip-autoscaling](#skip-autoscaling)). A source server whose capacity is unknown (not Aurora, for example a Vitess vtgate, or its Aurora probe failed) is capped at `--threads`: the read threads start at most at `--threads` and never grow past it, where without a separate source they could grow to the targets' bounds. The checksum divides that cap among the schemas on each source server, with at least one worker each. Sources reached through one address count as one server, so with sources behind one vtgate, `--threads 4` and eight source schemas, the checksum runs one worker. Raise `--threads` to give such a checksum more workers.
 
 ### tls-ca
 
@@ -310,7 +312,7 @@ The copier adds write threads when the applier queue is nearly full and queued w
 
 Target load does not scale the copy's read threads. A copy reader reads only the sources, which move does not monitor, so the copier adds a read thread when the applier queue is nearly empty and removes one when it is nearly full, whatever the targets' load. Target load sheds only write threads. While a target is throttled, the readers are paused, and their count holds. When a source is also one of the target servers, the copy's read threads follow that server's load as in migration.
 
-The sources also bound the read threads, because target capacity says nothing about a separate source. When every source is Aurora with at least four vCPUs, the read threads start and stop at the bounds of the smallest source (a quarter to half of its vCPUs), if those are lower than the targets'. Otherwise (a source that is not Aurora, such as a Vitess vtgate, or whose probe fails) the source's capacity is unknown, and [threads](#threads) caps both the starting count and the ceiling, so the readers never grow past it. Each source server is capped separately. A copy reader reads one source per chunk, so the copy gets a server's cap whole. A checksum worker queries every source at once, so sources sharing a server divide its checksum cap between them (at least one each). The lowest caps across the source servers apply, and they only ever lower the read threads. The write threads still come from the targets.
+The sources also bound the read threads, because target capacity says nothing about a separate source. When every source is Aurora with at least four vCPUs, the read threads start and stop at the bounds of the smallest source (a quarter to half of its vCPUs), if those are lower than the targets'. An Aurora source below four vCPUs caps them at one, as small-instance mode does for a target. Otherwise (a source that is not Aurora, such as a Vitess vtgate, or whose probe fails) the source's capacity is unknown, and [threads](#threads) caps both the starting count and the ceiling, so the readers never grow past it. A failed probe is logged as a warning, since it usually means the source user cannot read `performance_schema`. Each source server is capped separately. A copy reader reads one source per chunk, so the copy gets a server's cap whole. A checksum worker queries every source at once, so sources sharing a server divide its checksum cap between them (at least one each). The lowest caps across the source servers apply, and they only ever lower the read threads. The write threads still come from the targets.
 
 As in migration, the copier owns throttling: it pauses before reading another chunk and its autoscaler adjusts the applier through `SetWriteWorkers`. Already-read and queued work continues draining. Moving throttler ownership into the applier is outside this change.
 

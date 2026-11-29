@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/spirit/pkg/autoscale"
 	"github.com/block/spirit/pkg/flags"
+	"github.com/block/spirit/pkg/testutils"
 	"github.com/block/spirit/pkg/throttler"
 	"github.com/stretchr/testify/require"
 )
@@ -552,8 +553,8 @@ func TestEngageReadSources(t *testing.T) {
 		"no read sources":       {2, nil, vcpus(4), unbounded.ReadStart, unbounded.MaxReadThreads, "", false},
 		"source not aurora":     {2, []Source{{DB: sourceDB}}, vcpus(0), 2, 2, "capped by --threads", true},
 		"programmatic zero":     {0, []Source{{DB: sourceDB}}, vcpus(0), flags.DefaultThreads, flags.DefaultThreads, "capped by --threads", true},
-		"probe failed":          {2, []Source{{DB: sourceDB}}, func(context.Context, *sql.DB) (int, error) { return 0, errors.New("denied") }, 2, 2, "denied", true},
-		"source below MinVCPUs": {2, []Source{{DB: sourceDB}}, vcpus(autoscale.MinVCPUs - 1), 2, 2, "capped by --threads", true},
+		"probe failed":          {2, []Source{{DB: sourceDB}}, func(context.Context, *sql.DB) (int, error) { return 0, errors.New("denied") }, 2, 2, "level=WARN msg=\"could not read the source's capacity; read threads are capped by --threads and cannot grow past it\" error=denied", true},
+		"source below MinVCPUs": {64, []Source{{DB: sourceDB}}, vcpus(autoscale.MinVCPUs - 1), autoscale.SmallInstanceThreads, autoscale.SmallInstanceThreads, "small instance", false},
 		"smaller aurora source": {2, []Source{{DB: sourceDB}}, vcpus(8), start8, ceiling8, "capped by the source instance", false},
 		"larger aurora source":  {2, []Source{{DB: sourceDB}}, vcpus(128), unbounded.ReadStart, unbounded.MaxReadThreads, "capped by the source instance", false},
 		"threads above target":  {64, []Source{{DB: sourceDB}}, vcpus(0), unbounded.ReadStart, unbounded.MaxReadThreads, "capped by --threads", true},
@@ -583,10 +584,13 @@ func TestEngageReadSources(t *testing.T) {
 			require.Equal(t, unbounded.WriteStart, plan.WriteStart, "the write side is the targets'")
 			require.Equal(t, unbounded.MaxWriteThreads, plan.MaxWriteThreads)
 			require.Contains(t, logs, tc.log)
-			if tc.threadsKept {
-				require.Contains(t, logs, "read threads are capped by --threads; --write-threads is ignored")
-			} else {
-				require.Contains(t, logs, "--threads and --write-threads are ignored")
+			switch {
+			case tc.threadsKept:
+				require.Contains(t, logs, "read threads are capped by the sources and --threads; --write-threads is ignored")
+			case tc.sources != nil:
+				require.Contains(t, logs, "read threads are capped by the sources; --threads and --write-threads are ignored")
+			default:
+				require.Contains(t, logs, "thread counts are derived from the targets; --threads and --write-threads are ignored")
 			}
 		})
 	}
@@ -675,4 +679,32 @@ func TestEngageReadSourcesShareSourceServer(t *testing.T) {
 			require.Equal(t, tc.checkMax, plan.MaxReadThreads)
 		})
 	}
+}
+
+// auroraSourceVCPUs is the probe production runs; every other test replaces it.
+// It answers zero for anything not confirmed Aurora and passes a failed probe
+// on, so capReadsBySources can tell an unknown source from a broken one. The
+// Aurora branch needs an Aurora instance, which CI does not have.
+func TestAuroraSourceVCPUs(t *testing.T) {
+	t.Run("nil handle", func(t *testing.T) {
+		n, err := auroraSourceVCPUs(t.Context(), nil)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
+	t.Run("probe fails", func(t *testing.T) {
+		db, err := sql.Open("block-mysql", "user:pass@tcp(127.0.0.1:0)/db")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		n, err := auroraSourceVCPUs(t.Context(), db)
+		require.Error(t, err)
+		require.Zero(t, n)
+	})
+	t.Run("not aurora", func(t *testing.T) {
+		db, err := sql.Open("block-mysql", testutils.DSN())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		n, err := auroraSourceVCPUs(t.Context(), db)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
 }

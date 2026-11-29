@@ -256,8 +256,12 @@ func Derive(t Topology, clientCeiling int, redoAware, commitLatencyEnabled bool)
 // locked-down perf_schema or an under-granted user); a target that is simply
 // not Aurora is an ordinary configuration and logs at Info.
 //
-// Bounds are derived once, at startup, so a target instance resize needs a
-// restart to be picked up.
+// When the readers read only separate source servers (Request.ReadSources),
+// the sources also cap the read bounds: see capReadsBySources. --threads then
+// survives as the read cap of any source whose capacity is unknown.
+//
+// Bounds are derived once, at startup, so a target or source instance resize
+// needs a restart to be picked up.
 //
 // The only error is a failed vCPU read on a target already confirmed Aurora.
 func Engage(ctx context.Context, f *flags.Common, req Request) (Plan, error) {
@@ -370,7 +374,8 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 	// Readers that read only the sources are bounded by the sources, not by the
 	// targets the bounds above were derived from.
 	readsHonorThreads := false
-	if len(req.ReadSources) > 0 {
+	readsCappedBySources := len(req.ReadSources) > 0
+	if readsCappedBySources {
 		readsHonorThreads = capReadsBySources(ctx, &plan, req, configuredThreads(f), logger)
 	}
 
@@ -387,7 +392,7 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 	// Sources with no usable capacity reading keep --threads as the read cap,
 	// so only --write-threads is replaced then.
 	if deliberateThreads(f, !readsHonorThreads) {
-		logger.Warn("autoscaling replaces the configured --threads/--write-threads with counts derived from the targets; pass --skip-autoscaling to keep them",
+		logger.Warn("autoscaling replaces the configured --threads/--write-threads with derived counts; pass --skip-autoscaling to keep them",
 			"threads", f.Threads, "write_threads", f.WriteThreads,
 			"read_threads", plan.ReadStart, "max_read_threads", plan.MaxReadThreads,
 			"write_threads_per_target", plan.WriteStart, "max_write_threads_per_target", plan.MaxWriteThreads)
@@ -395,8 +400,11 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 	f.Threads = plan.ReadStart
 	f.WriteThreads = plan.WriteStart
 	msg := "autoscaling engaged: thread counts are derived from the targets; --threads and --write-threads are ignored"
-	if readsHonorThreads {
-		msg = "autoscaling engaged: write threads are derived from the targets and read threads are capped by --threads; --write-threads is ignored"
+	switch {
+	case readsHonorThreads:
+		msg = "autoscaling engaged: write threads are derived from the targets and read threads are capped by the sources and --threads; --write-threads is ignored"
+	case readsCappedBySources:
+		msg = "autoscaling engaged: write threads are derived from the targets and read threads are capped by the sources; --threads and --write-threads are ignored"
 	}
 	logger.Info(msg,
 		"vcpus", topology.VCPUs, "targets", topology.Targets,
@@ -438,10 +446,14 @@ func configuredThreads(f *flags.Common) int {
 // source was never measured for.
 //
 // Each source server has a read budget. For Aurora with at least
-// autoscale.MinVCPUs it is autoscale.ReadBounds of that server. Otherwise (a
-// source that is not Aurora, such as a vtgate, or a failed probe) the server's
-// capacity is unknown and the budget is the configured --threads, as both
-// start and ceiling, so the readers never grow past it. A copy reader reads one
+// autoscale.MinVCPUs it is autoscale.ReadBounds of that server. Aurora below
+// autoscale.MinVCPUs gets autoscale.SmallInstanceThreads, as a target that
+// small does. Otherwise (a source that is not Aurora, such as a vtgate, or a
+// failed probe) the server's capacity is unknown and the budget is the
+// configured --threads, as both start and ceiling, so the readers never grow
+// past it. A failed probe warns, because an operator has something to fix (a
+// locked-down performance_schema or an under-granted user) and the readers
+// lose their room to grow until it is fixed. A copy reader reads one
 // source per chunk, so the copy is capped by the budget whole. A checksum
 // worker queries every source handle at once, so the checksum is capped by the
 // budget divided by the handles on that server (Source.Handles), floored at
@@ -456,15 +468,24 @@ func capReadsBySources(ctx context.Context, plan *Plan, req Request, configured 
 	for _, source := range req.ReadSources {
 		handles := max(1, source.Handles)
 		n, err := probe(ctx, source.DB)
-		start, ceiling := configured, configured
-		if err != nil || n < autoscale.MinVCPUs {
-			args := []any{"threads", configured, "source_vcpus", n, "source_handles", handles}
-			if err != nil {
-				args = append(args, "error", err.Error())
-			}
-			logger.Info("source capacity unknown or too small to size readers from; read threads are capped by --threads", args...)
+		var start, ceiling int
+		switch {
+		case err != nil:
+			start, ceiling = configured, configured
+			logger.Warn("could not read the source's capacity; read threads are capped by --threads and cannot grow past it",
+				"error", err.Error(), "threads", configured, "source_handles", handles)
 			honorsThreads = true
-		} else {
+		case n <= 0:
+			start, ceiling = configured, configured
+			logger.Info("source is not Aurora, so its capacity is unknown; read threads are capped by --threads and cannot grow past it",
+				"threads", configured, "source_handles", handles)
+			honorsThreads = true
+		case autoscale.IsSmallInstance(n):
+			start, ceiling = autoscale.SmallInstanceThreads, autoscale.SmallInstanceThreads
+			logger.Info("source is a small instance; read threads are capped at small-instance size",
+				"source_vcpus", n, "min_vcpus", autoscale.MinVCPUs, "source_handles", handles,
+				"source_max_read_threads", ceiling)
+		default:
 			start, ceiling = autoscale.ReadBounds(n)
 			logger.Info("read threads are capped by the source instance", "source_vcpus", n,
 				"source_handles", handles, "source_read_threads", start, "source_max_read_threads", ceiling)
