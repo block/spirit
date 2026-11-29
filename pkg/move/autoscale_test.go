@@ -306,6 +306,33 @@ func TestMoveCopyReadsIndependentOfTargetLoad(t *testing.T) {
 	}
 }
 
+// An Aurora source on its own server caps the readers at its own read bounds,
+// read through the runner's source probe, not at the larger target's.
+func TestMoveReadsBoundedBySourceInstance(t *testing.T) {
+	t.Parallel()
+	config, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	source := *config
+	source.Addr = "source-host:3306"
+	r, err := NewRunner(&Move{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	r.sources = []sourceInfo{{config: &source}}
+	r.targets = []applier.Target{{Config: config, KeyRange: "-80"}, {Config: config, KeyRange: "80-"}}
+	r.auroraVCPUs = func(context.Context, *sql.DB) (int, error) { return 64, nil }
+	r.sourceVCPUs = func(context.Context, *sql.DB) (int, error) { return 8, nil }
+	r.move.Threads = 64
+	group := host.Group{Indices: []int{0, 1}}
+	results := []throttler.AuroraResult{{Throttlers: []throttler.Throttler{&closeCountingThrottler{}}}}
+	require.NoError(t, r.applyAuroraResults(t.Context(), []host.Group{group}, results))
+
+	require.True(t, r.autoscale.IndependentReads)
+	_, ceiling := autoscale.ReadBounds(8)
+	require.Equal(t, ceiling, r.autoscale.MaxReadThreads)
+	require.LessOrEqual(t, r.copyThreads, ceiling)
+	require.LessOrEqual(t, r.maxChecksumThreads, ceiling)
+}
+
 // Schemas on one source server share its checksum read budget, because a
 // checksum worker queries every source handle at once; the copy, which reads
 // one source per chunk, keeps the budget whole.
