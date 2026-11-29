@@ -30,3 +30,28 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Opens a formula update in block/homebrew-tap for this release, so
+  # `brew install block/tap/spirit` tracks every release. A separate job so a
+  # tap failure shows on its own and never marks the release as failed.
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Create a block/homebrew-tap token
+        id: tap-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.BLOCK_HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.BLOCK_HOMEBREW_TAP_PRIVATE_KEY }}
+          owner: block
+          repositories: homebrew-tap
+
+      - name: Trigger the formula bump
+        env:
+          GITHUB_TOKEN: ${{ steps.tap-token.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh workflow run bump-formula.yaml --repo block/homebrew-tap \
+            -f repo=block/spirit -f formula=spirit -f "tag=$TAG"
