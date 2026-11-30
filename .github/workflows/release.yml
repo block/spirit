@@ -61,5 +61,9 @@ jobs:
           GITHUB_TOKEN: ${{ steps.tap-token.outputs.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # The tap needs artifact_url for a formula with one archive and
+          # ignores it for a formula with one archive per platform, so
+          # passing the darwin_arm64 archive works for both.
           gh workflow run bump-formula.yaml --repo block/homebrew-tap \
-            -f repo=block/spirit -f formula=spirit -f "tag=$TAG"
+            -f repo=block/spirit -f formula=spirit -f "tag=$TAG" \
+            -f "artifact_url=https://github.com/block/spirit/releases/download/$TAG/spirit_${TAG#v}_darwin_arm64.tar.gz"
