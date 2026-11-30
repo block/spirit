@@ -75,7 +75,7 @@ func TestAdvisoryLockContextCancel(t *testing.T) {
 	cancel()
 
 	// Wait for the lock to be released
-	<-lock.closeCh
+	require.NoError(t, <-lock.closeCh)
 
 	// Confirm the lock is released by acquiring a new one
 	lock2, err := NewAdvisoryLock(t.Context(), testutils.DSN(), lockTables, NewDBConfig(), logger)

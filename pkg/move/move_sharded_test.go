@@ -426,8 +426,8 @@ func TestShardedMoveVindexUpdateFails(t *testing.T) {
 		// one sorts first is not fixed here.
 		testutils.RunSQLInDatabase(t, tgt0Name, "DROP TABLE IF EXISTS "+sentinel.TableName)
 		testutils.RunSQLInDatabase(t, tgt1Name, "DROP TABLE IF EXISTS "+sentinel.TableName)
-		<-errCh
-		t.Fatal("the move did not fail after a vindex-changing UPDATE")
+		err := <-errCh
+		t.Fatalf("the move did not fail after a vindex-changing UPDATE; it returned %v once the sentinel was dropped", err)
 	}
 	// The failure must come from the replication client's fatal path (which
 	// transitions the runner to ErrCleanup), not from the sentinel wait

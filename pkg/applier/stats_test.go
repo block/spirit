@@ -252,7 +252,7 @@ func TestShardedApplierStats(t *testing.T) {
 	require.NoError(t, a.Apply(ctx, chunk, rows, func(int64, error) {}))
 	require.NoError(t, a.Wait(ctx))
 
-	stats = a.Stats()
+	stats = statsAfterRecord(t, a)
 	require.Zero(t, stats.QueueDepth, "shard buffers should be drained")
 	require.Zero(t, stats.PendingWork)
 	require.Positive(t, stats.ActiveWorkers)
@@ -345,7 +345,7 @@ func TestSingleTargetApplierStatsRoundTrip(t *testing.T) {
 	require.NoError(t, a.Apply(t.Context(), chunk, rows, func(int64, error) {}))
 	require.NoError(t, a.Wait(t.Context()))
 
-	stats := a.Stats()
+	stats := statsAfterRecord(t, a)
 	require.Zero(t, stats.QueueDepth, "buffer should be drained")
 	require.Zero(t, stats.PendingWork, "no work should be pending after Wait")
 	require.Positive(t, stats.ActiveWorkers)
@@ -411,4 +411,15 @@ func TestSplitCounterCountsAtSplitTime(t *testing.T) {
 
 	// Three narrow rows fit in one chunklet, so the mean is 3.
 	require.InDelta(t, 3.0, a.Stats().RowsPerChunklet, 0.001)
+}
+
+// statsAfterRecord returns a.Stats() once a write worker has recorded a
+// chunklet's timings. Wait returns when the chunk's completion is delivered, but
+// the worker records the timings only after it hands that completion off, so a
+// Stats read straight after Wait can still find the timing ring empty.
+func statsAfterRecord(t *testing.T, a *MySQLApplier) Stats {
+	t.Helper()
+	require.Eventually(t, func() bool { return a.Stats().WriteTimeP90 > 0 }, 10*time.Second, time.Millisecond,
+		"no write worker recorded a chunklet's timings")
+	return a.Stats()
 }
