@@ -312,8 +312,8 @@ func TestMoveWithNewTableCreation(t *testing.T) {
 	case <-time.After(2 * time.Minute):
 		cancel()
 		select {
-		case <-done:
-			t.Fatal("move did not return after a new table was created in the source schema")
+		case err := <-done:
+			t.Fatalf("move did not return after a new table was created in the source schema; it returned %v only once cancelled", err)
 		case <-time.After(30 * time.Second):
 			t.Fatal("move did not return after a new table was created in the source schema, nor within 30s of being cancelled")
 		}
@@ -408,8 +408,8 @@ func TestMoveFailsGracefullyWithMinimalRBR(t *testing.T) {
 	case <-time.After(2 * time.Minute):
 		cancel()
 		select {
-		case <-done:
-			t.Fatal("move did not return after a minimal RBR event was committed")
+		case err := <-done:
+			t.Fatalf("move did not return after a minimal RBR event was committed; it returned %v only once cancelled", err)
 		case <-time.After(30 * time.Second):
 			t.Fatal("move did not return after a minimal RBR event was committed, nor within 30s of being cancelled")
 		}
