@@ -43,7 +43,7 @@ const (
 type Common struct {
 	// Threads is the number of read workers: the copier's read side and the
 	// checksum's workers.
-	Threads int `name:"threads" help:"Number of concurrent threads for copy and checksum tasks. Replaced on Aurora (by autoscaling, or by small-instance mode below 4 vCPUs) unless --skip-autoscaling is set. In move and sync from a separate source whose capacity is unknown (not Aurora), it caps the autoscaled read threads instead" optional:"" default:"4"`
+	Threads int `name:"threads" help:"Number of concurrent threads for copy and checksum tasks. Replaced on Aurora (by autoscaling, or by small-instance mode below 4 vCPUs) unless --skip-autoscaling is set. In move and sync from a separate source whose capacity is unknown (not Aurora, or its probe failed), it caps the autoscaled read threads instead, as start and ceiling; move's checksum divides it among the schemas on each source server, and sources reached through one address (such as one vtgate) count as one server" optional:"" default:"4"`
 	// WriteThreads is the number of apply (write) workers, per target.
 	WriteThreads int `name:"write-threads" help:"Number of concurrent apply (write) threads per target. Replaced on Aurora (by autoscaling, or by small-instance mode below 4 vCPUs) unless --skip-autoscaling is set" optional:"" default:"4"`
 

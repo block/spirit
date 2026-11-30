@@ -33,8 +33,8 @@ func TestParkGate(t *testing.T) {
 	released := make(chan error, 1)
 	go func() { released <- g.wait(t.Context()) }()
 	select {
-	case <-released:
-		t.Fatal("wait returned while the gate was armed")
+	case err := <-released:
+		t.Fatalf("wait returned while the gate was armed: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	g.unpark()
