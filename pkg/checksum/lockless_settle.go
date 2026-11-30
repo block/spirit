@@ -406,7 +406,7 @@ func imageValueExpr(tp, castTp string, v any) (string, any, error) {
 			return "", nil, err
 		}
 		raw := make([]byte, (bits+7)/8)
-		for i := len(raw) - 1; i >= 0; i-- {
+		for i := range slices.Backward(raw) {
 			raw[i] = byte(u)
 			u >>= 8
 		}

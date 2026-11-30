@@ -355,7 +355,7 @@ Spirit is designed to fail safely. When in doubt:
 ## CI/CD
 
 GitHub Actions workflows (`.github/workflows/`):
-- **linter.yml** — runs `golangci-lint` v2.15.0 on Go 1.26 (push to main + PRs)
+- **linter.yml** — runs `golangci-lint` v2.12.2 on Go 1.26 (push to main + PRs)
 - **mysql8.0.28-docker.yml** — integration tests against MySQL 8.0.28 (Aurora 3.04 LTS) with GTIDs off. Aurora 3.04 reaches end of standard support on 2026-10-31; after the v0.18.0 release this runner moves to the next Aurora LTS
 - **mysql8.0.42-docker.yml** — integration tests against MySQL 8.0.42 (Aurora 3.10 LTS) with replication
 - **mysql8.0.46-docker.yml** — integration tests against MySQL 8.0.46, the latest 8.0 release, with replication
