@@ -333,8 +333,9 @@ func (c *gtidClient) Start(ctx context.Context) error {
 	}
 	c.bufferedGTID = c.flushedGTID.Clone()
 	c.syncer = replication.NewBinlogSyncer(c.cfg)
-	// Clone to avoid data race
-	c.streamer, err = c.syncer.StartSyncGTID(c.flushedGTID.Clone())
+	// StartSyncGTID clones the set it is given (go-mysql v1.17.0+), so
+	// passing flushedGTID does not let the syncer mutate it.
+	c.streamer, err = c.syncer.StartSyncGTID(c.flushedGTID)
 	if err != nil {
 		c.syncer.Close()
 		c.syncer = nil
@@ -363,14 +364,13 @@ func (c *gtidClient) recreateStreamer() error {
 	if c.syncer != nil {
 		c.syncer.Close()
 	}
-	resumeFrom := c.bufferedGTID.Clone()
 	c.syncer = replication.NewBinlogSyncer(c.cfg)
 	var err error
-	c.streamer, err = c.syncer.StartSyncGTID(resumeFrom)
+	c.streamer, err = c.syncer.StartSyncGTID(c.bufferedGTID)
 	if err != nil {
 		c.logger.Error("Failed to start GTID binlog streamer in recreateStreamer",
 			"error", err,
-			"gtid", resumeFrom.String(),
+			"gtid", c.bufferedGTID.String(),
 			"config", fmt.Sprintf("host=%s:%d user=%s", c.cfg.Host, c.cfg.Port, c.cfg.User))
 		return fmt.Errorf("failed to start GTID binlog streamer: %w", err)
 	}
