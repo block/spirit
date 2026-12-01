@@ -1074,3 +1074,24 @@ func TestTypePedantic_InferredFK_CollationConvertsObsoleteTarget(t *testing.T) {
 	require.NotNil(t, v.Suggestion)
 	require.Equal(t, `Convert "customers".id to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, which replaces utf8mb4_general_ci`, *v.Suggestion)
 }
+
+func TestTypePedantic_SameName_DroppedTablesDoNotVote(t *testing.T) {
+	// Two tables use utf8mb4_bin for email and one uses the charset default.
+	// Neither collation replaces the other, so the default is the outlier. The
+	// changes drop both utf8mb4_bin tables, so the schema they leave is
+	// consistent: a dropped table neither gets a finding nor counts in the vote
+	// that decides which collation the others are compared to.
+	tables := parseTables(t,
+		`CREATE TABLE users (id BIGINT UNSIGNED PRIMARY KEY, email VARCHAR(255), KEY k (email)) DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE legacy (id BIGINT UNSIGNED PRIMARY KEY, email VARCHAR(255), KEY k (email)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+		`CREATE TABLE archive (id BIGINT UNSIGNED PRIMARY KEY, email VARCHAR(255), KEY k (email)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+	)
+	l := newTypePedantic(t)
+	before := filterRule(l.Lint(tables, nil), "same_name_collation")
+	require.Len(t, before, 1)
+	require.Equal(t, "users", before[0].Location.Table, "with no changes the two utf8mb4_bin tables outvote users")
+
+	drop, err := statement.New("DROP TABLE legacy, archive")
+	require.NoError(t, err)
+	require.Empty(t, filterRule(l.Lint(tables, drop), "same_name_collation"))
+}
