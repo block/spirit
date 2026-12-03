@@ -351,6 +351,9 @@ type hookConnector struct {
 	dsn   string
 	match string
 	hook  func(ctx context.Context, conn driver.Conn)
+	// afterRows, when set, runs once a matching statement's rows have been
+	// read and closed, so a test can act after a query has fully succeeded.
+	afterRows func()
 }
 
 func (c *hookConnector) Connect(context.Context) (driver.Conn, error) {
@@ -369,10 +372,29 @@ type hookConn struct {
 }
 
 func (h *hookConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if strings.Contains(query, h.c.match) {
+	matched := strings.Contains(query, h.c.match)
+	if matched && h.c.hook != nil {
 		h.c.hook(ctx, h.Conn)
 	}
-	return h.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	rows, err := h.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	if err != nil || !matched || h.c.afterRows == nil {
+		return rows, err
+	}
+	return &afterCloseRows{Rows: rows, after: h.c.afterRows}, nil
+}
+
+// afterCloseRows runs after once the driver rows are closed. database/sql
+// closes them as soon as Next reports the last row, so after runs before the
+// caller sees the query's result.
+type afterCloseRows struct {
+	driver.Rows
+	after func()
+}
+
+func (r *afterCloseRows) Close() error {
+	err := r.Rows.Close()
+	r.after()
+	return err
 }
 
 func (h *hookConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -512,6 +534,34 @@ func TestLoadSchemaConcurrency_TableDroppedAfterListing(t *testing.T) {
 			require.NoError(t, dropErr)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "failed to get CREATE TABLE for tbl_17")
+			require.Nil(t, tables)
+			require.Nil(t, excluded)
+		})
+	}
+}
+
+// Cancelling the context after the tables are listed and before any read is
+// queued fails the load, and no partial schema is returned. No read fails in
+// this case, so the cancellation itself has to surface as the error.
+func TestLoadSchemaConcurrency_CancelledAfterListing(t *testing.T) {
+	for _, concurrency := range []int{1, 8} {
+		t.Run(fmt.Sprintf("concurrency_%d", concurrency), func(t *testing.T) {
+			dbName, _ := testutils.CreateUniqueTestDatabase(t)
+			createManyTables(t, dbName)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			dsn := testutils.DSNForDatabase(dbName)
+			plain, err := sql.Open("block-mysql", dsn)
+			require.NoError(t, err)
+			drv := plain.Driver()
+			require.NoError(t, plain.Close())
+			db := sql.OpenDB(&hookConnector{drv: drv, dsn: dsn, match: "SHOW FULL TABLES", afterRows: cancel})
+			t.Cleanup(func() { _ = db.Close() })
+
+			tables, excluded, err := loadSchema(ctx, db, concurrency, WithoutUnderscoreTables)
+			require.Error(t, err)
+			require.ErrorIs(t, err, context.Canceled)
 			require.Nil(t, tables)
 			require.Nil(t, excluded)
 		})

@@ -166,9 +166,10 @@ func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...
 }
 
 // SchemaLoadConcurrency bounds how many SHOW CREATE TABLE reads a load runs at
-// once. A caller that wants every read to overlap sizes its pool to it. Reading a wide schema one table at a time costs one network round trip
-// per table, which dominates when the server is far from the caller; a small
-// bound overlaps those round trips without opening many connections.
+// once. A caller that wants every read to overlap sizes its pool to it.
+// Reading a wide schema one table at a time costs one network round trip per
+// table, which dominates when the server is far from the caller; a small bound
+// overlaps those round trips without opening many connections.
 const SchemaLoadConcurrency = 8
 
 // loadSchema is LoadSchemaAndExcludedTablesFromDB with an explicit bound on
@@ -177,7 +178,9 @@ const SchemaLoadConcurrency = 8
 // parallel. The result is the same either way: tables come back in listing
 // order, the same tables are excluded, and WithStrippedAutoIncrement rewrites
 // the same DDL. The first read to fail cancels the reads still waiting, and its
-// error, which names the table, is returned with no partial schema.
+// error, which names the table, is returned with no partial schema. A load the
+// caller cancels also returns an error and no partial schema, even when no read
+// failed.
 func loadSchema(ctx context.Context, db *sql.DB, concurrency int, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
 	optSet := make(map[FilterOption]bool, len(opts))
 	for _, o := range opts {
@@ -235,7 +238,8 @@ func loadSchema(ctx context.Context, db *sql.DB, concurrency int, opts ...Filter
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(concurrency)
 	for i, name := range toLoad {
-		// Once a read has failed, the tables not yet queued are not started.
+		// Once a read has failed or the caller has cancelled, the tables not
+		// yet queued are not started.
 		if gctx.Err() != nil {
 			break
 		}
@@ -250,6 +254,12 @@ func loadSchema(ctx context.Context, db *sql.DB, concurrency int, opts ...Filter
 	}
 	if err := g.Wait(); err != nil {
 		return nil, nil, err
+	}
+	// A cancellation that stops the queueing before any read fails leaves
+	// Wait with nothing to report, and the unread slots are empty. Returning
+	// them would hand back a schema missing tables as if it were complete.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("load table schemas: %w", err)
 	}
 	if len(results) > 0 {
 		tables = results
