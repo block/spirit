@@ -30,13 +30,14 @@ import (
 //
 // Two things the inputs do not carry are why a true answer can still fail.
 // One is the server's minor version: INSTANT DROP COLUMN, and INSTANT ADD
-// COLUMN anywhere other than the end of the table, need MySQL 8.0.29 or later.
-// The other is how many instant row versions the table has used: once a table
-// reaches the version-dependent maximum of INSTANT ADD and DROP COLUMN
-// operations (64 on 8.0.29 through 8.x, visible in
-// INFORMATION_SCHEMA.INNODB_TABLES.TOTAL_ROW_VERSIONS), MySQL requires a
-// rebuild, and INSTANT fails even for a clause that is otherwise eligible.
-// Neither can turn a false answer into a success.
+// COLUMN anywhere other than the end of the table, need MySQL 8.0.29 or later,
+// so they fail on Aurora 3.04, which is 8.0.28. The other is how many instant
+// row versions the table has used: once a table reaches the version-dependent
+// maximum of INSTANT ADD and DROP COLUMN operations (counted in
+// INFORMATION_SCHEMA.INNODB_TABLES.TOTAL_ROW_VERSIONS; see
+// TestForNonInstantBurn in pkg/migration), MySQL requires a rebuild, and
+// INSTANT fails even for a clause that is otherwise eligible. Neither can turn
+// a false answer into a success.
 //
 // The clauses that answer false:
 //
