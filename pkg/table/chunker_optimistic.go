@@ -93,6 +93,13 @@ type chunkerOptimistic struct {
 	// copy, so the key-space total is measured from this rather than from the
 	// live minimum. Zero when MinValue is not a non-negative integer.
 	keySpaceOrigin atomic.Uint64
+	// runStartTravelled and runStartRows are rowsCopied and actualRowsCopied
+	// as they stood when this run started copying: zero on a fresh open, and
+	// the restored values on a resume. The row density rowsFromCopy measures
+	// is taken over this run alone, because a resume restores the two counters
+	// from different sources and an older watermark restores no row count.
+	runStartTravelled atomic.Uint64
+	runStartRows      atomic.Uint64
 
 	logger *slog.Logger
 }
@@ -426,6 +433,7 @@ func (t *chunkerOptimistic) OpenAtWatermark(cp string) error {
 		return fmt.Errorf("could not read rows copied from watermark: %w", err)
 	}
 	t.actualRowsCopied.Store(restored.RowsCopied)
+	t.markRunStart()
 	return nil
 }
 
@@ -814,6 +822,54 @@ func (t *chunkerOptimistic) openProgress() {
 	}
 	t.keySpaceOrigin.Store(origin)
 	t.progressInRows.Store(t.keySpaceIsSparse())
+	t.markRunStart()
+}
+
+// markRunStart records the counters the run starts copying from, the point
+// rowsFromCopy measures the copy's row density from.
+func (t *chunkerOptimistic) markRunStart() {
+	t.runStartTravelled.Store(t.rowsCopied.Load())
+	t.runStartRows.Store(t.actualRowsCopied.Load())
+}
+
+// rowsFromCopyMinShare is the share of the key space, as a divisor, the run
+// has to travel before rowsFromCopy trusts the density it measured. Until
+// then the table's row estimate stands.
+const rowsFromCopyMinShare = 100
+
+// rowsFromCopy estimates the table's rows from the copy itself: the rows
+// already settled, plus the key space still ahead at the row density this run
+// has found in the key space behind it. On a dense key that is the same key
+// space the ETA is paced on, so the total agrees with the ETA, follows a table
+// that grows during the copy, and never falls below the rows copied. The row
+// estimate is a sample of a few pages and can land several times above or
+// below the table's real size from one refresh to the next.
+//
+// It reports false when the copy measures progress in rows (a sparse key), the
+// key space cannot be measured, or the run has not yet travelled
+// 1/rowsFromCopyMinShare of the key space.
+func (t *chunkerOptimistic) rowsFromCopy() (uint64, bool) {
+	if t.progressInRows.Load() {
+		return 0, false
+	}
+	width, ok := t.keySpaceWidth()
+	if !ok || width == 0 {
+		return 0, false
+	}
+	travelled, rows := t.rowsCopied.Load(), t.actualRowsCopied.Load()
+	startTravelled, startRows := t.runStartTravelled.Load(), t.runStartRows.Load()
+	if travelled <= startTravelled || rows < startRows {
+		return 0, false
+	}
+	runTravelled := travelled - startTravelled
+	if runTravelled < width/rowsFromCopyMinShare {
+		return 0, false
+	}
+	if travelled >= width {
+		return rows, true
+	}
+	density := float64(rows-startRows) / float64(runTravelled)
+	return rows + uint64(density*float64(width-travelled)), true
 }
 
 // keySpaceSparseFactor is how many times wider than its row estimate a key
