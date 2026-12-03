@@ -83,7 +83,7 @@ func copyChunks(t *testing.T, chunker *chunkerOptimistic, n int, rowsPerChunk ui
 // On a dense key the copy's total comes from the copy itself, so a row
 // estimate three times the table's size moves neither the total nor the
 // percentage read from it. Until the copy has crossed a hundredth of the key
-// space, the row estimate stands.
+// space in at least ten chunks, the row estimate stands.
 func TestCopyRowCountsOnDenseKeyFollowTheCopy(t *testing.T) {
 	chunker := newDenseCopyChunker(t, 30_607_311)
 
@@ -108,7 +108,10 @@ func TestCopyRowCountsOnDenseKeyFollowTheCopy(t *testing.T) {
 // has settled plus the key space ahead at the density found so far.
 func TestCopyRowCountsOnDenseKeyScaleByDensity(t *testing.T) {
 	chunker := newDenseCopyChunker(t, 9_341_967)
-	copyChunks(t, chunker, 20, 500)
+	copyChunks(t, chunker, 9, 500)
+	_, total := CopyRowCounts(chunker)
+	assert.Equal(t, uint64(9_341_967), total, "fewer than ten chunks are copied")
+	copyChunks(t, chunker, 11, 500)
 	copied, total := CopyRowCounts(chunker)
 	assert.Equal(t, uint64(10_000), copied)
 	assert.InDelta(t, 500_000, total, 1)

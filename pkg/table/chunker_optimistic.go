@@ -100,6 +100,7 @@ type chunkerOptimistic struct {
 	// from different sources and an older watermark restores no row count.
 	runStartTravelled atomic.Uint64
 	runStartRows      atomic.Uint64
+	runStartChunks    atomic.Uint64
 
 	logger *slog.Logger
 }
@@ -830,12 +831,19 @@ func (t *chunkerOptimistic) openProgress() {
 func (t *chunkerOptimistic) markRunStart() {
 	t.runStartTravelled.Store(t.rowsCopied.Load())
 	t.runStartRows.Store(t.actualRowsCopied.Load())
+	t.runStartChunks.Store(t.chunksCopied.Load())
 }
 
-// rowsFromCopyMinShare is the share of the key space, as a divisor, the run
-// has to travel before rowsFromCopy trusts the density it measured. Until
-// then the table's row estimate stands.
-const rowsFromCopyMinShare = 100
+// rowsFromCopyMinShare is the share of the key space, as a divisor, and
+// rowsFromCopyMinChunks the number of chunks, the run has to copy before
+// rowsFromCopy trusts the density it measured. Until then the table's row
+// estimate stands. The chunk count matters on a small table: the first chunk
+// is the range below the minimum key, which counts a chunk's worth of distance
+// but holds no rows, so over the first few chunks it understates the density.
+const (
+	rowsFromCopyMinShare  = 100
+	rowsFromCopyMinChunks = 10
+)
 
 // rowsFromCopy estimates the table's rows from the copy itself: the rows
 // already settled, plus the key space still ahead at the row density this run
@@ -846,8 +854,8 @@ const rowsFromCopyMinShare = 100
 // below the table's real size from one refresh to the next.
 //
 // It reports false when the copy measures progress in rows (a sparse key), the
-// key space cannot be measured, or the run has not yet travelled
-// 1/rowsFromCopyMinShare of the key space.
+// key space cannot be measured, or the run has not yet copied
+// 1/rowsFromCopyMinShare of the key space in rowsFromCopyMinChunks chunks.
 func (t *chunkerOptimistic) rowsFromCopy() (uint64, bool) {
 	if t.progressInRows.Load() {
 		return 0, false
@@ -863,6 +871,9 @@ func (t *chunkerOptimistic) rowsFromCopy() (uint64, bool) {
 	}
 	runTravelled := travelled - startTravelled
 	if runTravelled < width/rowsFromCopyMinShare {
+		return 0, false
+	}
+	if chunks, startChunks := t.chunksCopied.Load(), t.runStartChunks.Load(); chunks < startChunks+rowsFromCopyMinChunks {
 		return 0, false
 	}
 	if travelled >= width {
