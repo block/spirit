@@ -1,6 +1,7 @@
 package check
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,6 +54,7 @@ func TestRequiresCopyRejectsInput(t *testing.T) {
 		{name: "unparseable statement", stmt: "ALTER TABLE", wantErr: "parse statement"},
 		{name: "two statements", stmt: "ALTER TABLE `a` ADD COLUMN `x` int; ALTER TABLE `b` ADD COLUMN `y` int", wantErr: "exactly one statement, got 2"},
 		{name: "unparseable definition", stmt: "ALTER TABLE `feed_items` ADD COLUMN `x` int", current: "CREATE TABLE", wantErr: "parse current definition of table \"feed_items\""},
+		{name: "definition in another schema", stmt: "ALTER TABLE `live`.`feed_items` MODIFY `type` int NOT NULL FIRST", current: strings.Replace(requiresCopyCurrent, "CREATE TABLE `feed_items`", "CREATE TABLE `archive`.`feed_items`", 1), wantErr: "current definition is for table \"feed_items\" in schema \"archive\" but the statement alters it in schema \"live\""},
 		{name: "definition of another table", stmt: "ALTER TABLE `other` ADD COLUMN `x` int", current: requiresCopyCurrent, wantErr: "current definition is for table \"feed_items\" but the statement alters table \"other\""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

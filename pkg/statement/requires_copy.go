@@ -6,6 +6,7 @@ import (
 
 	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/parser/mysql"
+	"github.com/block/spirit/pkg/parser/types"
 )
 
 // RequiresCopy reports whether MySQL can only apply the statement by copying
@@ -39,8 +40,9 @@ import (
 //     drops no column. MySQL 8.0.29 and later reorder columns as INSTANT
 //     alongside an ADD or DROP COLUMN, so such a statement answers false.
 //   - MODIFY or CHANGE COLUMN that changes a column's base data type or its
-//     signedness. A VARCHAR length change or new ENUM or SET members keep the
-//     base type and answer false.
+//     signedness, or turns a string column between a binary and a character
+//     type, such as TEXT to BLOB. A VARCHAR length change or new ENUM or SET
+//     members keep the base type and answer false.
 //   - MODIFY or CHANGE COLUMN that makes a nullable column NOT NULL.
 //   - MODIFY or CHANGE COLUMN, or CONVERT TO CHARACTER SET, that changes the
 //     character set or collation a column compares under. A change that turns
@@ -186,12 +188,15 @@ func redefinitionNeverInstant(a *AbstractStatement, spec *ast.AlterTableSpec, cu
 		}
 		name = spec.OldColumnName.Name.O
 	}
-	existing := current.Columns.ByName(name)
+	existing := findColumn(current.Columns, name)
 	if existing == nil || existing.Raw == nil || existing.Raw.Tp == nil {
 		return ""
 	}
 	if dataTypeChanges(existing.Raw, newDef) {
 		return fmt.Sprintf("changes the type of column `%s`", name)
+	}
+	if binaryChanges(a, existing, newDef, current) {
+		return fmt.Sprintf("changes column `%s` between a binary and a character type", name)
 	}
 	if existing.Nullable && columnDeclaredNotNull(newDef) {
 		return fmt.Sprintf("makes column `%s` NOT NULL", name)
@@ -224,18 +229,82 @@ func conversionNeverInstant(a *AbstractStatement, alter *ast.AlterTableStmt, cur
 // type or its signedness. Widths, precisions and member lists are not
 // compared: a VARCHAR length change or new ENUM members can be native.
 //
-// A TEXT or BLOB written with a length is not judged against another TEXT or
-// BLOB size: MySQL picks the size from the length, which SHOW CREATE TABLE
-// reports as the size's own type name.
+// A TEXT or BLOB written with a length, BLOB(0) included, is not judged
+// against another TEXT or BLOB size, on either side: MySQL picks the size from
+// the length, which SHOW CREATE TABLE reports as the size's own type name, and
+// the parsed definition keeps the type as written.
 func dataTypeChanges(existing, redeclared *ast.ColumnDef) bool {
 	before, after := baseType(existing.Tp.GetType()), baseType(redeclared.Tp.GetType())
 	if before != after {
-		if isBlobType(before) && isBlobType(after) && redeclared.Tp.GetFlen() > 0 {
+		if isBlobType(before) && isBlobType(after) && (hasLength(existing) || hasLength(redeclared)) {
 			return false
 		}
 		return true
 	}
 	return unsigned(existing.Tp.GetFlag()) != unsigned(redeclared.Tp.GetFlag())
+}
+
+func hasLength(col *ast.ColumnDef) bool {
+	return col.Tp.GetFlen() != types.UnspecifiedLength
+}
+
+// binaryChanges reports whether a redeclaration turns a string column from a
+// binary type into a character type or back, such as TEXT to BLOB or CHAR to
+// BINARY. The parser gives each pair one type code, so dataTypeChanges cannot
+// see it. A side whose character set the inputs do not determine answers
+// false.
+func binaryChanges(a *AbstractStatement, existing *Column, redeclared *ast.ColumnDef, current *CreateTable) bool {
+	if !isStringType(baseType(existing.Raw.Tp.GetType())) || !isStringType(baseType(redeclared.Tp.GetType())) {
+		return false
+	}
+	before, known := existingIsBinary(existing, current)
+	if !known {
+		return false
+	}
+	after, known := redeclaredIsBinary(a, redeclared, current)
+	if !known {
+		return false
+	}
+	return before != after
+}
+
+func existingIsBinary(existing *Column, current *CreateTable) (binary, known bool) {
+	if mysql.HasBinaryFlag(existing.Raw.Tp.GetFlag()) {
+		return true, true
+	}
+	cs, _ := existing.determinedCharsetCollation(current)
+	if cs == "" {
+		return false, false
+	}
+	return cs == "binary", true
+}
+
+// redeclaredIsBinary resolves a redeclared column's character set the way
+// MySQL does: its own, or else the table default as the statement leaves it.
+func redeclaredIsBinary(a *AbstractStatement, redeclared *ast.ColumnDef, current *CreateTable) (binary, known bool) {
+	if mysql.HasBinaryFlag(redeclared.Tp.GetFlag()) {
+		return true, true
+	}
+	if cs := redeclared.Tp.GetCharset(); cs != "" {
+		return NormalizeCharsetName(strings.ToLower(cs)) == "binary", true
+	}
+	alter, ok := a.AsAlterTable()
+	if !ok {
+		return false, false
+	}
+	defaults, _ := alteredTableDefaults(alter, current.TableDefault())
+	if defaults.Charset == "" {
+		return false, false
+	}
+	return defaults.Charset == "binary", true
+}
+
+func isStringType(tp byte) bool {
+	switch tp {
+	case mysql.TypeString, mysql.TypeVarchar:
+		return true
+	}
+	return isBlobType(tp)
 }
 
 // baseType folds the parser's two variable-length string codes together.

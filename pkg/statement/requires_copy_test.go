@@ -20,6 +20,8 @@ const requiresCopyTable = "CREATE TABLE `feed_items` (\n" +
 	"  `note` char(16) CHARACTER SET latin1 COLLATE latin1_swedish_ci DEFAULT NULL,\n" +
 	"  `status` enum('new','seen') NOT NULL DEFAULT 'new',\n" +
 	"  `score` int DEFAULT NULL,\n" +
+	"  `thumb` tinyblob,\n" +
+	"  `code` binary(16) DEFAULT NULL,\n" +
 	"  `created_at` datetime NOT NULL,\n" +
 	"  `updated_at` datetime NOT NULL,\n" +
 	"  PRIMARY KEY (`id`),\n" +
@@ -63,6 +65,11 @@ var requiresCopyCases = []requiresCopyCase{
 	{name: "change string type", alter: "MODIFY `title` text COLLATE utf8mb4_unicode_ci", requires: true, reason: "changes the type of column `title`"},
 	{name: "change text size", alter: "MODIFY `body` mediumtext", requires: true, reason: "changes the type of column `body`"},
 	{name: "enum to varchar", alter: "MODIFY `status` varchar(8) NOT NULL DEFAULT 'new'", requires: true, reason: "changes the type of column `status`"},
+	{name: "text to blob", alter: "MODIFY `body` blob", requires: true, reason: "changes column `body` between a binary and a character type"},
+	{name: "blob to text", alter: "MODIFY `thumb` tinytext", requires: true, reason: "changes column `thumb` between a binary and a character type"},
+	{name: "char to binary", alter: "MODIFY `note` binary(16) DEFAULT NULL", requires: true, reason: "changes column `note` between a binary and a character type"},
+	{name: "binary to char", alter: "MODIFY `code` char(16) DEFAULT NULL", requires: true, reason: "changes column `code` between a binary and a character type"},
+	{name: "column named in another case", alter: "MODIFY `TYPE` bigint NOT NULL", requires: true, reason: "changes the type of column `TYPE`"},
 	{name: "make not null", alter: "MODIFY `score` int NOT NULL", requires: true, reason: "makes column `score` NOT NULL"},
 	{name: "change charset", alter: "MODIFY `note` char(16) CHARACTER SET utf8mb4 DEFAULT NULL", requires: true, reason: "changes the character set of column `note`"},
 	{name: "change charset by default", alter: "MODIFY `note` char(16) DEFAULT NULL", requires: true, reason: "changes the character set of column `note`"},
@@ -89,6 +96,8 @@ var requiresCopyCases = []requiresCopyCase{
 	{name: "already not null", alter: "MODIFY `type` int NOT NULL"},
 	{name: "integer display width", alter: "MODIFY `type` int(11) NOT NULL"},
 	{name: "text written with a length", alter: "MODIFY `body` text(70000)"},
+	{name: "blob written with a zero length", alter: "MODIFY `thumb` blob(0)"},
+	{name: "binary column redeclared", alter: "MODIFY `code` binary(16) DEFAULT NULL"},
 	{name: "move after added column", alter: "ADD COLUMN `extra` int, MODIFY `type` int NOT NULL AFTER `extra`"},
 	{name: "move alongside an added column", alter: "ADD COLUMN `extra` int, MODIFY `type` int NOT NULL AFTER `score`"},
 	{name: "move alongside a dropped column", alter: "DROP COLUMN `score`, MODIFY `type` int NOT NULL AFTER `updated_at`"},
@@ -127,6 +136,17 @@ func TestRequiresCopyWithoutDefinition(t *testing.T) {
 			assert.Equal(t, tc.reason, reason)
 		})
 	}
+}
+
+// A definition that spells a TEXT or BLOB with a length keeps the type as
+// written rather than the size MySQL picks, so a size change cannot be told
+// from a no-op against it.
+func TestRequiresCopyLengthQualifiedDefinition(t *testing.T) {
+	current, err := ParseCreateTable("CREATE TABLE `t` (`id` int NOT NULL, `b` blob(100), PRIMARY KEY (`id`))")
+	require.NoError(t, err)
+	requires, reason := MustNew("ALTER TABLE `t` MODIFY `b` tinyblob")[0].RequiresCopy(current)
+	assert.False(t, requires)
+	assert.Empty(t, reason)
 }
 
 func TestRequiresCopyNotAlter(t *testing.T) {
