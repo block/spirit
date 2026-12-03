@@ -8,38 +8,21 @@ import (
 	"github.com/block/spirit/pkg/parser/mysql"
 )
 
-// NativeDDLMightComplete reports whether MySQL's native DDL might complete the
-// statement, the way Spirit attempts it before falling back to its copy
-// process: ALGORITHM=INSTANT first, then ALGORITHM=INPLACE, LOCK=NONE when
-// AlgorithmInplaceConsideredSafe accepts the statement.
+// RequiresCopy reports whether MySQL can only apply the statement by copying
+// the table: Spirit's native attempt (ALGORITHM=INSTANT, then
+// ALGORITHM=INPLACE, LOCK=NONE when AlgorithmInplaceConsideredSafe accepts the
+// statement) cannot succeed on any version Spirit supports.
 //
-// It answers false only when neither can succeed: the statement is not one
-// Spirit sends to INPLACE, and it has a clause MySQL never performs as
-// INSTANT on any version Spirit supports. MySQL applies ALGORITHM=INSTANT to
-// the whole statement, so one such clause is enough. blocker then describes
-// that clause in a few words, naming the column or index as the statement
-// spells it ("moves column `status`"), for a caller to show whoever wrote the
-// statement. A caller that also knows the copy process refuses the table, such
-// as from check.TableRefusal, can then report the statement's failure as
-// certain before running anything.
+// A true answer is a guarantee. The statement is not one Spirit sends to
+// INPLACE, and it has a clause MySQL never performs as INSTANT. MySQL applies
+// ALGORITHM=INSTANT to the whole statement, so one such clause is enough.
+// reason then describes that clause in a few words, naming the column or index
+// as the statement spells it ("moves column `status`"), for a caller to show
+// whoever wrote the statement. A caller that also knows the copy process
+// refuses the table, such as from check.TableRefusal, can then report the
+// statement's failure before running anything.
 //
-// The answer is conservative: true means "might complete", not "will". A
-// clause whose effect depends on something the inputs do not carry counts as
-// one that might be INSTANT, and so does every clause not listed below, so a
-// false answer never blocks a statement MySQL could complete natively.
-//
-// Two things the inputs do not carry are why a true answer can still fail.
-// One is the server's minor version: INSTANT DROP COLUMN, and INSTANT ADD
-// COLUMN anywhere other than the end of the table, need MySQL 8.0.29 or later,
-// so they fail on Aurora 3.04, which is 8.0.28. The other is how many instant
-// row versions the table has used: once a table reaches the version-dependent
-// maximum of INSTANT ADD and DROP COLUMN operations (counted in
-// INFORMATION_SCHEMA.INNODB_TABLES.TOTAL_ROW_VERSIONS; see
-// TestForNonInstantBurn in pkg/migration), MySQL requires a rebuild, and
-// INSTANT fails even for a clause that is otherwise eligible. Neither can turn
-// a false answer into a success.
-//
-// The clauses that answer false:
+// These clauses answer true from the statement alone:
 //
 //   - ADD of an index, unique key, primary key, or foreign key, and DROP
 //     PRIMARY KEY.
@@ -49,55 +32,68 @@ import (
 //     each of which rebuilds the table.
 //
 // With current, the table's definition as it stands (normally its SHOW CREATE
-// TABLE), these also answer false:
+// TABLE), these also answer true:
 //
 //   - MODIFY or CHANGE COLUMN that moves an existing column with FIRST or AFTER
 //     to a position other than the one it has, in a statement that adds and
 //     drops no column. MySQL 8.0.29 and later reorder columns as INSTANT
-//     alongside an ADD or DROP COLUMN.
-//   - MODIFY or CHANGE COLUMN that changes a column's data type, other than
-//     between the same base type (a VARCHAR length change, or new ENUM or SET
-//     members, can be native), or its signedness.
+//     alongside an ADD or DROP COLUMN, so such a statement answers false.
+//   - MODIFY or CHANGE COLUMN that changes a column's base data type or its
+//     signedness. A VARCHAR length change or new ENUM or SET members keep the
+//     base type and answer false.
 //   - MODIFY or CHANGE COLUMN that makes a nullable column NOT NULL.
 //   - MODIFY or CHANGE COLUMN, or CONVERT TO CHARACTER SET, that changes the
-//     character set or collation a column compares under. A change that
-//     depends on a default the inputs do not carry, such as the server's
-//     default collation for utf8mb4, is not judged.
+//     character set or collation a column compares under. A change that turns
+//     on a default the inputs do not carry, such as the server's default
+//     collation for utf8mb4, answers false.
 //
-// current may be nil, in which case only the statement-only clauses above are
-// judged. A clause naming a column current does not describe is not judged.
-// A statement that is not an ALTER TABLE answers true: Spirit runs CREATE
+// A false answer means only that the statement has none of these clauses, or
+// that Spirit sends it to INPLACE, so Spirit runs it as it does today. It is
+// not a promise that native DDL completes it. Two things the inputs do not
+// carry are why a false answer can still fail at apply. One is the server's
+// minor version: INSTANT DROP COLUMN, and INSTANT ADD COLUMN anywhere other
+// than the end of the table, need MySQL 8.0.29 or later, so they fail on
+// Aurora 3.04, which is 8.0.28. The other is how many instant row versions the
+// table has used: once a table reaches the version-dependent maximum of
+// INSTANT ADD and DROP COLUMN operations (counted in
+// INFORMATION_SCHEMA.INNODB_TABLES.TOTAL_ROW_VERSIONS; see
+// TestForNonInstantBurn in pkg/migration), MySQL requires a rebuild. Neither
+// can turn a true answer into a success.
+//
+// current may be nil, in which case only the statement-only clauses are
+// judged. A clause naming a column current does not describe answers false. A
+// statement that is not an ALTER TABLE answers false: Spirit runs CREATE
 // TABLE, DROP TABLE and RENAME TABLE as native DDL.
-func (a *AbstractStatement) NativeDDLMightComplete(current *CreateTable) (might bool, blocker string) {
+func (a *AbstractStatement) RequiresCopy(current *CreateTable) (requires bool, reason string) {
 	alter, ok := a.AsAlterTable()
 	if !ok {
-		return true, ""
+		return false, ""
 	}
 	if a.AlgorithmInplaceConsideredSafe() == nil {
-		return true, ""
+		return false, ""
 	}
 	for _, spec := range alter.Specs {
-		if blocker := neverInstantClause(spec); blocker != "" {
-			return false, blocker
+		if reason := neverInstantClause(spec); reason != "" {
+			return true, reason
 		}
 	}
 	if current == nil {
-		return true, ""
+		return false, ""
 	}
 	for _, spec := range alter.Specs {
-		if blocker := redefinitionNeverInstant(a, spec, current); blocker != "" {
-			return false, blocker
+		if reason := redefinitionNeverInstant(a, spec, current); reason != "" {
+			return true, reason
 		}
 	}
 	if !addsOrDropsColumns(alter) {
 		if column, moved := columnOrderChanges(alter, current); moved {
-			return false, fmt.Sprintf("moves column `%s`", column)
+			return true, fmt.Sprintf("moves column `%s`", column)
 		}
 	}
-	if blocker := conversionNeverInstant(a, alter, current); blocker != "" {
-		return false, blocker
+	if reason := conversionNeverInstant(a, alter, current); reason != "" {
+		return true, reason
 	}
-	return true, ""
+	return false, ""
 }
 
 // neverInstantClause describes spec when MySQL never performs it as INSTANT,
@@ -112,8 +108,8 @@ func neverInstantClause(spec *ast.AlterTableSpec) string {
 		return "forces a table rebuild"
 	case ast.AlterTableAddColumns:
 		for _, col := range spec.NewColumns {
-			if blocker := addedColumnNeverInstant(col); blocker != "" {
-				return blocker
+			if reason := addedColumnNeverInstant(col); reason != "" {
+				return reason
 			}
 		}
 	case ast.AlterTableOption:
