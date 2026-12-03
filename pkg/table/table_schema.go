@@ -131,6 +131,15 @@ func ListBaseTables(ctx context.Context, db *sql.DB) ([]string, error) {
 // views are never returned, as tables or as exclusions. The returned tables
 // and DDL are filtered according to the supplied options. With no options the
 // raw DDL is returned unmodified.
+//
+// The SHOW CREATE TABLE reads run up to schemaLoadConcurrency at a time, each
+// on its own connection from db's pool, and the tables come back in the order
+// ListBaseTables returned them. This function never changes the pool's
+// settings: a caller that wants fewer connections caps the pool, and a pool
+// capped below schemaLoadConcurrency makes the extra reads wait for a free
+// connection. Reads on separate connections are not a consistent snapshot
+// across tables; neither is a serial read under autocommit, so a schema change
+// that lands mid-load can be seen on some tables and not others either way.
 func LoadSchemaFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]TableSchema, error) {
 	tables, _, err := LoadSchemaAndExcludedTablesFromDB(ctx, db, opts...)
 	return tables, err
@@ -148,28 +157,23 @@ func LoadSchemaFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]
 // exclusions keep the order ListBaseTables returned them in. WithStrippedAutoIncrement
 // rewrites DDL rather than excluding a table, so it never appears.
 func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
-	return LoadSchemaAndExcludedTablesFromDBConcurrently(ctx, db, 1, opts...)
+	return loadSchema(ctx, db, schemaLoadConcurrency, opts...)
 }
 
-// LoadSchemaAndExcludedTablesFromDBConcurrently is
-// LoadSchemaAndExcludedTablesFromDB with a bound on how many SHOW CREATE TABLE
-// statements run at once. Reading a wide schema one table at a time costs one
-// network round trip per table, which dominates when the server is far from
-// the caller; reading several at once overlaps those round trips.
-//
-// A concurrency of 1 or less reads the tables one at a time, exactly as
-// LoadSchemaAndExcludedTablesFromDB does. A larger value runs up to that many
-// reads in parallel. The result is the same either way: tables come back in
-// the order ListBaseTables returned them, the same tables are excluded, and
-// WithStrippedAutoIncrement rewrites the same DDL. The first read to fail
-// cancels the reads still waiting, and its error, which names the table, is
-// returned with no partial schema.
-//
-// Each in-flight read holds its own connection from db's pool. This function
-// never changes the pool's settings: the caller bounds the number of
-// connections, and a pool capped below concurrency simply makes the extra
-// reads wait for a free connection.
-func LoadSchemaAndExcludedTablesFromDBConcurrently(ctx context.Context, db *sql.DB, concurrency int, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
+// schemaLoadConcurrency bounds how many SHOW CREATE TABLE reads a load runs at
+// once. Reading a wide schema one table at a time costs one network round trip
+// per table, which dominates when the server is far from the caller; a small
+// bound overlaps those round trips without opening many connections.
+const schemaLoadConcurrency = 8
+
+// loadSchema is LoadSchemaAndExcludedTablesFromDB with an explicit bound on
+// how many SHOW CREATE TABLE statements run at once. A concurrency of 1 or less
+// reads the tables one at a time; a larger value runs up to that many reads in
+// parallel. The result is the same either way: tables come back in listing
+// order, the same tables are excluded, and WithStrippedAutoIncrement rewrites
+// the same DDL. The first read to fail cancels the reads still waiting, and its
+// error, which names the table, is returned with no partial schema.
+func loadSchema(ctx context.Context, db *sql.DB, concurrency int, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
 	optSet := make(map[FilterOption]bool, len(opts))
 	for _, o := range opts {
 		optSet[o] = true

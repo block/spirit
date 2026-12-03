@@ -412,7 +412,7 @@ func createManyTables(t *testing.T, dbName string) {
 	}
 }
 
-func TestLoadSchemaAndExcludedTablesFromDBConcurrently_MatchesSerial(t *testing.T) {
+func TestLoadSchemaConcurrency_MatchesSerial(t *testing.T) {
 	dbName, _ := testutils.CreateUniqueTestDatabase(t)
 	createManyTables(t, dbName)
 
@@ -427,10 +427,20 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_MatchesSerial(t *testing.
 		{WithStrippedAutoIncrement},
 	}
 	for _, opts := range optionSets {
-		wantTables, wantExcluded, err := LoadSchemaAndExcludedTablesFromDB(t.Context(), db, opts...)
+		wantTables, wantExcluded, err := loadSchema(t.Context(), db, 1, opts...)
 		require.NoError(t, err)
+
+		// The exported loaders read concurrently by default and must return
+		// exactly what the serial path does.
+		defaultTables, defaultExcluded, err := LoadSchemaAndExcludedTablesFromDB(t.Context(), db, opts...)
+		require.NoError(t, err)
+		require.Equal(t, wantTables, defaultTables, "default loader, options %v", opts)
+		require.Equal(t, wantExcluded, defaultExcluded, "default loader, options %v", opts)
+		plainTables, err := LoadSchemaFromDB(t.Context(), db, opts...)
+		require.NoError(t, err)
+		require.Equal(t, wantTables, plainTables, "LoadSchemaFromDB, options %v", opts)
 		for _, concurrency := range []int{-1, 0, 1, 2, 8, 100} {
-			gotTables, gotExcluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, concurrency, opts...)
+			gotTables, gotExcluded, err := loadSchema(t.Context(), db, concurrency, opts...)
 			require.NoError(t, err, "concurrency %d, options %v", concurrency, opts)
 			require.Equal(t, wantTables, gotTables, "concurrency %d, options %v", concurrency, opts)
 			require.Equal(t, wantExcluded, gotExcluded, "concurrency %d, options %v", concurrency, opts)
@@ -439,7 +449,7 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_MatchesSerial(t *testing.
 
 	// Spot-check the filtered, concurrent result itself rather than only its
 	// agreement with the serial path.
-	tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, 8,
+	tables, excluded, err := loadSchema(t.Context(), db, 8,
 		WithoutUnderscoreTables, WithoutArchiveTables, WithStrippedAutoIncrement)
 	require.NoError(t, err)
 	require.Len(t, tables, 30)
@@ -451,7 +461,7 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_MatchesSerial(t *testing.
 	}
 }
 
-func TestLoadSchemaAndExcludedTablesFromDBConcurrently_PreservesAutoIncrement(t *testing.T) {
+func TestLoadSchemaConcurrency_PreservesAutoIncrement(t *testing.T) {
 	dbName, _ := testutils.CreateUniqueTestDatabase(t)
 	createManyTables(t, dbName)
 
@@ -459,7 +469,7 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_PreservesAutoIncrement(t 
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	tables, _, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	tables, _, err := loadSchema(t.Context(), db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
 	require.NoError(t, err)
 	require.Len(t, tables, 30)
 	for i, ts := range tables {
@@ -467,14 +477,14 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_PreservesAutoIncrement(t 
 	}
 }
 
-func TestLoadSchemaAndExcludedTablesFromDBConcurrently_EmptyDatabase(t *testing.T) {
+func TestLoadSchemaConcurrency_EmptyDatabase(t *testing.T) {
 	dbName, _ := testutils.CreateUniqueTestDatabase(t)
 
 	db, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, 8)
+	tables, excluded, err := loadSchema(t.Context(), db, 8)
 	require.NoError(t, err)
 	require.Empty(t, tables)
 	require.Empty(t, excluded)
@@ -482,21 +492,24 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_EmptyDatabase(t *testing.
 
 // A table dropped after it was listed and before it is read fails the load
 // with an error naming that table, and no partial schema is returned.
-func TestLoadSchemaAndExcludedTablesFromDBConcurrently_TableDroppedAfterListing(t *testing.T) {
+func TestLoadSchemaConcurrency_TableDroppedAfterListing(t *testing.T) {
 	for _, concurrency := range []int{1, 8} {
 		t.Run(fmt.Sprintf("concurrency_%d", concurrency), func(t *testing.T) {
 			dbName, _ := testutils.CreateUniqueTestDatabase(t)
 			createManyTables(t, dbName)
 
 			var once sync.Once
+			var dropErr error
 			db := openWithHook(t, dbName, "SHOW CREATE TABLE `tbl_17`", func(ctx context.Context, conn driver.Conn) {
 				once.Do(func() {
-					_, err := conn.(driver.ExecerContext).ExecContext(ctx, "DROP TABLE `tbl_17`", nil)
-					require.NoError(t, err)
+					// This hook can run on a loader goroutine, where require's
+					// FailNow is unsafe; the error is checked after the load.
+					_, dropErr = conn.(driver.ExecerContext).ExecContext(ctx, "DROP TABLE `tbl_17`", nil)
 				})
 			})
 
-			tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, concurrency, WithoutUnderscoreTables)
+			tables, excluded, err := loadSchema(t.Context(), db, concurrency, WithoutUnderscoreTables)
+			require.NoError(t, dropErr)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "failed to get CREATE TABLE for tbl_17")
 			require.Nil(t, tables)
@@ -507,7 +520,7 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_TableDroppedAfterListing(
 
 // Cancelling the context while reads are in flight stops the load with an
 // error naming a table, and no partial schema is returned.
-func TestLoadSchemaAndExcludedTablesFromDBConcurrently_ContextCancelled(t *testing.T) {
+func TestLoadSchemaConcurrency_ContextCancelled(t *testing.T) {
 	for _, concurrency := range []int{1, 8} {
 		t.Run(fmt.Sprintf("concurrency_%d", concurrency), func(t *testing.T) {
 			dbName, _ := testutils.CreateUniqueTestDatabase(t)
@@ -520,7 +533,7 @@ func TestLoadSchemaAndExcludedTablesFromDBConcurrently_ContextCancelled(t *testi
 				once.Do(cancel)
 			})
 
-			tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(ctx, db, concurrency, WithoutUnderscoreTables)
+			tables, excluded, err := loadSchema(ctx, db, concurrency, WithoutUnderscoreTables)
 			require.Error(t, err)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Contains(t, err.Error(), "failed to get CREATE TABLE for tbl_")
