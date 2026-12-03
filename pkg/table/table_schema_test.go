@@ -1,9 +1,13 @@
 package table
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
+	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	_ "github.com/block/mysql"
@@ -337,4 +341,191 @@ func TestListTableObjects(t *testing.T) {
 	tables, err := ListBaseTables(t.Context(), db)
 	require.NoError(t, err)
 	require.Equal(t, []string{"users"}, tables)
+}
+
+// hookConnector wraps the MySQL driver so a test can run code just before a
+// matching statement is sent. It lets a test change the database between the
+// table listing and a later read, which is otherwise a race to hit.
+type hookConnector struct {
+	drv   driver.Driver
+	dsn   string
+	match string
+	hook  func(ctx context.Context, conn driver.Conn)
+}
+
+func (c *hookConnector) Connect(context.Context) (driver.Conn, error) {
+	inner, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &hookConn{Conn: inner, c: c}, nil
+}
+
+func (c *hookConnector) Driver() driver.Driver { return c.drv }
+
+type hookConn struct {
+	driver.Conn
+	c *hookConnector
+}
+
+func (h *hookConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, h.c.match) {
+		h.c.hook(ctx, h.Conn)
+	}
+	return h.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+func (h *hookConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return h.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+// openWithHook opens dbName through a connector that runs hook before any
+// statement containing match.
+func openWithHook(t *testing.T, dbName, match string, hook func(ctx context.Context, conn driver.Conn)) *sql.DB {
+	t.Helper()
+	dsn := testutils.DSNForDatabase(dbName)
+	plain, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err)
+	drv := plain.Driver()
+	require.NoError(t, plain.Close())
+	db := sql.OpenDB(&hookConnector{drv: drv, dsn: dsn, match: match, hook: hook})
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// createManyTables creates 40 tables with a spread of names so a listing mixes
+// kept tables with underscore and archive tables the filters exclude. Every
+// kept table has an AUTO_INCREMENT counter, and a few carry extra columns so
+// the DDL differs between tables.
+func createManyTables(t *testing.T, dbName string) {
+	t.Helper()
+	for i := range 30 {
+		testutils.RunSQLInDatabase(t, dbName, fmt.Sprintf(`CREATE TABLE tbl_%02d (
+			id bigint unsigned NOT NULL AUTO_INCREMENT,
+			col_%d varchar(50) DEFAULT NULL,
+			PRIMARY KEY (id)
+		) ENGINE=InnoDB AUTO_INCREMENT=%d DEFAULT CHARSET=utf8mb4`, i, i, 100+i))
+	}
+	for i := range 5 {
+		testutils.RunSQLInDatabase(t, dbName, fmt.Sprintf(`CREATE TABLE _internal_%d (id bigint NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB`, i))
+		testutils.RunSQLInDatabase(t, dbName, fmt.Sprintf(`CREATE TABLE tbl_%02d_archive_2024_01 (id bigint NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB`, i))
+	}
+}
+
+func TestLoadSchemaAndExcludedTablesFromDBConcurrently_MatchesSerial(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+
+	db, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	optionSets := [][]FilterOption{
+		nil,
+		{WithoutUnderscoreTables, WithoutArchiveTables},
+		{WithoutUnderscoreTables, WithoutArchiveTables, WithStrippedAutoIncrement},
+		{WithStrippedAutoIncrement},
+	}
+	for _, opts := range optionSets {
+		wantTables, wantExcluded, err := LoadSchemaAndExcludedTablesFromDB(t.Context(), db, opts...)
+		require.NoError(t, err)
+		for _, concurrency := range []int{-1, 0, 1, 2, 8, 100} {
+			gotTables, gotExcluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, concurrency, opts...)
+			require.NoError(t, err, "concurrency %d, options %v", concurrency, opts)
+			require.Equal(t, wantTables, gotTables, "concurrency %d, options %v", concurrency, opts)
+			require.Equal(t, wantExcluded, gotExcluded, "concurrency %d, options %v", concurrency, opts)
+		}
+	}
+
+	// Spot-check the filtered, concurrent result itself rather than only its
+	// agreement with the serial path.
+	tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, 8,
+		WithoutUnderscoreTables, WithoutArchiveTables, WithStrippedAutoIncrement)
+	require.NoError(t, err)
+	require.Len(t, tables, 30)
+	require.Len(t, excluded, 10)
+	for i, ts := range tables {
+		require.Equal(t, fmt.Sprintf("tbl_%02d", i), ts.Name)
+		require.Contains(t, ts.Schema, fmt.Sprintf("`col_%d` varchar(50)", i))
+		require.NotContains(t, ts.Schema, "AUTO_INCREMENT=")
+	}
+}
+
+func TestLoadSchemaAndExcludedTablesFromDBConcurrently_PreservesAutoIncrement(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+
+	db, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	tables, _, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err)
+	require.Len(t, tables, 30)
+	for i, ts := range tables {
+		require.Contains(t, ts.Schema, fmt.Sprintf("AUTO_INCREMENT=%d", 100+i))
+	}
+}
+
+func TestLoadSchemaAndExcludedTablesFromDBConcurrently_EmptyDatabase(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+
+	db, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, 8)
+	require.NoError(t, err)
+	require.Empty(t, tables)
+	require.Empty(t, excluded)
+}
+
+// A table dropped after it was listed and before it is read fails the load
+// with an error naming that table, and no partial schema is returned.
+func TestLoadSchemaAndExcludedTablesFromDBConcurrently_TableDroppedAfterListing(t *testing.T) {
+	for _, concurrency := range []int{1, 8} {
+		t.Run(fmt.Sprintf("concurrency_%d", concurrency), func(t *testing.T) {
+			dbName, _ := testutils.CreateUniqueTestDatabase(t)
+			createManyTables(t, dbName)
+
+			var once sync.Once
+			db := openWithHook(t, dbName, "SHOW CREATE TABLE `tbl_17`", func(ctx context.Context, conn driver.Conn) {
+				once.Do(func() {
+					_, err := conn.(driver.ExecerContext).ExecContext(ctx, "DROP TABLE `tbl_17`", nil)
+					require.NoError(t, err)
+				})
+			})
+
+			tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(t.Context(), db, concurrency, WithoutUnderscoreTables)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "failed to get CREATE TABLE for tbl_17")
+			require.Nil(t, tables)
+			require.Nil(t, excluded)
+		})
+	}
+}
+
+// Cancelling the context while reads are in flight stops the load with an
+// error naming a table, and no partial schema is returned.
+func TestLoadSchemaAndExcludedTablesFromDBConcurrently_ContextCancelled(t *testing.T) {
+	for _, concurrency := range []int{1, 8} {
+		t.Run(fmt.Sprintf("concurrency_%d", concurrency), func(t *testing.T) {
+			dbName, _ := testutils.CreateUniqueTestDatabase(t)
+			createManyTables(t, dbName)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var once sync.Once
+			db := openWithHook(t, dbName, "SHOW CREATE TABLE", func(context.Context, driver.Conn) {
+				once.Do(cancel)
+			})
+
+			tables, excluded, err := LoadSchemaAndExcludedTablesFromDBConcurrently(ctx, db, concurrency, WithoutUnderscoreTables)
+			require.Error(t, err)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Contains(t, err.Error(), "failed to get CREATE TABLE for tbl_")
+			require.Nil(t, tables)
+			require.Nil(t, excluded)
+		})
+	}
 }

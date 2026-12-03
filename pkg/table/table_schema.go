@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/utils"
+	"golang.org/x/sync/errgroup"
 )
 
 // TableSchema represents a table's name and its raw CREATE TABLE DDL statement.
@@ -147,6 +148,28 @@ func LoadSchemaFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]
 // exclusions keep the order ListBaseTables returned them in. WithStrippedAutoIncrement
 // rewrites DDL rather than excluding a table, so it never appears.
 func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
+	return LoadSchemaAndExcludedTablesFromDBConcurrently(ctx, db, 1, opts...)
+}
+
+// LoadSchemaAndExcludedTablesFromDBConcurrently is
+// LoadSchemaAndExcludedTablesFromDB with a bound on how many SHOW CREATE TABLE
+// statements run at once. Reading a wide schema one table at a time costs one
+// network round trip per table, which dominates when the server is far from
+// the caller; reading several at once overlaps those round trips.
+//
+// A concurrency of 1 or less reads the tables one at a time, exactly as
+// LoadSchemaAndExcludedTablesFromDB does. A larger value runs up to that many
+// reads in parallel. The result is the same either way: tables come back in
+// the order ListBaseTables returned them, the same tables are excluded, and
+// WithStrippedAutoIncrement rewrites the same DDL. The first read to fail
+// cancels the reads still waiting, and its error, which names the table, is
+// returned with no partial schema.
+//
+// Each in-flight read holds its own connection from db's pool. This function
+// never changes the pool's settings: the caller bounds the number of
+// connections, and a pool capped below concurrency simply makes the extra
+// reads wait for a free connection.
+func LoadSchemaAndExcludedTablesFromDBConcurrently(ctx context.Context, db *sql.DB, concurrency int, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
 	optSet := make(map[FilterOption]bool, len(opts))
 	for _, o := range opts {
 		optSet[o] = true
@@ -156,7 +179,7 @@ func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...
 	if err != nil {
 		return nil, nil, err
 	}
-	var tables []TableSchema
+	var toLoad []string
 	var excluded []ExcludedTable
 	for _, name := range tableNames {
 		if optSet[WithoutUnderscoreTables] && strings.HasPrefix(name, "_") {
@@ -167,18 +190,56 @@ func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...
 			excluded = append(excluded, ExcludedTable{Name: name, Filter: WithoutArchiveTables})
 			continue
 		}
+		toLoad = append(toLoad, name)
+	}
+
+	loadOne := func(ctx context.Context, name string) (TableSchema, error) {
 		var tbl, createStmt string
 		err := db.QueryRowContext(ctx, fmt.Sprintf("SHOW CREATE TABLE %s", sqlescape.EscapeIdentifier(name))).Scan(&tbl, &createStmt)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get CREATE TABLE for %s: %w", name, err)
+			return TableSchema{}, fmt.Errorf("failed to get CREATE TABLE for %s: %w", name, err)
 		}
 		if optSet[WithStrippedAutoIncrement] {
 			createStmt, err = StripAutoIncrement(createStmt)
 			if err != nil {
-				return nil, nil, fmt.Errorf("failed to strip AUTO_INCREMENT from CREATE TABLE for %s: %w", name, err)
+				return TableSchema{}, fmt.Errorf("failed to strip AUTO_INCREMENT from CREATE TABLE for %s: %w", name, err)
 			}
 		}
-		tables = append(tables, TableSchema{Name: tbl, Schema: createStmt})
+		return TableSchema{Name: tbl, Schema: createStmt}, nil
+	}
+
+	var tables []TableSchema
+	if concurrency <= 1 {
+		for _, name := range toLoad {
+			ts, err := loadOne(ctx, name)
+			if err != nil {
+				return nil, nil, err
+			}
+			tables = append(tables, ts)
+		}
+		return tables, excluded, nil
+	}
+
+	// Each read writes only its own slot, so the result keeps listing order
+	// without any locking.
+	results := make([]TableSchema, len(toLoad))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for i, name := range toLoad {
+		g.Go(func() error {
+			ts, err := loadOne(gctx, name)
+			if err != nil {
+				return err
+			}
+			results[i] = ts
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, nil, err
+	}
+	if len(results) > 0 {
+		tables = results
 	}
 	return tables, excluded, nil
 }
