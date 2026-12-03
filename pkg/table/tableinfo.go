@@ -38,7 +38,7 @@ type TableInfo struct {
 	sync.Mutex
 
 	db                          *sql.DB
-	EstimatedRows               uint64 // used by the composite chunker for Max
+	EstimatedRows               uint64 // median of the latest row estimates (see rowEstimateWindow); used by the composite chunker for Max
 	SchemaName                  string
 	TableName                   string
 	QuotedTableName             string            // `table` - backtick-quoted table name without schema
@@ -63,6 +63,7 @@ type TableInfo struct {
 	maxValue                    Datum             // known maxValue of pk[0] (using type of PK[0])
 	statisticsLastUpdated       time.Time
 	statisticsLock              sync.Mutex
+	rowEstimateSamples          []uint64 // the latest row estimates read, oldest first; guarded by statisticsLock
 	DisableAutoUpdateStatistics atomic.Bool
 
 	// DisableAnalyze skips the ANALYZE TABLE that setRowEstimate would
@@ -269,7 +270,9 @@ func (t *TableInfo) SetInfo(ctx context.Context) error {
 }
 
 // setRowEstimate is a separate function so it can be repeated continuously
-// Since if a schema migration takes 14 days, it could change.
+// Since if a schema migration takes 14 days, it could change. Each call adds
+// one estimate to the window EstimatedRows is the median of (see
+// rowEstimateWindow).
 func (t *TableInfo) setRowEstimate(ctx context.Context) error {
 	// ANALYZE TABLE refreshes the optimizer's row estimate. It writes to the
 	// statistics tables, so it requires INSERT on the table and a writable
@@ -284,16 +287,51 @@ func (t *TableInfo) setRowEstimate(ctx context.Context) error {
 	// (chunker_composite.go / chunker_optimistic.go), so it is accessed
 	// atomically rather than under the lock. Scan into a local and publish with
 	// an atomic store.
-	var estimatedRows uint64
-	err := t.db.QueryRowContext(ctx, "SELECT IFNULL(table_rows,0) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?", t.TableName).Scan(&estimatedRows)
+	var sampledRows uint64
+	err := t.db.QueryRowContext(ctx, "SELECT IFNULL(table_rows,0) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?", t.TableName).Scan(&sampledRows)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("table %s.%s does not exist", t.SchemaName, t.TableName)
 		}
 		return err
 	}
-	atomic.StoreUint64(&t.EstimatedRows, estimatedRows)
+	atomic.StoreUint64(&t.EstimatedRows, t.recordRowEstimate(sampledRows))
 	return nil
+}
+
+// rowEstimateWindow is how many of the latest row estimates EstimatedRows is
+// the median of. InnoDB estimates a table's rows from a small sample of its
+// pages, so on a table whose rows vary widely in size one estimate can land
+// several times above or below the next. A copy's progress and ETA are measured
+// against EstimatedRows, so a single such sample would make a copy look far
+// from done just as it is nearly finished. The median of the latest few ignores
+// a lone outlier while still following a table that keeps growing.
+const rowEstimateWindow = 5
+
+// recordRowEstimate adds a row estimate read from information_schema to the
+// window and returns the median of the window, the value EstimatedRows
+// reports. The caller must hold statisticsLock.
+func (t *TableInfo) recordRowEstimate(sampledRows uint64) uint64 {
+	t.rowEstimateSamples = append(t.rowEstimateSamples, sampledRows)
+	if excess := len(t.rowEstimateSamples) - rowEstimateWindow; excess > 0 {
+		t.rowEstimateSamples = slices.Delete(t.rowEstimateSamples, 0, excess)
+	}
+	return medianRows(t.rowEstimateSamples)
+}
+
+// medianRows returns the median of samples, the mean of the middle two when
+// there is an even number. It is 0 for no samples.
+func medianRows(samples []uint64) uint64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	sorted := slices.Sorted(slices.Values(samples))
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
+	}
+	lo, hi := sorted[mid-1], sorted[mid]
+	return lo + (hi-lo)/2
 }
 
 func (t *TableInfo) setIndexes(ctx context.Context) error {
