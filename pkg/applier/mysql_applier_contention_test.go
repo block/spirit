@@ -133,13 +133,13 @@ func TestChunkletSurvivesFeedDeadlocks(t *testing.T) {
 	// least once. INSERT IGNORE of rows that already exist still takes the
 	// shared locks duplicate detection needs, so every round contends.
 	deadline := time.Now().Add(60 * time.Second)
-	for round := 0; a.contendedChunklets.Load() == 0; round++ {
+	for round := 0; a.contendedAttempts.Load() == 0; round++ {
 		require.True(t, time.Now().Before(deadline),
 			"no chunklet hit lock contention in %d rounds (%d feed batches committed)", round, feedBatches.Load())
 		_, err := applyChunkAndWait(t, a, chunk, rows)
 		require.NoError(t, err, "round %d", round)
 	}
-	t.Logf("contended chunklet writes: %d, feed batches committed: %d", a.contendedChunklets.Load(), feedBatches.Load())
+	t.Logf("contended chunklet writes: %d, feed batches committed: %d", a.contendedAttempts.Load(), feedBatches.Load())
 
 	// Every key is present exactly once in the UNIQUE index.
 	stopFeed()
@@ -150,24 +150,35 @@ func TestChunkletSurvivesFeedDeadlocks(t *testing.T) {
 	require.Equal(t, numRows, distinctB)
 }
 
-// TestChunkletSplitsAfterDeadlock pins the degrade path deterministically: it
-// stages a deadlock the chunklet is sure to lose, with MaxRetries 1 so
-// RetryableTransaction gives up on it at once. The chunklet must split, write
-// both halves, and report the affected rows summed across them.
-//
-// The cycle: another transaction modifies many rows of a filler table (so it
-// is heavier, and InnoDB rolls back the chunklet rather than it) and locks
-// existing row 7. The chunklet INSERT IGNORE of rows 1-16 inserts 1-6, then
-// waits on row 7 for duplicate detection. The other transaction then locks
-// row 3, which the chunklet holds: a cycle, broken by rolling the chunklet
-// back with 1213.
-func TestChunkletSplitsAfterDeadlock(t *testing.T) {
-	dbConfig := dbconn.NewDBConfig()
+// stagedDeadlock is a chunklet of rows 1-16 that is sure to lose a deadlock,
+// with the transaction it lost to still holding row 12 afterwards.
+type stagedDeadlock struct {
+	targetDB *sql.DB
+	applier  *MySQLApplier
+	holder   *sql.Tx
+	done     chan applyResult
+}
+
+type applyResult struct {
+	affected int64
+	err      error
+}
+
+// stageDeadlock builds the cycle. Another transaction modifies many rows of a
+// filler table (so it is heavier, and InnoDB rolls back the chunklet rather
+// than it) and locks existing row 12. The chunklet INSERT IGNORE of rows 1-16
+// inserts 1-11, then waits on row 12 for duplicate detection. The other
+// transaction then locks row 3, which the chunklet holds: a cycle, broken by
+// rolling the chunklet back with 1213. MaxRetries is 1, so
+// RetryableTransaction gives up on it at once. It returns once the chunklet
+// has lost the deadlock; the holder still holds row 12.
+func stageDeadlock(t *testing.T, dbConfig *dbconn.DBConfig) *stagedDeadlock {
+	t.Helper()
 	dbConfig.MaxRetries = 1
 	targetDB, chunk := contentionTables(t, dbConfig)
 	dbName := chunk.NewTable.SchemaName
 
-	_, err := targetDB.ExecContext(t.Context(), "INSERT INTO dst (id, b, pad) VALUES (7, 7, 'existing')")
+	_, err := targetDB.ExecContext(t.Context(), "INSERT INTO dst (id, b, pad) VALUES (12, 12, 'existing')")
 	require.NoError(t, err)
 	_, err = targetDB.ExecContext(t.Context(), "CREATE TABLE filler (id INT NOT NULL PRIMARY KEY, v INT NOT NULL)")
 	require.NoError(t, err)
@@ -177,11 +188,11 @@ func TestChunkletSplitsAfterDeadlock(t *testing.T) {
 
 	holder, err := targetDB.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
-	defer func() { _ = holder.Rollback() }()
+	t.Cleanup(func() { _ = holder.Rollback() })
 	_, err = holder.ExecContext(t.Context(), "UPDATE filler SET v = v + 1")
 	require.NoError(t, err)
 	var held int
-	require.NoError(t, holder.QueryRowContext(t.Context(), "SELECT id FROM dst WHERE id = 7 FOR UPDATE").Scan(&held))
+	require.NoError(t, holder.QueryRowContext(t.Context(), "SELECT id FROM dst WHERE id = 12 FOR UPDATE").Scan(&held))
 
 	cfg := NewApplierDefaultConfig()
 	cfg.Threads = 1
@@ -189,22 +200,18 @@ func TestChunkletSplitsAfterDeadlock(t *testing.T) {
 	a, err := New([]Target{{DB: targetDB}}, cfg)
 	require.NoError(t, err)
 	require.NoError(t, a.Start(t.Context()))
-	defer func() { require.NoError(t, a.Stop()) }()
+	t.Cleanup(func() { require.NoError(t, a.Stop()) })
 
 	ids := make([]int, 16)
 	for i := range ids {
 		ids[i] = i + 1
 	}
-	type result struct {
-		affected int64
-		err      error
-	}
-	done := make(chan result, 1)
+	done := make(chan applyResult, 1)
 	require.NoError(t, a.Apply(t.Context(), chunk, contentionRows(ids...), func(affected int64, err error) {
-		done <- result{affected, err}
+		done <- applyResult{affected, err}
 	}))
 
-	// Wait until the chunklet is blocked on row 7.
+	// Wait until the chunklet is blocked on row 12.
 	require.Eventually(t, func() bool {
 		var waiting int
 		err := targetDB.QueryRowContext(t.Context(), `SELECT COUNT(*)
@@ -216,26 +223,98 @@ func TestChunkletSplitsAfterDeadlock(t *testing.T) {
 
 	// Close the cycle. The chunklet is the lighter transaction, so it is the
 	// one rolled back, and this lock request then goes through (row 3 no
-	// longer exists, so it matches nothing).
+	// longer exists, so it matches nothing and keeps no lock).
 	_, err = holder.ExecContext(t.Context(), "SELECT id FROM dst WHERE id = 3 FOR UPDATE")
 	require.NoError(t, err, "the chunklet, not the holder, must lose the deadlock")
 	// The holder can proceed before the chunklet's session has returned the
 	// error to the applier.
-	require.Eventually(t, func() bool { return a.contendedChunklets.Load() == 1 }, 10*time.Second, time.Millisecond)
-	// The first half still needs row 7: release it.
-	require.NoError(t, holder.Rollback())
+	require.Eventually(t, func() bool { return a.contendedAttempts.Load() == 1 }, 10*time.Second, time.Millisecond)
+	return &stagedDeadlock{targetDB: targetDB, applier: a, holder: holder, done: done}
+}
 
-	r := <-done
+// TestChunkletSplitsAfterDeadlock: after the chunklet loses the staged
+// deadlock, its first half (rows 1-8) must commit while row 12 is still held,
+// which only a split can do: a retry of all 16 rows would wait on row 12. Once
+// the holder releases row 12 the second half commits, and the affected rows
+// are summed across both statements.
+func TestChunkletSplitsAfterDeadlock(t *testing.T) {
+	s := stageDeadlock(t, dbconn.NewDBConfig())
+
+	require.Eventually(t, func() bool {
+		var firstHalf int
+		err := s.targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM dst WHERE id BETWEEN 1 AND 8").Scan(&firstHalf)
+		return err == nil && firstHalf == 8
+	}, 10*time.Second, 5*time.Millisecond, "the first half must commit while row 12 is still held")
+	require.NoError(t, s.holder.Rollback())
+
+	r := <-s.done
 	require.NoError(t, r.err)
-	require.Equal(t, int64(15), r.affected, "row 7 already existed; the other 15 are new")
-	require.Equal(t, int64(1), a.contendedChunklets.Load(), "only the full chunklet deadlocked")
+	require.Equal(t, int64(15), r.affected, "row 12 already existed; the other 15 are new")
+	require.Equal(t, int64(1), s.applier.contendedAttempts.Load(), "only the full chunklet deadlocked")
 
 	var count int
-	require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM dst").Scan(&count))
+	require.NoError(t, s.targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM dst").Scan(&count))
 	require.Equal(t, 16, count)
 	var pad string
-	require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT pad FROM dst WHERE id = 7").Scan(&pad))
+	require.NoError(t, s.targetDB.QueryRowContext(t.Context(), "SELECT pad FROM dst WHERE id = 12").Scan(&pad))
 	require.Equal(t, "existing", pad, "INSERT IGNORE must not overwrite the existing row")
+}
+
+// TestChunkletDeadlockGiveUpKeepsCause: the chunklet splits after the staged
+// deadlock, and its time bound then ends during the second half's first lock
+// wait on row 12, before that half has seen any contention of its own. The
+// error must still name the deadlock that caused the split, not just the
+// deadline.
+func TestChunkletDeadlockGiveUpKeepsCause(t *testing.T) {
+	SetChunkTaskTimeoutForTest(t, 2*time.Second)
+	dbConfig := dbconn.NewDBConfig()
+	dbConfig.InnodbLockWaitTimeout = 10 // the deadline, not a 1205, must end the wait
+	s := stageDeadlock(t, dbConfig)
+
+	r := <-s.done
+	require.ErrorContains(t, r.err, "Error 1213")
+	require.ErrorIs(t, r.err, context.DeadlineExceeded)
+	require.NotContains(t, r.err.Error(), "\n", "the error is one line")
+}
+
+// TestChunkletRetryStopsOnCancel: Stop while a chunklet is retrying lock
+// contention must end the retry promptly with context.Canceled.
+func TestChunkletRetryStopsOnCancel(t *testing.T) {
+	dbConfig := dbconn.NewDBConfig()
+	dbConfig.MaxRetries = 1
+	dbConfig.InnodbLockWaitTimeout = 1
+	targetDB, chunk := contentionTables(t, dbConfig)
+	_, err := targetDB.ExecContext(t.Context(), "INSERT INTO dst (id, b, pad) VALUES (1, 1, 'existing')")
+	require.NoError(t, err)
+	holder, err := targetDB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback() }()
+	var held int
+	require.NoError(t, holder.QueryRowContext(t.Context(), "SELECT id FROM dst WHERE id = 1 FOR UPDATE").Scan(&held))
+
+	cfg := NewApplierDefaultConfig()
+	cfg.Threads = 1
+	cfg.DBConfig = dbConfig
+	a, err := New([]Target{{DB: targetDB}}, cfg)
+	require.NoError(t, err)
+	require.NoError(t, a.Start(t.Context()))
+	defer func() { require.NoError(t, a.Stop()) }()
+
+	done := make(chan applyResult, 1)
+	require.NoError(t, a.Apply(t.Context(), chunk, contentionRows(1, 2), func(affected int64, err error) {
+		done <- applyResult{affected, err}
+	}))
+	require.Eventually(t, func() bool { return a.contendedAttempts.Load() >= 1 }, 10*time.Second, time.Millisecond)
+	stopped := time.Now()
+	require.NoError(t, a.Stop())
+
+	select {
+	case r := <-done:
+		require.ErrorIs(t, r.err, context.Canceled)
+		require.Less(t, time.Since(stopped), 5*time.Second)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the chunklet kept retrying after Stop")
+	}
 }
 
 // TestChunkletRetriesLockWaitTimeout: another session holds one row of the
@@ -271,18 +350,14 @@ func TestChunkletRetriesLockWaitTimeout(t *testing.T) {
 	for i := range ids {
 		ids[i] = i + 1
 	}
-	type result struct {
-		affected int64
-		err      error
-	}
-	done := make(chan result, 1)
+	done := make(chan applyResult, 1)
 	require.NoError(t, a.Apply(t.Context(), chunk, contentionRows(ids...), func(affected int64, err error) {
-		done <- result{affected, err}
+		done <- applyResult{affected, err}
 	}))
 
 	// Release only after the chunklet has timed out more often than
 	// MaxRetries allows.
-	require.Eventually(t, func() bool { return a.contendedChunklets.Load() >= 2 }, 30*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return a.contendedAttempts.Load() >= 2 }, 30*time.Second, 10*time.Millisecond)
 	require.NoError(t, holder.Rollback())
 
 	r := <-done

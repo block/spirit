@@ -118,6 +118,11 @@ Instead, when a chunklet still loses to contention after `MaxRetries` attempts, 
 
 Committing the halves separately is safe: the chunklets of a chunk already commit independently, the copier only reports the chunk complete once every row is written, and a re-copy's `INSERT IGNORE` skips rows already there.
 
+Two consequences of retrying for up to `chunkTaskTimeout`:
+
+- A chunklet's write time includes its backoffs and retries, so `Stats().WriteTimeP90` rises under contention. The copier autoscaler (`classifyQueue`) only reads a full queue as write-limited when queue wait reaches write time, so contention makes it hold rather than add writers, which would only add contention.
+- A delayed chunklet writes rows read earlier. If the change feed has already applied a `DELETE` for one of those keys, the late `INSERT IGNORE` brings the row back. Any late copy write has this window; retrying widens it from one `MaxRetries` round to as much as `chunkTaskTimeout`. The initial checksum, which repairs what it finds, is the backstop for it, as it is for every other late copy write.
+
 When one chunklet fails, its work is reported failed through the callback and removed. Its sibling chunklets still complete; the coordinator recognises them (`abandonedWork`) and logs them at Debug rather than as completions for unknown work.
 
 ### Async vs Sync Operations

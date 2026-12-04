@@ -65,14 +65,16 @@ type MySQLApplier struct {
 	// arrive after the pendingWork entry is gone; this lets the coordinator
 	// recognise them as the tail of a failure it already reported instead of
 	// logging each as an anomaly. An entry is deleted when its last sibling
-	// arrives. Guarded by pendingMutex.
+	// arrives. If Apply is cancelled before it sent every chunklet of that
+	// work, the unsent ones never arrive and the entry stays: one int per
+	// failed work, for the life of the applier. Guarded by pendingMutex.
 	abandonedWork map[int64]int
 
-	// contendedChunklets counts chunklet writes that RetryableTransaction
-	// gave up on with lock contention and that writeChunklet then backed off
-	// and retried (see insertChunkletRows). Tests read it to prove the
-	// contention path ran.
-	contendedChunklets atomic.Int64
+	// contendedAttempts counts the RetryableTransaction calls on the copy
+	// path, halves included, that gave up with lock contention and that
+	// insertChunkletRows then backed off and retried. Tests read it to prove
+	// the contention path ran.
+	contendedAttempts atomic.Int64
 
 	// Context management
 	cancelFunc context.CancelFunc
@@ -740,7 +742,7 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 		"rowCount", len(chunkletData.rows), "table", mapping.TargetTable().TableName)
 
 	// Execute the batch insert on this shard's database
-	result, err := a.insertChunkletRows(ctx, shard, insertPrefix, valuesClauses, 0)
+	result, err := a.insertChunkletRows(ctx, shard, insertPrefix, valuesClauses, 0, nil)
 	if err != nil {
 		return 0, buildTime, fmt.Errorf("failed to execute chunklet insert on shard %d: %w", shard.shardID, err)
 	}
@@ -785,8 +787,12 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 // only advances its checkpoint past it, once every row was written. A run
 // that fails part way re-copies the chunk, and INSERT IGNORE skips the rows
 // already there.
-func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarget, insertPrefix string, rows []string, depth int) (int64, error) {
-	var contention error // the last contention error, kept for the error a timeout returns
+//
+// contention is the contention error that made the caller split rows off
+// (nil for the whole chunklet). It is kept, and replaced by any later one, so
+// that when ctx ends the returned error names the contention that kept the
+// rows unwritten, not just the deadline.
+func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarget, insertPrefix string, rows []string, depth int, contention error) (int64, error) {
 	for attempt := 0; ; attempt++ {
 		affected, err := dbconn.RetryableTransaction(ctx, shard.writeDB, dbconn.IgnoreDupKeyWarnings, shard.dbConfig, insertPrefix+strings.Join(rows, ", "))
 		if err == nil {
@@ -796,12 +802,12 @@ func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarge
 			// ctx usually ends during an attempt, mid lock wait: report the
 			// contention that kept the rows unwritten, not just the deadline.
 			if contention != nil && ctx.Err() != nil {
-				return 0, fmt.Errorf("gave up after lock contention: %w", errors.Join(contention, err))
+				return 0, contentionGiveUp(contention, err)
 			}
 			return affected, err
 		}
 		contention = err
-		a.contendedChunklets.Add(1)
+		a.contendedAttempts.Add(1)
 		split := dbconn.IsDeadlockError(err) && len(rows) > 1
 		if depth == 0 && attempt == 0 {
 			a.logger.Warn("chunklet insert lost repeatedly to lock contention; backing off and retrying",
@@ -810,21 +816,28 @@ func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarge
 		select {
 		case <-time.After(chunkletContentionBackoff(attempt)):
 		case <-ctx.Done():
-			return 0, fmt.Errorf("gave up after lock contention: %w", errors.Join(err, ctx.Err()))
+			return 0, contentionGiveUp(err, ctx.Err())
 		}
 		if split {
 			mid := len(rows) / 2
-			first, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[:mid], depth+1)
+			first, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[:mid], depth+1, contention)
 			if err != nil {
 				return 0, err
 			}
-			second, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[mid:], depth+1)
+			second, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[mid:], depth+1, contention)
 			if err != nil {
 				return 0, err
 			}
 			return first + second, nil
 		}
 	}
+}
+
+// contentionGiveUp is the error insertChunkletRows returns when ctx ends
+// while it is retrying contention: one line, matching errors.Is and errors.As
+// for both the contention error and the error ctx ended with.
+func contentionGiveUp(contention, err error) error {
+	return fmt.Errorf("gave up after lock contention: %w; %w", contention, err)
 }
 
 // chunkletContentionBackoff is the delay insertChunkletRows waits after the
@@ -862,7 +875,8 @@ func (a *MySQLApplier) feedbackCoordinator(ctx context.Context) {
 					a.abandonedWork[completion.workID] = remaining - 1
 				}
 				a.pendingMutex.Unlock()
-				a.logger.Debug("feedbackCoordinator received completion for work that already failed", "workID", completion.workID)
+				a.logger.Debug("feedbackCoordinator received completion for work that already failed",
+					"workID", completion.workID, "error", completion.err)
 				return
 			}
 			a.pendingMutex.Unlock()
