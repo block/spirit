@@ -271,7 +271,7 @@ func TestIsDeadlockError(t *testing.T) {
 	require.True(t, IsDeadlockError(fmt.Errorf("failed to execute chunklet insert on shard 0: %w", &mysql.MySQLError{Number: 1213})))
 
 	// A lock wait timeout is contention but not a deadlock: the copy path
-	// keeps failing it after MaxRetries rather than splitting around it.
+	// retries it without splitting around it.
 	require.False(t, IsDeadlockError(&mysql.MySQLError{Number: 1205}))
 	require.False(t, IsDeadlockError(nil))
 	require.False(t, IsDeadlockError(errors.New("not a mysql error")))

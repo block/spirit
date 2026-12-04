@@ -69,8 +69,8 @@ type MySQLApplier struct {
 	abandonedWork map[int64]int
 
 	// contendedChunklets counts chunklet writes that RetryableTransaction
-	// gave up on with a deadlock and that writeChunklet then backed off
-	// and split (see insertChunkletRows). Tests read it to prove the
+	// gave up on with lock contention and that writeChunklet then backed off
+	// and retried (see insertChunkletRows). Tests read it to prove the
 	// contention path ran.
 	contendedChunklets atomic.Int64
 
@@ -750,32 +750,35 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 
 // insertChunkletRows writes rows (rendered VALUES tuples) with one INSERT
 // IGNORE through RetryableTransaction, and degrades instead of failing when
-// that statement keeps losing deadlocks (1213).
+// that statement keeps losing to lock contention: a deadlock (1213) or a lock
+// wait timeout (1205).
 //
 // The contention comes from the change feed: its flushes REPLACE rows into the
 // same table, and on every UNIQUE secondary index both statements take
 // next-key locks during duplicate detection, in their own row order. A large
 // INSERT IGNORE overlaps many concurrent REPLACE batches, so it can lose
-// RetryableTransaction's MaxRetries attempts in a row within milliseconds.
-// MaxRetries is not raised for this: it is also the cutover attempt budget.
+// RetryableTransaction's MaxRetries attempts in a row. MaxRetries is not
+// raised for this: it is also the cutover attempt budget. Instead, once
+// RetryableTransaction gives up with contention, this backs off (jittered)
+// and tries again, until ctx ends. writeChunklet caps ctx at chunkTaskTimeout,
+// so a lock that is never released still fails the chunklet.
 //
-// Instead, once RetryableTransaction gives up with a deadlock, this backs off
-// briefly (jittered) and splits rows in half, writing each half as its own
-// statement. A smaller statement holds fewer locks for less time, so it
-// overlaps fewer flushes and loses less work when it is the victim. A single
-// row that still deadlocks is retried with a growing backoff. Everything is
-// bounded by ctx, which writeChunklet caps at chunkTaskTimeout.
+// What it tries again depends on the error:
 //
-// A lock wait timeout (1205) is not handled here, and still fails after
-// MaxRetries attempts. It means one transaction held a lock for
-// innodb_lock_wait_timeout seconds, which no flush statement does: splitting
-// would only repeat that wait once per level, and the row it waits on would
-// still not be written.
-//
-// Each half starts at the shortest backoff. The locks it lost to belong to a
-// flush statement, which finishes in milliseconds; splitting, not waiting, is
-// what makes the next attempt likely to succeed. Only a single row that keeps
-// losing backs off further.
+//   - A deadlock is detected as soon as the cycle forms, so it says the
+//     statement overlapped a flush. The rows are split in half and each half
+//     is written as its own statement. A smaller statement holds fewer locks
+//     for less time, so it overlaps fewer flushes and loses less work when it
+//     is the victim. Each half starts at the shortest backoff: the flush it
+//     lost to finishes in milliseconds, so splitting, not waiting, is what
+//     makes the next attempt likely to succeed. A single row that still
+//     deadlocks is retried with a growing backoff.
+//   - A lock wait timeout means one lock stayed held for
+//     innodb_lock_wait_timeout seconds, for example a flush batch that was
+//     itself queued behind other writes. The same rows are retried after the
+//     backoff, without splitting: the halves would wait on the same lock, one
+//     full lock wait per level, and the row behind it would still not be
+//     written any sooner.
 //
 // Committing the halves separately is safe: the chunklets of one chunk already
 // commit independently, and the copier only reports the chunk complete, and so
@@ -783,22 +786,33 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 // that fails part way re-copies the chunk, and INSERT IGNORE skips the rows
 // already there.
 func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarget, insertPrefix string, rows []string, depth int) (int64, error) {
+	var contention error // the last contention error, kept for the error a timeout returns
 	for attempt := 0; ; attempt++ {
 		affected, err := dbconn.RetryableTransaction(ctx, shard.writeDB, dbconn.IgnoreDupKeyWarnings, shard.dbConfig, insertPrefix+strings.Join(rows, ", "))
-		if err == nil || !dbconn.IsDeadlockError(err) {
+		if err == nil {
+			return affected, nil
+		}
+		if !dbconn.IsLockContentionError(err) {
+			// ctx usually ends during an attempt, mid lock wait: report the
+			// contention that kept the rows unwritten, not just the deadline.
+			if contention != nil && ctx.Err() != nil {
+				return 0, fmt.Errorf("gave up after lock contention: %w", errors.Join(contention, err))
+			}
 			return affected, err
 		}
+		contention = err
 		a.contendedChunklets.Add(1)
+		split := dbconn.IsDeadlockError(err) && len(rows) > 1
 		if depth == 0 && attempt == 0 {
-			a.logger.Warn("chunklet insert lost repeated deadlocks; backing off and splitting it into smaller statements",
-				"shardID", shard.shardID, "rowCount", len(rows), "error", err)
+			a.logger.Warn("chunklet insert lost repeatedly to lock contention; backing off and retrying",
+				"shardID", shard.shardID, "rowCount", len(rows), "split", split, "error", err)
 		}
 		select {
 		case <-time.After(chunkletContentionBackoff(attempt)):
 		case <-ctx.Done():
-			return 0, fmt.Errorf("gave up after repeated deadlocks: %w", errors.Join(err, ctx.Err()))
+			return 0, fmt.Errorf("gave up after lock contention: %w", errors.Join(err, ctx.Err()))
 		}
-		if len(rows) > 1 {
+		if split {
 			mid := len(rows) / 2
 			first, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[:mid], depth+1)
 			if err != nil {
@@ -814,9 +828,9 @@ func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarge
 }
 
 // chunkletContentionBackoff is the delay insertChunkletRows waits after the
-// attempt-th consecutive deadlocked attempt on the same rows, before it writes
-// the halves or retries a single row: 10-20ms at first, doubling to a 1-2s
-// ceiling. The jitter keeps two deadlocked chunklets from retrying in lockstep.
+// attempt-th consecutive contended attempt on the same rows, before it writes
+// the halves or retries the rows: 10-20ms at first, doubling to a 1-2s
+// ceiling. The jitter keeps two contended chunklets from retrying in lockstep.
 // A var so tests can shorten it.
 var chunkletContentionBackoff = func(attempt int) time.Duration {
 	base := min(20*time.Millisecond<<min(attempt, 7), 2*time.Second)

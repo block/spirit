@@ -107,11 +107,16 @@ That is not hypothetical. The previous implementation measured `len(fmt.Sprintf(
 
 **Important**: A single row can exceed the byte budget by itself. In this edge case, the row will be placed in its own chunklet regardless of size, relying on `max_allowed_packet` being large enough. This is rare in practice.
 
-#### Deadlocks with the change feed
+#### Lock contention with the change feed
 
-A chunklet is one `INSERT IGNORE` through `dbconn.RetryableTransaction`, which makes `MaxRetries` attempts. While the copy runs, the change feed's flushes `REPLACE` rows into the same table, and on every UNIQUE secondary index both statements take next-key locks during duplicate detection, each in its own row order. A large chunklet overlaps many flush batches, so it can lose all `MaxRetries` attempts to deadlocks (1213) within milliseconds. `MaxRetries` is not raised for this, because it is also the cutover attempt budget.
+A chunklet is one `INSERT IGNORE` through `dbconn.RetryableTransaction`, which makes `MaxRetries` attempts. While the copy runs, the change feed's flushes `REPLACE` rows into the same table, and on every UNIQUE secondary index both statements take next-key locks during duplicate detection, each in its own row order. A large chunklet overlaps many flush batches, so it can lose all `MaxRetries` attempts to deadlocks (1213) or lock wait timeouts (1205). `MaxRetries` is not raised for this, because it is also the cutover attempt budget.
 
-Instead, when a chunklet still deadlocks after `MaxRetries` attempts, `insertChunkletRows` backs off briefly (10–20ms, jittered) and splits it in half, writing each half as its own statement, recursively. A smaller statement holds fewer locks for less time, so it overlaps fewer flushes and loses less work when InnoDB picks it as the victim. A single row that still deadlocks is retried with a backoff that doubles up to 1–2s. The whole chunklet stays bounded by `chunkTaskTimeout`. Committing the halves separately is safe: the chunklets of a chunk already commit independently, the copier only reports the chunk complete once every row is written, and a re-copy's `INSERT IGNORE` skips rows already there. A lock wait timeout (1205) is not split around: it means a transaction held the lock for `innodb_lock_wait_timeout` seconds, and the chunklet still fails after `MaxRetries` attempts.
+Instead, when a chunklet still loses to contention after `MaxRetries` attempts, `insertChunkletRows` backs off (10–20ms at first, jittered, doubling to 1–2s) and tries again, until `chunkTaskTimeout` ends; a lock that is never released still fails the chunklet, with the contention error joined to the deadline.
+
+- On a deadlock it splits the rows in half and writes each half as its own statement, recursively. A smaller statement holds fewer locks for less time, so it overlaps fewer flushes and loses less work when InnoDB picks it as the victim. Each half starts at the shortest backoff; a single row that still deadlocks backs off further.
+- On a lock wait timeout it retries the same rows without splitting: the halves would wait on the same held lock, one full `innodb_lock_wait_timeout` per level.
+
+Committing the halves separately is safe: the chunklets of a chunk already commit independently, the copier only reports the chunk complete once every row is written, and a re-copy's `INSERT IGNORE` skips rows already there.
 
 When one chunklet fails, its work is reported failed through the callback and removed. Its sibling chunklets still complete; the coordinator recognises them (`abandonedWork`) and logs them at Debug rather than as completions for unknown work.
 

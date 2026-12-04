@@ -238,6 +238,62 @@ func TestChunkletSplitsAfterDeadlock(t *testing.T) {
 	require.Equal(t, "existing", pad, "INSERT IGNORE must not overwrite the existing row")
 }
 
+// TestChunkletRetriesLockWaitTimeout: another session holds one row of the
+// chunklet locked for longer than MaxRetries lock waits. The chunklet must
+// keep retrying past MaxRetries, without splitting, and succeed once the lock
+// is released.
+func TestChunkletRetriesLockWaitTimeout(t *testing.T) {
+	dbConfig := dbconn.NewDBConfig()
+	dbConfig.MaxRetries = 1
+	dbConfig.InnodbLockWaitTimeout = 1
+	targetDB, chunk := contentionTables(t, dbConfig)
+
+	_, err := targetDB.ExecContext(t.Context(), "INSERT INTO dst (id, b, pad) VALUES (7, 7, 'existing')")
+	require.NoError(t, err)
+
+	// INSERT IGNORE needs a shared lock on row 7 to detect the duplicate, so
+	// every attempt waits innodb_lock_wait_timeout and fails with 1205.
+	holder, err := targetDB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback() }()
+	var held int
+	require.NoError(t, holder.QueryRowContext(t.Context(), "SELECT id FROM dst WHERE id = 7 FOR UPDATE").Scan(&held))
+
+	cfg := NewApplierDefaultConfig()
+	cfg.Threads = 1
+	cfg.DBConfig = dbConfig
+	a, err := New([]Target{{DB: targetDB}}, cfg)
+	require.NoError(t, err)
+	require.NoError(t, a.Start(t.Context()))
+	defer func() { require.NoError(t, a.Stop()) }()
+
+	ids := make([]int, 16)
+	for i := range ids {
+		ids[i] = i + 1
+	}
+	type result struct {
+		affected int64
+		err      error
+	}
+	done := make(chan result, 1)
+	require.NoError(t, a.Apply(t.Context(), chunk, contentionRows(ids...), func(affected int64, err error) {
+		done <- result{affected, err}
+	}))
+
+	// Release only after the chunklet has timed out more often than
+	// MaxRetries allows.
+	require.Eventually(t, func() bool { return a.contendedChunklets.Load() >= 2 }, 30*time.Second, 10*time.Millisecond)
+	require.NoError(t, holder.Rollback())
+
+	r := <-done
+	require.NoError(t, r.err)
+	require.Equal(t, int64(15), r.affected, "row 7 already existed; the other 15 are new")
+
+	var count int
+	require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM dst").Scan(&count))
+	require.Equal(t, 16, count)
+}
+
 // countingHandler counts records by message, at every level.
 type countingHandler struct {
 	mu     *sync.Mutex
