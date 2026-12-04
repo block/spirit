@@ -376,7 +376,7 @@ func addsOrDropsColumns(alter *ast.AlterTableStmt) bool {
 	return false
 }
 
-// orderedColumn is one column in the column order columnOrderChanges
+// orderedColumn is one column in the column order simulateColumnOrder
 // simulates. original is its name in current, or "" for a column the
 // statement adds.
 type orderedColumn struct {
@@ -385,12 +385,47 @@ type orderedColumn struct {
 
 // columnOrderChanges reports whether the statement changes the relative order
 // of the columns current has and the statement keeps, and names the first
-// column it moves with FIRST or AFTER. It applies the statement's column
-// clauses in order to current's column order. A clause it cannot place — a
-// column or AFTER reference it does not find — makes the answer false, as
-// does a statement that only adds or drops columns.
+// column it moves with FIRST or AFTER. A clause simulateColumnOrder cannot
+// place makes the answer false, as does a statement that only adds or drops
+// columns.
 func columnOrderChanges(alter *ast.AlterTableStmt, current *CreateTable) (column string, changed bool) {
-	order := make([]orderedColumn, 0, len(current.Columns))
+	order, moved, ok := simulateColumnOrder(alter, current)
+	if !ok {
+		return "", false
+	}
+	if moved == "" {
+		return "", false
+	}
+	var after []string
+	for _, col := range order {
+		if col.original != "" {
+			after = append(after, strings.ToLower(col.original))
+		}
+	}
+	kept := make(map[string]bool, len(after))
+	for _, name := range after {
+		kept[name] = true
+	}
+	var before []string
+	for _, col := range current.Columns {
+		if name := strings.ToLower(col.Name); kept[name] {
+			before = append(before, name)
+		}
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			return moved, true
+		}
+	}
+	return "", false
+}
+
+// simulateColumnOrder applies the statement's column clauses in order to
+// current's column order and returns the order they leave, with the name of
+// the first existing column a MODIFY or CHANGE moves with FIRST or AFTER. ok is
+// false when a clause names a column or AFTER reference it does not find.
+func simulateColumnOrder(alter *ast.AlterTableStmt, current *CreateTable) (order []orderedColumn, moved string, ok bool) {
+	order = make([]orderedColumn, 0, len(current.Columns))
 	for _, col := range current.Columns {
 		order = append(order, orderedColumn{name: col.Name, original: col.Name})
 	}
@@ -425,47 +460,46 @@ func columnOrderChanges(alter *ast.AlterTableStmt, current *CreateTable) (column
 		order = append(order[:at], append([]orderedColumn{col}, order[at:]...)...)
 		return true
 	}
-	moved := ""
 	for _, spec := range alter.Specs {
 		switch spec.Tp { //nolint:exhaustive
 		case ast.AlterTableDropColumn:
 			if spec.OldColumnName == nil {
-				return "", false
+				return nil, "", false
 			}
 			i := find(spec.OldColumnName.Name.O)
 			if i < 0 {
-				return "", false
+				return nil, "", false
 			}
 			order = append(order[:i], order[i+1:]...)
 		case ast.AlterTableAddColumns:
 			for _, col := range spec.NewColumns {
 				if !insert(orderedColumn{name: col.Name.Name.O}, spec.Position) {
-					return "", false
+					return nil, "", false
 				}
 			}
 		case ast.AlterTableRenameColumn:
 			if spec.OldColumnName == nil || spec.NewColumnName == nil {
-				return "", false
+				return nil, "", false
 			}
 			i := find(spec.OldColumnName.Name.O)
 			if i < 0 {
-				return "", false
+				return nil, "", false
 			}
 			order[i].name = spec.NewColumnName.Name.O
 		case ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
 			if len(spec.NewColumns) == 0 {
-				return "", false
+				return nil, "", false
 			}
 			oldName := spec.NewColumns[0].Name.Name.O
 			if spec.Tp == ast.AlterTableChangeColumn {
 				if spec.OldColumnName == nil {
-					return "", false
+					return nil, "", false
 				}
 				oldName = spec.OldColumnName.Name.O
 			}
 			i := find(oldName)
 			if i < 0 {
-				return "", false
+				return nil, "", false
 			}
 			col := order[i]
 			col.name = spec.NewColumns[0].Name.Name.O
@@ -475,38 +509,14 @@ func columnOrderChanges(alter *ast.AlterTableStmt, current *CreateTable) (column
 			}
 			order = append(order[:i], order[i+1:]...)
 			if !insert(col, spec.Position) {
-				return "", false
+				return nil, "", false
 			}
 			if moved == "" && col.original != "" {
 				moved = col.name
 			}
 		}
 	}
-	if moved == "" {
-		return "", false
-	}
-	var after []string
-	for _, col := range order {
-		if col.original != "" {
-			after = append(after, strings.ToLower(col.original))
-		}
-	}
-	kept := make(map[string]bool, len(after))
-	for _, name := range after {
-		kept[name] = true
-	}
-	var before []string
-	for _, col := range current.Columns {
-		if name := strings.ToLower(col.Name); kept[name] {
-			before = append(before, name)
-		}
-	}
-	for i := range before {
-		if before[i] != after[i] {
-			return moved, true
-		}
-	}
-	return "", false
+	return order, moved, true
 }
 
 // named describes a clause by the identifier it names, or with fallback when
