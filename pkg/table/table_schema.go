@@ -162,7 +162,25 @@ func LoadSchemaFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]
 // exclusions keep the order ListBaseTables returned them in. WithStrippedAutoIncrement
 // rewrites DDL rather than excluding a table, so it never appears.
 func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
-	return loadSchema(ctx, db, SchemaLoadConcurrency, opts...)
+	return loadSchema(ctx, db, SchemaLoadConcurrency, nil, opts...)
+}
+
+// LoadSchemaKeepingTablesFromDB is LoadSchemaAndExcludedTablesFromDB with the
+// tables named in keep exempt from the name filters, WithoutUnderscoreTables
+// and WithoutArchiveTables. A kept table is loaded like any other table, its
+// DDL rewritten by the same options, and it is never reported as excluded. A
+// caller that must act on specific tables a name filter hides (dropping a
+// named _old_orders while still excluding every other underscore table, say)
+// gets their definitions from this one read path rather than from a second
+// SHOW CREATE TABLE of its own.
+//
+// Names match exactly and case-sensitively against the base table names
+// ListBaseTables returns. A name that matches no base table, including the
+// name of a view, is not an error: it is simply absent from the result, so a
+// caller that requires a table to exist checks the returned names. An empty
+// keep list loads exactly what LoadSchemaAndExcludedTablesFromDB does.
+func LoadSchemaKeepingTablesFromDB(ctx context.Context, db *sql.DB, keep []string, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
+	return loadSchema(ctx, db, SchemaLoadConcurrency, keep, opts...)
 }
 
 // SchemaLoadConcurrency bounds how many SHOW CREATE TABLE reads a load runs at
@@ -172,7 +190,7 @@ func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...
 // overlaps those round trips without opening many connections.
 const SchemaLoadConcurrency = 8
 
-// loadSchema is LoadSchemaAndExcludedTablesFromDB with an explicit bound on
+// loadSchema is LoadSchemaKeepingTablesFromDB with an explicit bound on
 // how many SHOW CREATE TABLE statements run at once. A concurrency of 1 or less
 // reads the tables one at a time; a larger value runs up to that many reads in
 // parallel. The result is the same either way: tables come back in listing
@@ -181,10 +199,14 @@ const SchemaLoadConcurrency = 8
 // error, which names the table, is returned with no partial schema. A load the
 // caller cancels also returns an error and no partial schema, even when no read
 // failed.
-func loadSchema(ctx context.Context, db *sql.DB, concurrency int, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
+func loadSchema(ctx context.Context, db *sql.DB, concurrency int, keep []string, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
 	optSet := make(map[FilterOption]bool, len(opts))
 	for _, o := range opts {
 		optSet[o] = true
+	}
+	keepSet := make(map[string]bool, len(keep))
+	for _, name := range keep {
+		keepSet[name] = true
 	}
 
 	tableNames, err := ListBaseTables(ctx, db)
@@ -194,6 +216,10 @@ func loadSchema(ctx context.Context, db *sql.DB, concurrency int, opts ...Filter
 	var toLoad []string
 	var excluded []ExcludedTable
 	for _, name := range tableNames {
+		if keepSet[name] {
+			toLoad = append(toLoad, name)
+			continue
+		}
 		if optSet[WithoutUnderscoreTables] && strings.HasPrefix(name, "_") {
 			excluded = append(excluded, ExcludedTable{Name: name, Filter: WithoutUnderscoreTables})
 			continue

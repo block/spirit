@@ -270,6 +270,94 @@ func TestLoadSchemaAndExcludedTablesFromDB_ReportsFirstMatchingFilter(t *testing
 	require.Equal(t, []ExcludedTable{{Name: "_users_archive_2024", Filter: WithoutUnderscoreTables}}, excluded)
 }
 
+// A kept table comes back as if no name filter applied to it: same DDL form as
+// an unfiltered load, counter stripped by the same option, and not reported as
+// excluded. Tables the filters match but nobody named stay excluded, and kept
+// names that match no table, or match one only case-insensitively, are absent.
+func TestLoadSchemaKeepingTablesFromDB(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE users (
+		id bigint unsigned NOT NULL AUTO_INCREMENT,
+		PRIMARY KEY (id)
+	) ENGINE=InnoDB AUTO_INCREMENT=500 DEFAULT CHARSET=utf8mb4`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE _old_orders (
+		id bigint unsigned NOT NULL AUTO_INCREMENT,
+		PRIMARY KEY (id)
+	) ENGINE=InnoDB AUTO_INCREMENT=700 DEFAULT CHARSET=utf8mb4`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE orders_archive_2024 (
+		id bigint unsigned NOT NULL AUTO_INCREMENT,
+		PRIMARY KEY (id)
+	) ENGINE=InnoDB AUTO_INCREMENT=900 DEFAULT CHARSET=utf8mb4`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE _shadow (id bigint NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE users_archive_2023 (id bigint NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB`)
+
+	db, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	keep := []string{"_old_orders", "orders_archive_2024", "no_such_table", "_SHADOW"}
+
+	// The unfiltered load is the reference form for every table's DDL.
+	unfiltered, err := LoadSchemaFromDB(t.Context(), db, WithStrippedAutoIncrement)
+	require.NoError(t, err)
+	want := schemasByName(unfiltered)
+
+	tables, excluded, err := LoadSchemaKeepingTablesFromDB(t.Context(), db, keep,
+		WithoutUnderscoreTables,
+		WithoutArchiveTables,
+		WithStrippedAutoIncrement,
+	)
+	require.NoError(t, err)
+	got := schemasByName(tables)
+	require.Len(t, tables, 3)
+	for _, name := range []string{"users", "_old_orders", "orders_archive_2024"} {
+		require.Contains(t, got, name)
+		require.Equal(t, want[name], got[name], name)
+		require.NotContains(t, got[name], "AUTO_INCREMENT=", name)
+		require.Contains(t, got[name], "`id` bigint unsigned NOT NULL AUTO_INCREMENT", name)
+	}
+	require.Equal(t, []ExcludedTable{
+		{Name: "_shadow", Filter: WithoutUnderscoreTables},
+		{Name: "users_archive_2023", Filter: WithoutArchiveTables},
+	}, excluded)
+
+	// Without WithStrippedAutoIncrement a kept table keeps its counter, as
+	// every other table does.
+	raw, _, err := LoadSchemaKeepingTablesFromDB(t.Context(), db, keep, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err)
+	rawByName := schemasByName(raw)
+	require.Contains(t, rawByName["users"], "AUTO_INCREMENT=500")
+	require.Contains(t, rawByName["_old_orders"], "AUTO_INCREMENT=700")
+	require.Contains(t, rawByName["orders_archive_2024"], "AUTO_INCREMENT=900")
+}
+
+// An empty keep list, nil or not, loads exactly what
+// LoadSchemaAndExcludedTablesFromDB does.
+func TestLoadSchemaKeepingTablesFromDB_EmptyKeep(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+
+	db, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	optionSets := [][]FilterOption{
+		nil,
+		{WithoutUnderscoreTables, WithoutArchiveTables},
+		{WithoutUnderscoreTables, WithoutArchiveTables, WithStrippedAutoIncrement},
+	}
+	for _, opts := range optionSets {
+		wantTables, wantExcluded, err := LoadSchemaAndExcludedTablesFromDB(t.Context(), db, opts...)
+		require.NoError(t, err)
+		for _, keep := range [][]string{nil, {}} {
+			gotTables, gotExcluded, err := LoadSchemaKeepingTablesFromDB(t.Context(), db, keep, opts...)
+			require.NoError(t, err)
+			require.Equal(t, wantTables, gotTables, "keep %#v, options %v", keep, opts)
+			require.Equal(t, wantExcluded, gotExcluded, "keep %#v, options %v", keep, opts)
+		}
+	}
+}
+
 func TestListBaseTables(t *testing.T) {
 	dbName, _ := testutils.CreateUniqueTestDatabase(t)
 	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE users (id bigint NOT NULL, active tinyint NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB`)
@@ -449,7 +537,7 @@ func TestLoadSchemaConcurrency_MatchesSerial(t *testing.T) {
 		{WithStrippedAutoIncrement},
 	}
 	for _, opts := range optionSets {
-		wantTables, wantExcluded, err := loadSchema(t.Context(), db, 1, opts...)
+		wantTables, wantExcluded, err := loadSchema(t.Context(), db, 1, nil, opts...)
 		require.NoError(t, err)
 
 		// The exported loaders read concurrently by default and must return
@@ -462,7 +550,7 @@ func TestLoadSchemaConcurrency_MatchesSerial(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, wantTables, plainTables, "LoadSchemaFromDB, options %v", opts)
 		for _, concurrency := range []int{-1, 0, 1, 2, 8, 100} {
-			gotTables, gotExcluded, err := loadSchema(t.Context(), db, concurrency, opts...)
+			gotTables, gotExcluded, err := loadSchema(t.Context(), db, concurrency, nil, opts...)
 			require.NoError(t, err, "concurrency %d, options %v", concurrency, opts)
 			require.Equal(t, wantTables, gotTables, "concurrency %d, options %v", concurrency, opts)
 			require.Equal(t, wantExcluded, gotExcluded, "concurrency %d, options %v", concurrency, opts)
@@ -471,7 +559,7 @@ func TestLoadSchemaConcurrency_MatchesSerial(t *testing.T) {
 
 	// Spot-check the filtered, concurrent result itself rather than only its
 	// agreement with the serial path.
-	tables, excluded, err := loadSchema(t.Context(), db, 8,
+	tables, excluded, err := loadSchema(t.Context(), db, 8, nil,
 		WithoutUnderscoreTables, WithoutArchiveTables, WithStrippedAutoIncrement)
 	require.NoError(t, err)
 	require.Len(t, tables, 30)
@@ -491,7 +579,7 @@ func TestLoadSchemaConcurrency_PreservesAutoIncrement(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	tables, _, err := loadSchema(t.Context(), db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	tables, _, err := loadSchema(t.Context(), db, 8, nil, WithoutUnderscoreTables, WithoutArchiveTables)
 	require.NoError(t, err)
 	require.Len(t, tables, 30)
 	for i, ts := range tables {
@@ -506,7 +594,7 @@ func TestLoadSchemaConcurrency_EmptyDatabase(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	tables, excluded, err := loadSchema(t.Context(), db, 8)
+	tables, excluded, err := loadSchema(t.Context(), db, 8, nil)
 	require.NoError(t, err)
 	require.Empty(t, tables)
 	require.Empty(t, excluded)
@@ -530,7 +618,7 @@ func TestLoadSchemaConcurrency_TableDroppedAfterListing(t *testing.T) {
 				})
 			})
 
-			tables, excluded, err := loadSchema(t.Context(), db, concurrency, WithoutUnderscoreTables)
+			tables, excluded, err := loadSchema(t.Context(), db, concurrency, nil, WithoutUnderscoreTables)
 			require.NoError(t, dropErr)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "failed to get CREATE TABLE for tbl_17")
@@ -559,7 +647,7 @@ func TestLoadSchemaConcurrency_CancelledAfterListing(t *testing.T) {
 			db := sql.OpenDB(&hookConnector{drv: drv, dsn: dsn, match: "SHOW FULL TABLES", afterRows: cancel})
 			t.Cleanup(func() { _ = db.Close() })
 
-			tables, excluded, err := loadSchema(ctx, db, concurrency, WithoutUnderscoreTables)
+			tables, excluded, err := loadSchema(ctx, db, concurrency, nil, WithoutUnderscoreTables)
 			require.Error(t, err)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Nil(t, tables)
@@ -583,7 +671,7 @@ func TestLoadSchemaConcurrency_ContextCancelled(t *testing.T) {
 				once.Do(cancel)
 			})
 
-			tables, excluded, err := loadSchema(ctx, db, concurrency, WithoutUnderscoreTables)
+			tables, excluded, err := loadSchema(ctx, db, concurrency, nil, WithoutUnderscoreTables)
 			require.Error(t, err)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Contains(t, err.Error(), "failed to get CREATE TABLE for tbl_")
