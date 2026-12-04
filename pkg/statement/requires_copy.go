@@ -29,8 +29,8 @@ import (
 //     PRIMARY KEY.
 //   - ADD COLUMN of a column that is AUTO_INCREMENT, a STORED generated column,
 //     or one declared PRIMARY KEY or UNIQUE.
-//   - The table options ENGINE, ROW_FORMAT and KEY_BLOCK_SIZE, and FORCE,
-//     each of which rebuilds the table.
+//   - The table options ENGINE, ROW_FORMAT, KEY_BLOCK_SIZE and ENCRYPTION,
+//     and FORCE, each of which rebuilds the table.
 //
 // With current, the table's definition as it stands (normally its SHOW CREATE
 // TABLE), these also answer true:
@@ -123,6 +123,8 @@ func neverInstantClause(spec *ast.AlterTableSpec) string {
 				return "sets ROW_FORMAT"
 			case ast.TableOptionKeyBlockSize:
 				return "sets KEY_BLOCK_SIZE"
+			case ast.TableOptionEncryption:
+				return "sets ENCRYPTION"
 			}
 		}
 	}

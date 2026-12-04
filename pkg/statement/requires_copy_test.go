@@ -48,6 +48,7 @@ var requiresCopyCases = []requiresCopyCase{
 	{name: "add unique column", alter: "ADD COLUMN `slug` varchar(64) UNIQUE", requires: true, reason: "adds column `slug` with a unique key"},
 	{name: "null rebuild", alter: "ENGINE=InnoDB", requires: true, reason: "sets ENGINE"},
 	{name: "row format", alter: "ROW_FORMAT=COMPACT", requires: true, reason: "sets ROW_FORMAT"},
+	{name: "encryption", alter: "ENCRYPTION='N'", requires: true, reason: "sets ENCRYPTION"},
 	{name: "force", alter: "FORCE", requires: true, reason: "forces a table rebuild"},
 
 	// Clauses judged against the current definition.
