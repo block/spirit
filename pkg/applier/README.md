@@ -107,6 +107,24 @@ That is not hypothetical. The previous implementation measured `len(fmt.Sprintf(
 
 **Important**: A single row can exceed the byte budget by itself. In this edge case, the row will be placed in its own chunklet regardless of size, relying on `max_allowed_packet` being large enough. This is rare in practice.
 
+#### Lock contention with the change feed
+
+A chunklet is one `INSERT IGNORE` through `dbconn.RetryableTransaction`, which makes `MaxRetries` attempts. While the copy runs, the change feed's flushes `REPLACE` rows into the same table, and on every UNIQUE secondary index both statements take next-key locks during duplicate detection, each in its own row order. A large chunklet overlaps many flush batches, so it can lose all `MaxRetries` attempts to deadlocks (1213) or lock wait timeouts (1205). `MaxRetries` is not raised for this, because it is also the cutover attempt budget.
+
+Instead, when a chunklet still loses to contention after `MaxRetries` attempts, `insertChunkletRows` backs off (10–20ms at first, jittered, doubling to 1–2s) and tries again, until `chunkTaskTimeout` ends; a lock that is never released still fails the chunklet, with the contention error joined to the deadline.
+
+- On a deadlock it splits the rows in half and writes each half as its own statement, recursively. A smaller statement holds fewer locks for less time, so it overlaps fewer flushes and loses less work when InnoDB picks it as the victim. Each half starts at the shortest backoff; a single row that still deadlocks backs off further.
+- On a lock wait timeout it retries the same rows without splitting: the halves would wait on the same held lock, one full `innodb_lock_wait_timeout` per level.
+
+Committing the halves separately is safe: the chunklets of a chunk already commit independently, the copier only reports the chunk complete once every row is written, and a re-copy's `INSERT IGNORE` skips rows already there.
+
+Two consequences of retrying for up to `chunkTaskTimeout`:
+
+- A chunklet's write time includes its backoffs and retries, so `Stats().WriteTimeP90` rises under contention. The copier autoscaler (`classifyQueue`) only reads a full queue as write-limited when queue wait reaches write time, so contention makes it hold rather than add writers, which would only add contention.
+- A delayed chunklet writes rows read earlier. If the change feed has already applied a `DELETE` for one of those keys, the late `INSERT IGNORE` brings the row back. Any late copy write has this window; retrying widens it from one `MaxRetries` round to as much as `chunkTaskTimeout`. The initial checksum, which repairs what it finds, is the backstop for it, as it is for every other late copy write.
+
+When one chunklet fails, its work is reported failed through the callback and removed. Its sibling chunklets still complete; the coordinator recognises them (`abandonedWork`) and logs them at Debug rather than as completions for unknown work.
+
 ### Async vs Sync Operations
 
 The applier interface provides both asynchronous and synchronous methods:

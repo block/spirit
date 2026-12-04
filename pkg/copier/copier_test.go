@@ -324,8 +324,9 @@ func TestLockWaitTimeoutIsRetyable(t *testing.T) {
 }
 
 // TestLockWaitTimeoutRetryExceeded verifies that a write which keeps timing
-// out on a row lock is attempted MaxRetries times, each in a new transaction,
-// and then fails the copy.
+// out on a row lock is retried past MaxRetries, each attempt in a new
+// transaction, until the chunklet's time bound (chunkTaskTimeout) ends, and
+// then fails the copy with the lock wait timeout.
 func TestLockWaitTimeoutRetryExceeded(t *testing.T) {
 	testutils.RunSQL(t, "DROP TABLE IF EXISTS lock2t1, lock2t2")
 	testutils.RunSQL(t, "CREATE TABLE lock2t1 (a INT NOT NULL, b INT, c INT, PRIMARY KEY (a))")
@@ -353,6 +354,9 @@ func TestLockWaitTimeoutRetryExceeded(t *testing.T) {
 
 	// The retry budget is the applier's DBConfig, not the pool's: give the
 	// applier this test's config, so MaxRetries applies to its writes.
+	// MaxRetries attempts of 1s lock wait each make one round; 4s leaves room
+	// for a second round, which is what shows contention retries past MaxRetries.
+	applier.SetChunkTaskTimeoutForTest(t, 4*time.Second)
 	cfg := NewCopierDefaultConfig()
 	cfg.Applier, err = applier.New([]applier.Target{{DB: db}}, &applier.ApplierConfig{
 		Logger:   slog.Default(),
@@ -378,7 +382,8 @@ func TestLockWaitTimeoutRetryExceeded(t *testing.T) {
 	for runErr == nil {
 		select {
 		case runErr = <-done:
-			require.Error(t, runErr, "the copy must fail once its retries are exhausted")
+			require.ErrorContains(t, runErr, "Error 1205", "the copy must fail with the lock wait timeout")
+			require.ErrorContains(t, runErr, "deadline exceeded", "the copy must fail once the chunklet's time bound ends")
 		case <-ticker.C:
 			ids, err := lockWaiters(t.Context(), db, "lock2t2")
 			require.NoError(t, err)
@@ -390,7 +395,7 @@ func TestLockWaitTimeoutRetryExceeded(t *testing.T) {
 		}
 	}
 	release()
-	require.Len(t, attempts, config.MaxRetries, "each of the MaxRetries attempts must wait on the lock in its own transaction")
+	require.Greater(t, len(attempts), config.MaxRetries, "lock waits must be retried past MaxRetries, each attempt in its own transaction")
 }
 
 func TestCopierValidation(t *testing.T) {
