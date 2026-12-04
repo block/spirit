@@ -107,6 +107,14 @@ That is not hypothetical. The previous implementation measured `len(fmt.Sprintf(
 
 **Important**: A single row can exceed the byte budget by itself. In this edge case, the row will be placed in its own chunklet regardless of size, relying on `max_allowed_packet` being large enough. This is rare in practice.
 
+#### Deadlocks with the change feed
+
+A chunklet is one `INSERT IGNORE` through `dbconn.RetryableTransaction`, which makes `MaxRetries` attempts. While the copy runs, the change feed's flushes `REPLACE` rows into the same table, and on every UNIQUE secondary index both statements take next-key locks during duplicate detection, each in its own row order. A large chunklet overlaps many flush batches, so it can lose all `MaxRetries` attempts to deadlocks (1213) within milliseconds. `MaxRetries` is not raised for this, because it is also the cutover attempt budget.
+
+Instead, when a chunklet still deadlocks after `MaxRetries` attempts, `insertChunkletRows` backs off briefly (10–20ms, jittered) and splits it in half, writing each half as its own statement, recursively. A smaller statement holds fewer locks for less time, so it overlaps fewer flushes and loses less work when InnoDB picks it as the victim. A single row that still deadlocks is retried with a backoff that doubles up to 1–2s. The whole chunklet stays bounded by `chunkTaskTimeout`. Committing the halves separately is safe: the chunklets of a chunk already commit independently, the copier only reports the chunk complete once every row is written, and a re-copy's `INSERT IGNORE` skips rows already there. A lock wait timeout (1205) is not split around: it means a transaction held the lock for `innodb_lock_wait_timeout` seconds, and the chunklet still fails after `MaxRetries` attempts.
+
+When one chunklet fails, its work is reported failed through the callback and removed. Its sibling chunklets still complete; the coordinator recognises them (`abandonedWork`) and logs them at Debug rather than as completions for unknown work.
+
 ### Async vs Sync Operations
 
 The applier interface provides both asynchronous and synchronous methods:

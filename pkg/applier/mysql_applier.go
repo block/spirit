@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -58,6 +59,20 @@ type MySQLApplier struct {
 	pendingMutex      sync.Mutex
 	callbacksInFlight int          // claimed work whose callback has not returned yet; guarded by pendingMutex
 	nextWorkID        atomic.Int64 // Atomic counter for work IDs
+
+	// abandonedWork counts, per workID, the sibling chunklets still
+	// outstanding when a chunklet error claimed the work. Their completions
+	// arrive after the pendingWork entry is gone; this lets the coordinator
+	// recognise them as the tail of a failure it already reported instead of
+	// logging each as an anomaly. An entry is deleted when its last sibling
+	// arrives. Guarded by pendingMutex.
+	abandonedWork map[int64]int
+
+	// contendedChunklets counts chunklet writes that RetryableTransaction
+	// gave up on with a deadlock and that writeChunklet then backed off
+	// and split (see insertChunkletRows). Tests read it to prove the
+	// contention path ran.
+	contendedChunklets atomic.Int64
 
 	// Context management
 	cancelFunc context.CancelFunc
@@ -190,12 +205,13 @@ func New(targets []Target, cfg *ApplierConfig) (*MySQLApplier, error) {
 	}
 
 	return &MySQLApplier{
-		shards:      shards,
-		targets:     targets,
-		logger:      cfg.Logger,
-		metricsSink: cfg.MetricsSink,
-		unsharded:   len(shards) == 1 && shards[0].keyRange.coversAll(),
-		pendingWork: make(map[int64]*pendingWork),
+		shards:        shards,
+		targets:       targets,
+		logger:        cfg.Logger,
+		metricsSink:   cfg.MetricsSink,
+		unsharded:     len(shards) == 1 && shards[0].keyRange.coversAll(),
+		pendingWork:   make(map[int64]*pendingWork),
+		abandonedWork: make(map[int64]int),
 	}, nil
 }
 
@@ -713,10 +729,9 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 	// Build the INSERT statement — target columns, with renames applied.
 	// Note: We use just the table name, not the fully qualified name, because
 	// the database connection (shard.writeDB) already determines which database to write to
-	query := fmt.Sprintf("INSERT IGNORE INTO %s (%s) VALUES %s",
+	insertPrefix := fmt.Sprintf("INSERT IGNORE INTO %s (%s) VALUES ",
 		mapping.TargetTable().QuotedTableName,
 		targetColumnList,
-		strings.Join(valuesClauses, ", "),
 	)
 
 	buildTime := time.Since(buildStart)
@@ -725,12 +740,87 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 		"rowCount", len(chunkletData.rows), "table", mapping.TargetTable().TableName)
 
 	// Execute the batch insert on this shard's database
-	result, err := dbconn.RetryableTransaction(ctx, shard.writeDB, dbconn.IgnoreDupKeyWarnings, shard.dbConfig, query)
+	result, err := a.insertChunkletRows(ctx, shard, insertPrefix, valuesClauses, 0)
 	if err != nil {
 		return 0, buildTime, fmt.Errorf("failed to execute chunklet insert on shard %d: %w", shard.shardID, err)
 	}
 
 	return result, buildTime, nil
+}
+
+// insertChunkletRows writes rows (rendered VALUES tuples) with one INSERT
+// IGNORE through RetryableTransaction, and degrades instead of failing when
+// that statement keeps losing deadlocks (1213).
+//
+// The contention comes from the change feed: its flushes REPLACE rows into the
+// same table, and on every UNIQUE secondary index both statements take
+// next-key locks during duplicate detection, in their own row order. A large
+// INSERT IGNORE overlaps many concurrent REPLACE batches, so it can lose
+// RetryableTransaction's MaxRetries attempts in a row within milliseconds.
+// MaxRetries is not raised for this: it is also the cutover attempt budget.
+//
+// Instead, once RetryableTransaction gives up with a deadlock, this backs off
+// briefly (jittered) and splits rows in half, writing each half as its own
+// statement. A smaller statement holds fewer locks for less time, so it
+// overlaps fewer flushes and loses less work when it is the victim. A single
+// row that still deadlocks is retried with a growing backoff. Everything is
+// bounded by ctx, which writeChunklet caps at chunkTaskTimeout.
+//
+// A lock wait timeout (1205) is not handled here, and still fails after
+// MaxRetries attempts. It means one transaction held a lock for
+// innodb_lock_wait_timeout seconds, which no flush statement does: splitting
+// would only repeat that wait once per level, and the row it waits on would
+// still not be written.
+//
+// Each half starts at the shortest backoff. The locks it lost to belong to a
+// flush statement, which finishes in milliseconds; splitting, not waiting, is
+// what makes the next attempt likely to succeed. Only a single row that keeps
+// losing backs off further.
+//
+// Committing the halves separately is safe: the chunklets of one chunk already
+// commit independently, and the copier only reports the chunk complete, and so
+// only advances its checkpoint past it, once every row was written. A run
+// that fails part way re-copies the chunk, and INSERT IGNORE skips the rows
+// already there.
+func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarget, insertPrefix string, rows []string, depth int) (int64, error) {
+	for attempt := 0; ; attempt++ {
+		affected, err := dbconn.RetryableTransaction(ctx, shard.writeDB, dbconn.IgnoreDupKeyWarnings, shard.dbConfig, insertPrefix+strings.Join(rows, ", "))
+		if err == nil || !dbconn.IsDeadlockError(err) {
+			return affected, err
+		}
+		a.contendedChunklets.Add(1)
+		if depth == 0 && attempt == 0 {
+			a.logger.Warn("chunklet insert lost repeated deadlocks; backing off and splitting it into smaller statements",
+				"shardID", shard.shardID, "rowCount", len(rows), "error", err)
+		}
+		select {
+		case <-time.After(chunkletContentionBackoff(attempt)):
+		case <-ctx.Done():
+			return 0, fmt.Errorf("gave up after repeated deadlocks: %w", errors.Join(err, ctx.Err()))
+		}
+		if len(rows) > 1 {
+			mid := len(rows) / 2
+			first, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[:mid], depth+1)
+			if err != nil {
+				return 0, err
+			}
+			second, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[mid:], depth+1)
+			if err != nil {
+				return 0, err
+			}
+			return first + second, nil
+		}
+	}
+}
+
+// chunkletContentionBackoff is the delay insertChunkletRows waits after the
+// attempt-th consecutive deadlocked attempt on the same rows, before it writes
+// the halves or retries a single row: 10-20ms at first, doubling to a 1-2s
+// ceiling. The jitter keeps two deadlocked chunklets from retrying in lockstep.
+// A var so tests can shorten it.
+var chunkletContentionBackoff = func(attempt int) time.Duration {
+	base := min(20*time.Millisecond<<min(attempt, 7), 2*time.Second)
+	return base/2 + time.Duration(rand.Int64N(int64(base/2)+1))
 }
 
 // feedbackCoordinator tracks chunklet completions from all shards and invokes callbacks when work is done.
@@ -748,6 +838,19 @@ func (a *MySQLApplier) feedbackCoordinator(ctx context.Context) {
 		a.pendingMutex.Lock()
 		pending, exists := a.pendingWork[completion.workID]
 		if !exists {
+			// A sibling of a chunklet whose error already claimed the work:
+			// the failure was reported once, through the callback, and this
+			// completion is its expected tail.
+			if remaining, abandoned := a.abandonedWork[completion.workID]; abandoned {
+				if remaining <= 1 {
+					delete(a.abandonedWork, completion.workID)
+				} else {
+					a.abandonedWork[completion.workID] = remaining - 1
+				}
+				a.pendingMutex.Unlock()
+				a.logger.Debug("feedbackCoordinator received completion for work that already failed", "workID", completion.workID)
+				return
+			}
 			a.pendingMutex.Unlock()
 			// On shutdown, Apply's ctx-cancel cleanup deletes pendingWork while
 			// chunklets are still in flight; their completions then arrive here
@@ -774,6 +877,9 @@ func (a *MySQLApplier) feedbackCoordinator(ctx context.Context) {
 		//      has finished running.
 		if completion.err != nil {
 			callback := pending.callback
+			if outstanding := pending.totalChunklets - pending.completedChunklets - 1; outstanding > 0 {
+				a.abandonedWork[completion.workID] = outstanding
+			}
 			delete(a.pendingWork, completion.workID)
 			a.callbacksInFlight++
 			a.pendingMutex.Unlock()
