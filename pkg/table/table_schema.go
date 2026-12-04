@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/utils"
+	"golang.org/x/sync/errgroup"
 )
 
 // TableSchema represents a table's name and its raw CREATE TABLE DDL statement.
@@ -130,6 +131,20 @@ func ListBaseTables(ctx context.Context, db *sql.DB) ([]string, error) {
 // views are never returned, as tables or as exclusions. The returned tables
 // and DDL are filtered according to the supplied options. With no options the
 // raw DDL is returned unmodified.
+//
+// The SHOW CREATE TABLE reads run up to SchemaLoadConcurrency at a time, each
+// on its own connection from db's pool, and the tables come back in the order
+// ListBaseTables returned them. This function never changes the pool's
+// settings: a caller that wants fewer connections caps the pool, and a pool
+// capped below SchemaLoadConcurrency makes the extra reads wait for a free
+// connection. The listing and the reads can each run on a different pooled
+// connection, so every connection in the pool must have the same default
+// database and session settings: set them in the DSN rather than with USE or
+// SET SESSION on one connection, or a load can list one schema and read
+// another, or quote DDL differently from table to table. Reads on separate
+// connections are not a consistent snapshot across tables; neither is a
+// serial read under autocommit, so a schema change that lands mid-load can be
+// seen on some tables and not others either way.
 func LoadSchemaFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]TableSchema, error) {
 	tables, _, err := LoadSchemaAndExcludedTablesFromDB(ctx, db, opts...)
 	return tables, err
@@ -147,6 +162,26 @@ func LoadSchemaFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]
 // exclusions keep the order ListBaseTables returned them in. WithStrippedAutoIncrement
 // rewrites DDL rather than excluding a table, so it never appears.
 func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
+	return loadSchema(ctx, db, SchemaLoadConcurrency, opts...)
+}
+
+// SchemaLoadConcurrency bounds how many SHOW CREATE TABLE reads a load runs at
+// once. A caller that wants every read to overlap sizes its pool to it.
+// Reading a wide schema one table at a time costs one network round trip per
+// table, which dominates when the server is far from the caller; a small bound
+// overlaps those round trips without opening many connections.
+const SchemaLoadConcurrency = 8
+
+// loadSchema is LoadSchemaAndExcludedTablesFromDB with an explicit bound on
+// how many SHOW CREATE TABLE statements run at once. A concurrency of 1 or less
+// reads the tables one at a time; a larger value runs up to that many reads in
+// parallel. The result is the same either way: tables come back in listing
+// order, the same tables are excluded, and WithStrippedAutoIncrement rewrites
+// the same DDL. The first read to fail cancels the reads still waiting, and its
+// error, which names the table, is returned with no partial schema. A load the
+// caller cancels also returns an error and no partial schema, even when no read
+// failed.
+func loadSchema(ctx context.Context, db *sql.DB, concurrency int, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
 	optSet := make(map[FilterOption]bool, len(opts))
 	for _, o := range opts {
 		optSet[o] = true
@@ -156,7 +191,7 @@ func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...
 	if err != nil {
 		return nil, nil, err
 	}
-	var tables []TableSchema
+	var toLoad []string
 	var excluded []ExcludedTable
 	for _, name := range tableNames {
 		if optSet[WithoutUnderscoreTables] && strings.HasPrefix(name, "_") {
@@ -167,18 +202,67 @@ func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...
 			excluded = append(excluded, ExcludedTable{Name: name, Filter: WithoutArchiveTables})
 			continue
 		}
+		toLoad = append(toLoad, name)
+	}
+
+	loadOne := func(ctx context.Context, name string) (TableSchema, error) {
 		var tbl, createStmt string
 		err := db.QueryRowContext(ctx, fmt.Sprintf("SHOW CREATE TABLE %s", sqlescape.EscapeIdentifier(name))).Scan(&tbl, &createStmt)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to get CREATE TABLE for %s: %w", name, err)
+			return TableSchema{}, fmt.Errorf("failed to get CREATE TABLE for %s: %w", name, err)
 		}
 		if optSet[WithStrippedAutoIncrement] {
 			createStmt, err = StripAutoIncrement(createStmt)
 			if err != nil {
-				return nil, nil, fmt.Errorf("failed to strip AUTO_INCREMENT from CREATE TABLE for %s: %w", name, err)
+				return TableSchema{}, fmt.Errorf("failed to strip AUTO_INCREMENT from CREATE TABLE for %s: %w", name, err)
 			}
 		}
-		tables = append(tables, TableSchema{Name: tbl, Schema: createStmt})
+		return TableSchema{Name: tbl, Schema: createStmt}, nil
+	}
+
+	var tables []TableSchema
+	if concurrency <= 1 {
+		for _, name := range toLoad {
+			ts, err := loadOne(ctx, name)
+			if err != nil {
+				return nil, nil, err
+			}
+			tables = append(tables, ts)
+		}
+		return tables, excluded, nil
+	}
+
+	// Each read writes only its own slot, so the result keeps listing order
+	// without any locking.
+	results := make([]TableSchema, len(toLoad))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for i, name := range toLoad {
+		// Once a read has failed or the caller has cancelled, the tables not
+		// yet queued are not started.
+		if gctx.Err() != nil {
+			break
+		}
+		g.Go(func() error {
+			ts, err := loadOne(gctx, name)
+			if err != nil {
+				return err
+			}
+			results[i] = ts
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, nil, err
+	}
+	// A cancellation that stops the queueing before any read fails leaves
+	// Wait with nothing to report, and the unread slots are empty. Returning
+	// them would hand back a schema missing tables as if it were complete.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("load table schemas: %w", err)
+	}
+	if len(results) > 0 {
+		tables = results
 	}
 	return tables, excluded, nil
 }

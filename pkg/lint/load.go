@@ -26,10 +26,11 @@ func LoadSchemaFromDSN(ctx context.Context, dsn string) ([]*statement.CreateTabl
 
 // loadServerSchema is LoadSchemaFromDSN that also returns the server's
 // @@lower_case_table_names, for statement.DiffOptions.LowerCaseTableNames.
-// Both are read over one connection, so the server is only opened once.
+// The pool is sized to table.SchemaLoadConcurrency so the CREATE TABLE reads
+// overlap; every connection gets the same session settings from dbconn.
 func loadServerSchema(ctx context.Context, dsn string) ([]*statement.CreateTable, int, error) {
 	cfg := dbconn.NewDBConfig()
-	cfg.MaxOpenConnections = 1
+	cfg.MaxOpenConnections = table.SchemaLoadConcurrency
 	db, err := dbconn.NewContext(ctx, dsn, cfg)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to connect to database: %w", err)
