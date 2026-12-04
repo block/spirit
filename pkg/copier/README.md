@@ -222,7 +222,7 @@ The copier fails fast on errors:
 - Any error during chunk processing sets an `isInvalid` flag
 - The flag causes all workers to stop requesting new chunks
 - The error is returned from `Run()`
-- No automatic retries at the copier level (writes use `dbconn.RetryableTransaction` for retries)
+- No automatic retries at the copier level (writes retry in the applier: `dbconn.RetryableTransaction`, plus a retry until `chunkTaskTimeout` for chunklets that keep losing to lock contention; see the applier README)
 
 ### ETA Estimation
 
