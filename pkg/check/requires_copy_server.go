@@ -10,17 +10,18 @@ import (
 	"github.com/block/spirit/pkg/utils"
 )
 
-// rowVersionsVersion is the first MySQL version that counts a table's instant
-// row versions in INFORMATION_SCHEMA.INNODB_TABLES.TOTAL_ROW_VERSIONS.
-const rowVersionsVersion = "8.0.29"
-
 // RequiresCopyOnServer is RequiresCopy judged on db, the server that holds the
 // table stmt alters. It reads the table's definition and the server's version
-// and, for a statement that adds or drops a column on a server that counts
-// them, the table's instant row versions, then answers as
+// and, for a statement that uses an instant row version on a server that
+// counts them, the table's instant row versions, then answers as
 // statement.AbstractStatement.RequiresCopyOnServer does: a true answer is a
 // guarantee that Spirit's native attempt fails on this server, and reason
 // describes the clause.
+//
+// The answer is a snapshot of the table as it is now, for stmt alone. Judge
+// on the server that will run the statement, and judge again after any
+// earlier statement that changes the same table, since each one that adds or
+// drops a column uses another row version.
 //
 // database is the schema of a statement that names none. Reading the row
 // versions needs the PROCESS privilege. A statement that is not an ALTER TABLE
@@ -54,7 +55,7 @@ func RequiresCopyOnServer(ctx context.Context, db *sql.DB, database, stmt string
 	if err := db.QueryRowContext(ctx, "SELECT VERSION(), @@lower_case_table_names").Scan(&server.Version, &lowerCaseTableNames); err != nil {
 		return false, "", fmt.Errorf("read the server version: %w", err)
 	}
-	if abs.AddsOrDropsColumns() && utils.CompareMySQLVersions(server.Version, rowVersionsVersion) >= 0 {
+	if abs.UsesRowVersion(current) && utils.CompareMySQLVersions(server.Version, statement.MinRowVersionsVersion) >= 0 {
 		server.RowVersions, err = rowVersions(ctx, db, schema, current.TableName, lowerCaseTableNames == 1)
 		if err != nil {
 			return false, "", err
@@ -77,7 +78,7 @@ func rowVersions(ctx context.Context, db *sql.DB, schema, table string, lowerCas
 	var versions sql.NullInt64
 	if err := db.QueryRowContext(ctx,
 		`SELECT MAX(TOTAL_ROW_VERSIONS) FROM INFORMATION_SCHEMA.INNODB_TABLES WHERE NAME = ? OR NAME LIKE ? ESCAPE '!'`,
-		name, escapeLike(name)+"#p#%").Scan(&versions); err != nil {
+		name, utils.EscapeLike(name)+"#p#%").Scan(&versions); err != nil {
 		return 0, fmt.Errorf("read the instant row versions of table %s.%s: %w", schema, table, err)
 	}
 	if !versions.Valid {
@@ -116,10 +117,4 @@ func innodbTableName(schema, table string) (string, error) {
 		return "", err
 	}
 	return s + "/" + t, nil
-}
-
-// escapeLike escapes the LIKE wildcards in s for a pattern whose escape
-// character is !, which no sql_mode changes.
-func escapeLike(s string) string {
-	return strings.NewReplacer(`!`, `!!`, `%`, `!%`, `_`, `!_`).Replace(s)
 }

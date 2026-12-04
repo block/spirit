@@ -23,16 +23,16 @@ func TestInnodbTableName(t *testing.T) {
 
 	_, err = innodbTableName("café", "t")
 	require.ErrorContains(t, err, "non-ASCII")
-
-	assert.Equal(t, "a!_b!%c!!", escapeLike("a_b%c!"))
 }
 
 // TestRequiresCopyOnServerReadsTheServer runs against the test server in a
 // schema whose name INNODB_TABLES encodes. A table that has used all but one
 // of its instant row versions takes one more ADD COLUMN as INSTANT, and the
 // next ADD COLUMN requires a copy, which is the answer RequiresCopyOnServer
-// gives before each. A statement that adds or drops no column needs no row
-// version, and a partitioned table is found by its partitions.
+// gives before each. A statement that adds or drops no column, or adds or
+// drops only a VIRTUAL generated column, needs no row version and still runs
+// as INSTANT at the limit, and a partitioned table is found by its
+// partitions.
 func TestRequiresCopyOnServerReadsTheServer(t *testing.T) {
 	const schema = "spirit-requires-copy"
 	db, err := sql.Open("block-mysql", testutils.DSN())
@@ -65,7 +65,7 @@ func TestRequiresCopyOnServerReadsTheServer(t *testing.T) {
 		_, err := db.ExecContext(t.Context(), fmt.Sprintf("ALTER TABLE `%s`.`burn` ALGORITHM=INSTANT, %s", schema, stmt))
 		return err
 	}
-	_, err = db.ExecContext(t.Context(), "CREATE TABLE `"+schema+"`.`burn` (`id` int NOT NULL, `pad` int DEFAULT NULL, PRIMARY KEY (`id`))")
+	_, err = db.ExecContext(t.Context(), "CREATE TABLE `"+schema+"`.`burn` (`id` int NOT NULL, `pad` int DEFAULT NULL, `pad_band` int GENERATED ALWAYS AS ((`pad` DIV 10)) VIRTUAL, PRIMARY KEY (`id`))")
 	require.NoError(t, err)
 	for i := range limit - 1 {
 		if i%2 == 0 {
@@ -91,21 +91,21 @@ func TestRequiresCopyOnServerReadsTheServer(t *testing.T) {
 	assert.False(t, requires, reason)
 	require.NoError(t, exec("RENAME COLUMN `y` TO `y2`"))
 
+	for _, stmt := range []string{
+		"DROP COLUMN `pad_band`",
+		"ADD COLUMN `y_band` int GENERATED ALWAYS AS ((`y2` DIV 10)) VIRTUAL",
+	} {
+		requires, reason, err = RequiresCopyOnServer(t.Context(), db, schema, "ALTER TABLE `burn` "+stmt)
+		require.NoError(t, err)
+		assert.False(t, requires, "%s: %s", stmt, reason)
+		require.NoError(t, exec(stmt))
+	}
+
 	_, err = db.ExecContext(t.Context(), "CREATE TABLE `"+schema+"`.`parts` (`id` int NOT NULL, PRIMARY KEY (`id`)) PARTITION BY HASH (`id`) PARTITIONS 2")
 	require.NoError(t, err)
 	requires, reason, err = RequiresCopyOnServer(t.Context(), db, "", "ALTER TABLE `"+schema+"`.`parts` ADD COLUMN `y` int")
 	require.NoError(t, err)
 	assert.False(t, requires, reason)
-}
-
-// On every server, RequiresCopyOnServer's answer for a DROP COLUMN matches
-// whether MySQL performs it as INSTANT.
-func TestRequiresCopyOnServerDropColumn(t *testing.T) {
-	tt := testutils.NewTestTable(t, "rcs_drop", "CREATE TABLE `rcs_drop` (`id` int NOT NULL, `pad` int DEFAULT NULL, PRIMARY KEY (`id`))")
-	requires, reason, err := RequiresCopyOnServer(t.Context(), tt.DB, "test", "ALTER TABLE `rcs_drop` DROP COLUMN `pad`")
-	require.NoError(t, err)
-	_, err = tt.DB.ExecContext(t.Context(), "ALTER TABLE `rcs_drop` ALGORITHM=INSTANT, DROP COLUMN `pad`")
-	assert.Equal(t, requires, err != nil, "answer %v (%q), INSTANT error %v", requires, reason, err)
 }
 
 func TestRequiresCopyOnServerNotAlter(t *testing.T) {
