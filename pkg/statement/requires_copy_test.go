@@ -1,9 +1,11 @@
 package statement
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,7 +50,8 @@ var requiresCopyCases = []requiresCopyCase{
 	{name: "add unique column", alter: "ADD COLUMN `slug` varchar(64) UNIQUE", requires: true, reason: "adds column `slug` with a unique key"},
 	{name: "null rebuild", alter: "ENGINE=InnoDB", requires: true, reason: "sets ENGINE"},
 	{name: "row format", alter: "ROW_FORMAT=COMPACT", requires: true, reason: "sets ROW_FORMAT"},
-	{name: "encryption", alter: "ENCRYPTION='N'", requires: true, reason: "sets ENCRYPTION"},
+	{name: "disable encryption", alter: "ENCRYPTION='N'", requires: true, reason: "sets ENCRYPTION"},
+	{name: "enable encryption", alter: "ENCRYPTION='Y'", requires: true, reason: "sets ENCRYPTION"},
 	{name: "force", alter: "FORCE", requires: true, reason: "forces a table rebuild"},
 
 	// Clauses judged against the current definition.
@@ -191,7 +194,20 @@ func TestRequiresCopyAgainstMySQL(t *testing.T) {
 				require.Error(t, stmt.AlgorithmInplaceConsideredSafe())
 				_, err := tt.DB.ExecContext(t.Context(), fmt.Sprintf("ALTER TABLE `%s` ALGORITHM=INSTANT, %s", tt.Name, alter))
 				require.Error(t, err, "MySQL performed %q as INSTANT", alter)
+				requireInstantRefused(t, err)
 			})
 		}
 	}
+}
+
+// requireInstantRefused requires err to be MySQL refusing the algorithm, so a
+// case cannot pass on an unrelated error such as a missing encryption keyring.
+func requireInstantRefused(t *testing.T, err error) {
+	t.Helper()
+	myErr, ok := errors.AsType[*mysql.MySQLError](err)
+	require.True(t, ok, "expected a MySQL error, got %v", err)
+	assert.Contains(t, []uint16{
+		1845, // ER_ALTER_OPERATION_NOT_SUPPORTED
+		1846, // ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+	}, myErr.Number, "MySQL refused the change for another reason: %v", err)
 }
