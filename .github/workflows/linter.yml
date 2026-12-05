@@ -36,3 +36,7 @@ jobs:
       # caught. See the script header for why that is not cosmetic.
       - name: Exactly one MySQL driver is linked
         run: ./scripts/check-single-mysql-driver.sh
+      # Every checkout keeps the job's token out of .git/config; this stops a
+      # new workflow, or a new checkout step, from bringing the default back.
+      - name: Every checkout drops its credentials
+        run: ./scripts/check-checkout-credentials.sh
