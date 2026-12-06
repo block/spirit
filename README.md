@@ -1,4 +1,112 @@
-# What is this?
+<h1 align="center">Spirit</h1>
+
+<p align="center"><b>Safe, fast schema changes for MySQL at scale.</b></p>
+
+<p align="center">
+  <a href="https://github.com/block/spirit/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/block/spirit" /></a>
+  <a href="https://pkg.go.dev/github.com/block/spirit"><img alt="Go reference" src="https://pkg.go.dev/badge/github.com/block/spirit.svg" /></a>
+  <img alt="MySQL 8.0 and later" src="https://img.shields.io/badge/MySQL-8.0%2B-blue" />
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/README.md">Usage</a> ·
+  <a href="#optimizations">How it works</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#development">Development</a>
+</p>
+
+---
+
+Spirit runs `ALTER TABLE` without blocking reads or writes. It tries an instant change first. Otherwise it copies rows and replays changes from the binary log in parallel, checks every row by checksum before cutover, and resumes from a checkpoint after a crash. It works from the command line or as a Go library.
+
+<img src="docs/demo/quick-start.gif" width="800" alt="Add an index to a million-row table with spirit migrate, then edit a CREATE TABLE file, print the statement with spirit diff, and run it">
+
+## Quick start
+
+Install with [Homebrew](https://brew.sh/) on Apple Silicon macOS:
+
+```bash
+brew install block/tap/spirit
+```
+
+Or install with Go, or download a binary for macOS or Linux from [Releases](https://github.com/block/spirit/releases/latest):
+
+```bash
+go install github.com/block/spirit/cmd/spirit@latest
+```
+
+### Try it in five minutes
+
+All you need is Docker. Start MySQL 8.4 and add a table with a million rows:
+
+```bash
+docker run -d --name spirit-mysql -p 3306:3306 \
+  -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=shop mysql:8.4
+until docker exec spirit-mysql mysql -h127.0.0.1 -uroot -psecret -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+
+docker exec -i spirit-mysql mysql -uroot -psecret shop <<'SQL'
+CREATE TABLE orders (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  customer_id BIGINT NOT NULL,
+  status VARCHAR(20) NOT NULL,
+  total DECIMAL(10,2) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+SET SESSION cte_max_recursion_depth = 1000000;
+INSERT INTO orders (customer_id, status, total)
+  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+  SELECT i % 5000, ELT(1 + i % 3, 'pending', 'paid', 'shipped'), i % 997 FROM n;
+SQL
+```
+
+Run one statement online. Spirit copies the rows into a new table, keeps it in sync from the binary log, checks every row by checksum, and then swaps the tables:
+
+```bash
+spirit migrate --host localhost:3306 --username root --password secret --database shop \
+  --statement 'ALTER TABLE orders ADD INDEX idx_status (status)'
+```
+
+Or describe the table you want and let Spirit work out the statement. Keep a directory of `CREATE TABLE` files, one per table, and edit them. Here the file adds a column and an index:
+
+```bash
+mkdir -p schema
+cat > schema/orders.sql <<'SQL'
+CREATE TABLE `orders` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `customer_id` bigint NOT NULL,
+  `status` varchar(20) NOT NULL,
+  `total` decimal(10,2) NOT NULL,
+  `note` text,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_status` (`status`),
+  KEY `idx_customer` (`customer_id`)
+);
+SQL
+```
+
+`diff` compares the files with the live database and prints the statement that gets it there, linted, without running anything:
+
+```bash
+spirit diff --source-dsn 'root:secret@tcp(localhost:3306)/shop' --target-dir schema/
+```
+
+```sql
+ALTER TABLE `orders` ADD COLUMN `note` text NULL AFTER `total`, ADD INDEX `idx_customer` (`customer_id`);
+```
+
+Pass that statement to `migrate` to run it. Run `diff` again and it finds no differences:
+
+```bash
+spirit migrate --host localhost:3306 --username root --password secret --database shop \
+  --statement "$(spirit diff --source-dsn 'root:secret@tcp(localhost:3306)/shop' --target-dir schema/)"
+spirit diff --source-dsn 'root:secret@tcp(localhost:3306)/shop' --target-dir schema/
+```
+
+When you are done, remove the container with `docker rm -f spirit-mysql`. The [usage guide](docs/README.md) covers every command, including [`lint`](docs/lint.md), [`fmt`](docs/fmt.md), [`move`](docs/move.md), and [`sync`](docs/sync.md).
+
+## What is this?
 
 Spirit is a _reimplementation_ of the schema change tool [gh-ost](https://github.com/github/gh-ost).
 
