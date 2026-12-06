@@ -1,6 +1,6 @@
 <h1 align="center">Spirit</h1>
 
-<p align="center"><b>Change large MySQL tables online, while your application keeps reading and writing them</b></p>
+<p align="center"><b>Safe, fast schema changes for MySQL at scale.</b></p>
 
 <p align="center">
   <a href="https://github.com/block/spirit/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/block/spirit" /></a>
