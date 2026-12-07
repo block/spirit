@@ -1,19 +1,116 @@
-# What is this?
+<h1 align="center">Spirit</h1>
 
-Spirit is a _reimplementation_ of the schema change tool [gh-ost](https://github.com/github/gh-ost).
+<p align="center"><b>Safe, fast schema changes for MySQL at scale.</b></p>
 
-It is similar to gh-ost except:
-- It only supports MySQL 8.0 and higher
-- It is multi-threaded in both the row-copying and the binlog applying phase
+<p align="center">
+  <a href="https://github.com/block/spirit/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/block/spirit" /></a>
+  <a href="https://pkg.go.dev/github.com/block/spirit"><img alt="Go reference" src="https://pkg.go.dev/badge/github.com/block/spirit.svg" /></a>
+  <img alt="MySQL 8.0 and later" src="https://img.shields.io/badge/MySQL-8.0%2B-blue" />
+</p>
 
-The goal of Spirit is to apply schema changes as fast as possible, while also preserving safety. This makes it unsuitable in the following scenarios:
-- You require read replicas to be less than 10s behind the writer
-- You require support for older versions of MySQL
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/README.md">Usage</a> ·
+  <a href="#optimizations">How it works</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#development">Development</a>
+</p>
 
-If this is the case, `gh-ost` remains a fine choice.
+---
 
-Quick Links:
-* [USAGE](docs/README.md) - more information on how to use Spirit.
+Spirit runs `ALTER TABLE` without blocking reads or writes. It tries an instant change first. Otherwise it copies rows and replays changes from the binary log in parallel, checks every row by checksum before cutover, and resumes from a checkpoint after a crash. It works from the command line or as a Go library.
+
+<img src="docs/demo/quick-start.gif" width="800" alt="Add an index to a million-row table with spirit migrate, then edit a CREATE TABLE file, print the statement with spirit diff, and run it">
+
+## Quick start
+
+Install with [Homebrew](https://brew.sh/) on Apple Silicon macOS:
+
+```bash
+brew install block/tap/spirit
+```
+
+Or install with Go, or download a binary for macOS or Linux from [Releases](https://github.com/block/spirit/releases/latest):
+
+```bash
+go install github.com/block/spirit/cmd/spirit@latest
+```
+
+### Try it in five minutes
+
+All you need is Docker. Start MySQL 8.4 and add a table with a million rows:
+
+```bash
+docker run -d --name spirit-mysql -p 3306:3306 \
+  -e MYSQL_ROOT_PASSWORD=secret -e MYSQL_DATABASE=shop mysql:8.4
+until docker exec spirit-mysql mysql -h127.0.0.1 -uroot -psecret -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+
+docker exec -i spirit-mysql mysql -uroot -psecret shop <<'SQL'
+CREATE TABLE orders (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  customer_id BIGINT NOT NULL,
+  status VARCHAR(20) NOT NULL,
+  total DECIMAL(10,2) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+SET SESSION cte_max_recursion_depth = 1000000;
+INSERT INTO orders (customer_id, status, total)
+  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+  SELECT i % 5000, ELT(1 + i % 3, 'pending', 'paid', 'shipped'), i % 997 FROM n;
+SQL
+```
+
+Run one statement online. Spirit copies the rows into a new table, keeps it in sync from the binary log, checks every row by checksum, and then swaps the tables:
+
+```bash
+spirit migrate --host localhost:3306 --username root --password secret --database shop \
+  --statement 'ALTER TABLE orders ADD INDEX idx_status (status)'
+```
+
+Or describe the table you want and let Spirit work out the statement. Keep a directory of `CREATE TABLE` files, one per table, and edit them. Here the file adds a column and an index:
+
+```bash
+mkdir -p schema
+cat > schema/orders.sql <<'SQL'
+CREATE TABLE `orders` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `customer_id` bigint NOT NULL,
+  `status` varchar(20) NOT NULL,
+  `total` decimal(10,2) NOT NULL,
+  `note` text,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_status` (`status`),
+  KEY `idx_customer` (`customer_id`)
+);
+SQL
+```
+
+`diff` compares the files with the live database and prints the statement that gets it there, linted, without running anything:
+
+```bash
+spirit diff --source-dsn 'root:secret@tcp(localhost:3306)/shop' --target-dir schema/
+```
+
+```sql
+ALTER TABLE `orders` ADD COLUMN `note` text NULL AFTER `total`, ADD INDEX `idx_customer` (`customer_id`);
+```
+
+Pass that statement to `migrate` to run it. Run `diff` again and it finds no differences:
+
+```bash
+spirit migrate --host localhost:3306 --username root --password secret --database shop \
+  --statement "$(spirit diff --source-dsn 'root:secret@tcp(localhost:3306)/shop' --target-dir schema/)"
+spirit diff --source-dsn 'root:secret@tcp(localhost:3306)/shop' --target-dir schema/
+```
+
+When you are done, remove the container with `docker rm -f spirit-mysql`. The [usage guide](docs/README.md) covers every command, including [`lint`](docs/lint.md), [`fmt`](docs/fmt.md), [`move`](docs/move.md), and [`sync`](docs/sync.md).
+
+## Learn more
+
+Spirit applies schema changes as fast as it safely can. It is not a fit if your read replicas must stay less than 10 seconds behind the writer, or if you run a MySQL version older than 8.0.
+
+* [Usage guide](docs/README.md) - every command and flag.
 * [More Resilient Schema Changes at Scale](https://code.cash.app/more-resilient-schema-changes-at-scale) - a high-level overview of the motivations behind Spirit.
 * [Introducing Spirit](https://code.cash.app/introducing-spirit) - our launch blog post.
 * [MySQL Belgian Days 2024 Slides](https://www.slideshare.net/slideshows/introducing-spirit-online-schema-change/266175200) - more information in presentation form.
@@ -47,13 +144,11 @@ In some workloads this can result in significant performance improvements, becau
 
 Spirit will copy rows in multiple threads. This optimization really requires MySQL 8.0+ to make sense, which has much better support for multi-threaded replication.
 
-While Spirit does not support read-replicas, it still tries to keep replication mostly up to date (with support for reading a replica every 2 seconds and observing lag). The replication monitor is not intended to be as high fidelity as gh-ost, and only used to ensure that DR functionality is not impacted.
+While Spirit does not support read-replicas, it still tries to keep replication mostly up to date (with support for reading a replica every 2 seconds and observing lag). The replication monitor is only used to ensure that DR functionality is not impacted.
 
 ### Attempt Instant DDL
 
 Spirit will attempt to use MySQL 8.0's `INSTANT` DDL assertion before applying the change itself. If the DDL change supports it, `INSTANT DDL` is a very fast operation and only requires a metadata change. Spirit also automatically detects operations that use the `INPLACE` algorithm but only modify metadata and executes those directly rather than using Spirit's copy mechanism.
-
-**Note:** [This feature](https://github.com/github/gh-ost/blob/master/doc/command-line-flags.md#attempt-instant-ddl) has been contributed to `gh-ost` by the same authors of Spirit. It is disabled by default.
 
 ### Resume from Checkpoint
 
@@ -62,8 +157,6 @@ Spirit periodically saves the progress of a schema change to an internal checkpo
 When you consider that many migrations are best measured in _days_, this feature can save you a lot of lost work and improves the predictability of large-table schema migrations. See [pkg/checkpoint](pkg/checkpoint/README.md) for how checkpoints are stored and when a run resumes or starts fresh.
 
 > **⚠️ Resume across Spirit binary versions is not supported.** A migration must be resumed by the same Spirit binary version that wrote the checkpoint. See [checkpoint-max-age](docs/migrate.md#checkpoint-max-age) for details on what Spirit does (and does not) detect when a different version is used to resume.
-
-**Note:** [This feature](https://github.com/github/gh-ost/blob/master/doc/resume.md) is now available in gh-ost.
 
 ## Auto-throttling and Autoscaling for Aurora targets
 
