@@ -273,7 +273,11 @@ func (a *AbstractStatement) AlgorithmInplaceConsideredSafe() error {
 			ast.AlterTableDropPartition,
 			ast.AlterTableTruncatePartition,
 			ast.AlterTableAddPartitions,
-			ast.AlterTableDropIndex:
+			ast.AlterTableDropIndex,
+			// Dropping a foreign key is in-place and metadata-only, but never
+			// INSTANT. The copy process refuses a table with foreign keys, so
+			// INPLACE is the only way Spirit can drop one.
+			ast.AlterTableDropForeignKey:
 			continue
 		case ast.AlterTableOption:
 			// A table COMMENT change is in-place and metadata-only. Note it is
