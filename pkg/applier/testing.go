@@ -35,3 +35,14 @@ func SetStatsEmitTickForTest(t *testing.T, d time.Duration) {
 	statsEmitTick = d
 	t.Cleanup(func() { statsEmitTick = old })
 }
+
+// SetChunkTaskTimeoutForTest sets the bound on one chunklet write, retries
+// included (chunkTaskTimeout), until the test ends, so a test of a write that
+// keeps failing does not wait the full minute. It sets package state, so the
+// test must not call t.Parallel.
+func SetChunkTaskTimeoutForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := chunkTaskTimeout
+	chunkTaskTimeout = d
+	t.Cleanup(func() { chunkTaskTimeout = old })
+}

@@ -264,6 +264,22 @@ func TestIsLockContentionError(t *testing.T) {
 	require.False(t, IsLockContentionError(context.Canceled))
 }
 
+func TestIsDeadlockError(t *testing.T) {
+	require.True(t, IsDeadlockError(&mysql.MySQLError{Number: 1213}))
+	// The shape the copy path sees: writeChunklet wraps the error
+	// RetryableTransaction returned bare.
+	require.True(t, IsDeadlockError(fmt.Errorf("failed to execute chunklet insert on shard 0: %w", &mysql.MySQLError{Number: 1213})))
+
+	// A lock wait timeout is contention but not a deadlock: the copy path
+	// retries it without splitting around it.
+	require.False(t, IsDeadlockError(&mysql.MySQLError{Number: 1205}))
+	require.False(t, IsDeadlockError(nil))
+	require.False(t, IsDeadlockError(errors.New("not a mysql error")))
+	require.False(t, IsDeadlockError(&mysql.MySQLError{Number: 1062}))
+	require.False(t, IsDeadlockError(driver.ErrBadConn))
+	require.False(t, IsDeadlockError(context.DeadlineExceeded))
+}
+
 // testRetryableTrxSurvivesKill blocks an UPDATE behind a row lock, kills it
 // with killStmtFmt ("KILL QUERY %d" or "KILL %d"), releases the lock, and
 // asserts that RetryableTransaction retries and ultimately succeeds.

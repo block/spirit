@@ -265,6 +265,15 @@ func IsLockContentionError(err error) bool {
 	return val.Number == parsermysql.ErrLockWaitTimeout || val.Number == parsermysql.ErrLockDeadlock
 }
 
+// IsDeadlockError reports whether err is an InnoDB deadlock (1213): the
+// server rolled this transaction back to break a lock cycle. Unlike a lock
+// wait timeout it is detected as soon as the cycle forms, so it says the
+// statement overlapped another one, not that a lock was held for long.
+func IsDeadlockError(err error) bool {
+	val, ok := errors.AsType[*mysql.MySQLError](err)
+	return ok && val.Number == parsermysql.ErrLockDeadlock
+}
+
 // DupKeyHandling selects how warning checks treat duplicate-key (1062)
 // warnings. Copy / INSERT IGNORE paths legitimately expect dup-key warnings
 // (e.g. resume re-inserts); checksum-fix DELETE/REPLACE/UPSERT paths do not and
