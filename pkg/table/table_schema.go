@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
@@ -47,15 +46,12 @@ const (
 	WithStrippedAutoIncrement
 )
 
-// archiveTableRegexp matches table names following the archive convention:
-// <name>_archive_YYYY, <name>_archive_YYYY_MM, or <name>_archive_YYYY_MM_DD.
-var archiveTableRegexp = regexp.MustCompile(`^.*_archive_[0-9]{4}(_[0-9]{2}(_[0-9]{2})?)?$`)
-
 // IsArchiveTable returns true if the table name matches the archive naming
 // convention: <name>_archive_YYYY, <name>_archive_YYYY_MM, or
-// <name>_archive_YYYY_MM_DD.
+// <name>_archive_YYYY_MM_DD. It delegates to utils.IsArchiveTable, which holds
+// the convention for callers that cannot import this package.
 func IsArchiveTable(name string) bool {
-	return archiveTableRegexp.MatchString(name)
+	return utils.IsArchiveTable(name)
 }
 
 // ExcludedTable is a table a filter option kept out of the schema
