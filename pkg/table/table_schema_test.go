@@ -357,6 +357,9 @@ type hookConnector struct {
 	// afterRows, when set, runs once a matching statement's rows have been
 	// read and closed, so a test can act after a query has fully succeeded.
 	afterRows func()
+	// failQuery, when set, can fail a statement before it reaches the server,
+	// as a driver does when it finds its connection already broken.
+	failQuery func(query string) error
 }
 
 func (c *hookConnector) Connect(context.Context) (driver.Conn, error) {
@@ -375,6 +378,11 @@ type hookConn struct {
 }
 
 func (h *hookConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if h.c.failQuery != nil {
+		if err := h.c.failQuery(query); err != nil {
+			return nil, err
+		}
+	}
 	matched := strings.Contains(query, h.c.match)
 	if matched && h.c.hook != nil {
 		h.c.hook(ctx, h.Conn)
@@ -427,31 +435,41 @@ func mysqlDriver(t *testing.T, dsn string) driver.Driver {
 // gatedConnector opens the first connection at once and holds back every
 // later one: it fails them with refuse when that is set, and otherwise keeps
 // them opening until the caller gives up. It stands in for a server that is
-// slow to accept a further connection, or refuses one.
+// slow to accept a further connection, or refuses one. Every table read waits
+// until a further connection has been asked for, so a test can count on the
+// load having tried for one however quickly the first connection reads.
 type gatedConnector struct {
-	drv    driver.Driver
-	dsn    string
-	refuse error
-	opened atomic.Int32
+	hookConnector
+	refuse    error
+	opened    atomic.Int32
+	attempted chan struct{}
 }
 
 func (c *gatedConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if c.opened.Add(1) > 1 {
+		if c.opened.Load() == 2 {
+			close(c.attempted)
+		}
 		if c.refuse != nil {
 			return nil, c.refuse
 		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return c.drv.Open(c.dsn)
+	return c.hookConnector.Connect(ctx)
 }
-
-func (c *gatedConnector) Driver() driver.Driver { return c.drv }
 
 func openGated(t *testing.T, dbName string, refuse error) (*sql.DB, *gatedConnector) {
 	t.Helper()
 	dsn := testutils.DSNForDatabase(dbName)
-	c := &gatedConnector{drv: mysqlDriver(t, dsn), dsn: dsn, refuse: refuse}
+	c := &gatedConnector{refuse: refuse, attempted: make(chan struct{})}
+	c.hookConnector = hookConnector{drv: mysqlDriver(t, dsn), dsn: dsn, match: "SHOW CREATE TABLE",
+		hook: func(ctx context.Context, _ driver.Conn) {
+			select {
+			case <-c.attempted:
+			case <-ctx.Done():
+			}
+		}}
 	db := sql.OpenDB(c)
 	t.Cleanup(func() { _ = db.Close() })
 	return db, c
@@ -721,4 +739,46 @@ func TestLoadSchemaConcurrency_FurtherConnectionsReadInParallel(t *testing.T) {
 	tables, excluded, err := loadSchema(ctx, db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
 	require.NoError(t, err, "no second read ran while the first was held")
 	requireLoadedManyTables(t, dbName, tables, excluded)
+}
+
+// A connection that turns out to be broken before a read reaches the server,
+// such as one the server closed while it sat idle, does not fail the load: the
+// pool retries that read on a fresh connection, as it does for any query.
+func TestLoadSchemaConcurrency_BadConnectionIsRetried(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+	var failed atomic.Bool
+	dsn := testutils.DSNForDatabase(dbName)
+	db := sql.OpenDB(&hookConnector{drv: mysqlDriver(t, dsn), dsn: dsn, failQuery: func(query string) error {
+		if strings.Contains(query, "SHOW CREATE TABLE") && failed.CompareAndSwap(false, true) {
+			return driver.ErrBadConn
+		}
+		return nil
+	}})
+	t.Cleanup(func() { _ = db.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), loadDeadline)
+	defer cancel()
+	tables, excluded, err := loadSchema(ctx, db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err)
+	require.True(t, failed.Load(), "a read hit the broken connection")
+	requireLoadedManyTables(t, dbName, tables, excluded)
+}
+
+// A load cancelled after the listing fails even when the filters leave no
+// table to read, rather than reporting an empty schema as complete.
+func TestLoadSchemaConcurrency_CancelledWithNothingToRead(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE _internal (id bigint NOT NULL, PRIMARY KEY (id)) ENGINE=InnoDB`)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dsn := testutils.DSNForDatabase(dbName)
+	db := sql.OpenDB(&hookConnector{drv: mysqlDriver(t, dsn), dsn: dsn, match: "SHOW FULL TABLES", afterRows: cancel})
+	t.Cleanup(func() { _ = db.Close() })
+
+	tables, excluded, err := loadSchema(ctx, db, 8, WithoutUnderscoreTables)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, tables)
+	require.Nil(t, excluded)
 }

@@ -3,6 +3,8 @@ package table
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -268,11 +270,18 @@ type rowQuerier interface {
 // A further reader that cannot get a connection, because the pool is capped,
 // the server refuses one, or every table was taken before its connection
 // opened, takes no table, and the readers that have one read its share. Only
-// the first connection is required. The first read to fail stops the others
-// and its error is returned; so does a cancelled ctx, even when no read failed,
-// so the result never has an unread slot.
+// the first connection is required, and the load returns as soon as the
+// readers holding a connection are done: one still opening is not waited for,
+// and hands its connection back if it opens later. A reader whose connection
+// goes bad before a read reaches the server, which the pool would have retried
+// on a fresh connection, moves to the pool and lets it do so. The first read
+// to fail stops the others and its error is returned; so does a cancelled ctx,
+// even when no read failed, so the result never has an unread slot.
 func readTables(ctx context.Context, db *sql.DB, names []string, concurrency int, read func(context.Context, rowQuerier, string) (TableSchema, error)) ([]TableSchema, error) {
 	if len(names) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("load table schemas: %w", err)
+		}
 		return nil, nil
 	}
 	readCtx, stopReading := context.WithCancel(ctx)
@@ -288,49 +297,85 @@ func readTables(ctx context.Context, db *sql.DB, names []string, concurrency int
 	var next atomic.Int64
 	var failOnce sync.Once
 	var readErr error
-	readOn := func(conn *sql.Conn) {
+	// readOn reads tables on conn until none is left, and reports whether conn
+	// is still open for the caller to hand back to the pool.
+	readOn := func(conn *sql.Conn) bool {
+		var q rowQuerier = conn
+		open := true
 		for readCtx.Err() == nil {
 			i := int(next.Add(1) - 1)
 			if i >= len(names) {
-				return
+				break
 			}
 			if i == len(names)-1 {
 				stopConnecting()
 			}
-			ts, err := read(readCtx, conn, names[i])
+			ts, err := read(readCtx, q, names[i])
+			if open && errors.Is(err, driver.ErrBadConn) {
+				// database/sql has already closed conn. The pool retries a
+				// bad connection on a fresh one, so this table and the rest
+				// of this reader's share go through the pool.
+				open = false
+				q = db
+				ts, err = read(readCtx, q, names[i])
+			}
 			if err != nil {
 				failOnce.Do(func() {
 					readErr = err
 					stopReading()
 				})
-				return
+				break
 			}
 			results[i] = ts
 		}
+		return open
 	}
 
 	first, err := db.Conn(readCtx)
 	if err != nil {
 		return nil, fmt.Errorf("get a connection to read table definitions: %w", err)
 	}
-	var wg sync.WaitGroup
+	// A further reader joins only while the first is still reading or the
+	// load is still collecting readers; once the load stops collecting them,
+	// a connection that opens late is handed straight back.
+	var joinMu sync.Mutex
+	collecting := true
+	var readers sync.WaitGroup
+	join := func() bool {
+		joinMu.Lock()
+		defer joinMu.Unlock()
+		if collecting {
+			readers.Add(1)
+		}
+		return collecting
+	}
 	for range min(concurrency, len(names)) - 1 {
-		wg.Go(func() {
+		go func() {
 			conn, err := db.Conn(connCtx)
 			if err != nil {
 				// Not an error for the load: the readers that have a
 				// connection read the tables this one would have.
 				return
 			}
-			defer utils.CloseAndLog(conn)
-			readOn(conn)
-		})
+			if !join() {
+				utils.CloseAndLog(conn)
+				return
+			}
+			defer readers.Done()
+			if readOn(conn) {
+				utils.CloseAndLog(conn)
+			}
+		}()
 	}
-	readOn(first)
-	// Returning the first connection to the pool lets a reader still waiting
-	// on a capped pool take it, find every table taken, and stop.
-	utils.CloseAndLog(first)
-	wg.Wait()
+	if readOn(first) {
+		// Returning the first connection to the pool lets a reader still
+		// waiting on a capped pool take it, find every table taken, and stop.
+		utils.CloseAndLog(first)
+	}
+	joinMu.Lock()
+	collecting = false
+	joinMu.Unlock()
+	readers.Wait()
 
 	if readErr != nil {
 		return nil, readErr
