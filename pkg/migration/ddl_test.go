@@ -49,6 +49,31 @@ func TestForNonInstantBurn(t *testing.T) {
 	require.NoError(t, m.Close())
 }
 
+// TestDropForeignKey tests that dropping a foreign key runs as INPLACE DDL.
+// MySQL cannot drop one as INSTANT, and the copy process refuses a table with
+// foreign keys, so INPLACE is the only path that succeeds.
+func TestDropForeignKey(t *testing.T) {
+	t.Parallel()
+	dbName, db := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkparent (id INT NOT NULL PRIMARY KEY)`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkchild (
+		id INT NOT NULL PRIMARY KEY,
+		parent_id INT,
+		CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES fkparent (id)
+	)`)
+
+	m := NewTestRunner(t, "fkchild", "DROP FOREIGN KEY fk_parent", WithThreads(1), WithDBName(dbName))
+	require.NoError(t, m.Run(t.Context()))
+	require.True(t, m.usedInplaceDDL)
+	require.NoError(t, m.Close())
+
+	var count int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = ? AND table_name = 'fkchild'`,
+		dbName).Scan(&count))
+	require.Equal(t, 0, count)
+}
+
 // TestUnsupportedClauseRejectedBeforeDDL tests that a user-supplied ALGORITHM=
 // or LOCK= clause fails the migration before any DDL is attempted directly on
 // MySQL. attemptMySQLDDL prepends its own ALGORITHM= assertion, and MySQL
