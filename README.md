@@ -106,22 +106,11 @@ spirit diff --source-dsn 'root:secret@tcp(localhost:3306)/shop' --target-dir sch
 
 When you are done, remove the container with `docker rm -f spirit-mysql`. The [usage guide](docs/README.md) covers every command, including [`lint`](docs/lint.md), [`fmt`](docs/fmt.md), [`move`](docs/move.md), and [`sync`](docs/sync.md).
 
-## What is this?
+## Learn more
 
-Spirit is a _reimplementation_ of the schema change tool [gh-ost](https://github.com/github/gh-ost).
+Spirit applies schema changes as fast as it safely can. It is not a fit if your read replicas must stay less than 10 seconds behind the writer, or if you run a MySQL version older than 8.0.
 
-It is similar to gh-ost except:
-- It only supports MySQL 8.0 and higher
-- It is multi-threaded in both the row-copying and the binlog applying phase
-
-The goal of Spirit is to apply schema changes as fast as possible, while also preserving safety. This makes it unsuitable in the following scenarios:
-- You require read replicas to be less than 10s behind the writer
-- You require support for older versions of MySQL
-
-If this is the case, `gh-ost` remains a fine choice.
-
-Quick Links:
-* [USAGE](docs/README.md) - more information on how to use Spirit.
+* [Usage guide](docs/README.md) - every command and flag.
 * [More Resilient Schema Changes at Scale](https://code.cash.app/more-resilient-schema-changes-at-scale) - a high-level overview of the motivations behind Spirit.
 * [Introducing Spirit](https://code.cash.app/introducing-spirit) - our launch blog post.
 * [MySQL Belgian Days 2024 Slides](https://www.slideshare.net/slideshows/introducing-spirit-online-schema-change/266175200) - more information in presentation form.
@@ -155,13 +144,11 @@ In some workloads this can result in significant performance improvements, becau
 
 Spirit will copy rows in multiple threads. This optimization really requires MySQL 8.0+ to make sense, which has much better support for multi-threaded replication.
 
-While Spirit does not support read-replicas, it still tries to keep replication mostly up to date (with support for reading a replica every 2 seconds and observing lag). The replication monitor is not intended to be as high fidelity as gh-ost, and only used to ensure that DR functionality is not impacted.
+While Spirit does not support read-replicas, it still tries to keep replication mostly up to date (with support for reading a replica every 2 seconds and observing lag). The replication monitor is only used to ensure that DR functionality is not impacted.
 
 ### Attempt Instant DDL
 
 Spirit will attempt to use MySQL 8.0's `INSTANT` DDL assertion before applying the change itself. If the DDL change supports it, `INSTANT DDL` is a very fast operation and only requires a metadata change. Spirit also automatically detects operations that use the `INPLACE` algorithm but only modify metadata and executes those directly rather than using Spirit's copy mechanism.
-
-**Note:** [This feature](https://github.com/github/gh-ost/blob/master/doc/command-line-flags.md#attempt-instant-ddl) has been contributed to `gh-ost` by the same authors of Spirit. It is disabled by default.
 
 ### Resume from Checkpoint
 
@@ -170,8 +157,6 @@ Spirit periodically saves the progress of a schema change to an internal checkpo
 When you consider that many migrations are best measured in _days_, this feature can save you a lot of lost work and improves the predictability of large-table schema migrations. See [pkg/checkpoint](pkg/checkpoint/README.md) for how checkpoints are stored and when a run resumes or starts fresh.
 
 > **⚠️ Resume across Spirit binary versions is not supported.** A migration must be resumed by the same Spirit binary version that wrote the checkpoint. See [checkpoint-max-age](docs/migrate.md#checkpoint-max-age) for details on what Spirit does (and does not) detect when a different version is used to resume.
-
-**Note:** [This feature](https://github.com/github/gh-ost/blob/master/doc/resume.md) is now available in gh-ost.
 
 ## Auto-throttling and Autoscaling for Aurora targets
 
