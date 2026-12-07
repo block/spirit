@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/block/mysql"
 	"github.com/block/spirit/pkg/testutils"
@@ -406,14 +409,57 @@ func (h *hookConn) ExecContext(ctx context.Context, query string, args []driver.
 func openWithHook(t *testing.T, dbName, match string, hook func(ctx context.Context, conn driver.Conn)) *sql.DB {
 	t.Helper()
 	dsn := testutils.DSNForDatabase(dbName)
+	db := sql.OpenDB(&hookConnector{drv: mysqlDriver(t, dsn), dsn: dsn, match: match, hook: hook})
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// mysqlDriver returns the MySQL driver, for a connector that wraps it.
+func mysqlDriver(t *testing.T, dsn string) driver.Driver {
+	t.Helper()
 	plain, err := sql.Open("block-mysql", dsn)
 	require.NoError(t, err)
 	drv := plain.Driver()
 	require.NoError(t, plain.Close())
-	db := sql.OpenDB(&hookConnector{drv: drv, dsn: dsn, match: match, hook: hook})
-	t.Cleanup(func() { _ = db.Close() })
-	return db
+	return drv
 }
+
+// gatedConnector opens the first connection at once and holds back every
+// later one: it fails them with refuse when that is set, and otherwise keeps
+// them opening until the caller gives up. It stands in for a server that is
+// slow to accept a further connection, or refuses one.
+type gatedConnector struct {
+	drv    driver.Driver
+	dsn    string
+	refuse error
+	opened atomic.Int32
+}
+
+func (c *gatedConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if c.opened.Add(1) > 1 {
+		if c.refuse != nil {
+			return nil, c.refuse
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.drv.Open(c.dsn)
+}
+
+func (c *gatedConnector) Driver() driver.Driver { return c.drv }
+
+func openGated(t *testing.T, dbName string, refuse error) (*sql.DB, *gatedConnector) {
+	t.Helper()
+	dsn := testutils.DSNForDatabase(dbName)
+	c := &gatedConnector{drv: mysqlDriver(t, dsn), dsn: dsn, refuse: refuse}
+	db := sql.OpenDB(c)
+	t.Cleanup(func() { _ = db.Close() })
+	return db, c
+}
+
+// loadDeadline bounds a load in a test whose failure mode is a load that
+// never finishes.
+const loadDeadline = 30 * time.Second
 
 // createManyTables creates 40 tables with a spread of names so a listing mixes
 // kept tables with underscore and archive tables the filters exclude. Every
@@ -552,11 +598,7 @@ func TestLoadSchemaConcurrency_CancelledAfterListing(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			dsn := testutils.DSNForDatabase(dbName)
-			plain, err := sql.Open("block-mysql", dsn)
-			require.NoError(t, err)
-			drv := plain.Driver()
-			require.NoError(t, plain.Close())
-			db := sql.OpenDB(&hookConnector{drv: drv, dsn: dsn, match: "SHOW FULL TABLES", afterRows: cancel})
+			db := sql.OpenDB(&hookConnector{drv: mysqlDriver(t, dsn), dsn: dsn, match: "SHOW FULL TABLES", afterRows: cancel})
 			t.Cleanup(func() { _ = db.Close() })
 
 			tables, excluded, err := loadSchema(ctx, db, concurrency, WithoutUnderscoreTables)
@@ -591,4 +633,92 @@ func TestLoadSchemaConcurrency_ContextCancelled(t *testing.T) {
 			require.Nil(t, excluded)
 		})
 	}
+}
+
+// requireLoadedManyTables checks a load of createManyTables' database with the
+// underscore and archive filters against a serial load of the same database.
+func requireLoadedManyTables(t *testing.T, dbName string, tables []TableSchema, excluded []ExcludedTable) {
+	t.Helper()
+	plain, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
+	require.NoError(t, err)
+	defer func() { _ = plain.Close() }()
+	wantTables, wantExcluded, err := loadSchema(t.Context(), plain, 1, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err)
+	require.Len(t, wantTables, 30)
+	require.Equal(t, wantTables, tables)
+	require.Equal(t, wantExcluded, excluded)
+}
+
+// A server that is slow to open a further connection does not hold up the
+// load: every table is read on the connection the listing used while the
+// others are still opening, and the load returns without them.
+func TestLoadSchemaConcurrency_ReadsNeverWaitForAConnectionToOpen(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+	db, connector := openGated(t, dbName, nil)
+
+	ctx, cancel := context.WithTimeout(t.Context(), loadDeadline)
+	defer cancel()
+	tables, excluded, err := loadSchema(ctx, db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err)
+	requireLoadedManyTables(t, dbName, tables, excluded)
+	require.Greater(t, connector.opened.Load(), int32(1), "the load asked for further connections")
+}
+
+// A server that refuses a further connection, as one at its connection limit
+// does, leaves the load to the connections it has rather than failing it.
+func TestLoadSchemaConcurrency_RefusedConnectionDoesNotFailTheLoad(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+	db, connector := openGated(t, dbName, errors.New("too many connections"))
+
+	tables, excluded, err := loadSchema(t.Context(), db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err)
+	requireLoadedManyTables(t, dbName, tables, excluded)
+	require.Greater(t, connector.opened.Load(), int32(1), "the load asked for further connections")
+}
+
+// A pool capped at one connection reads every table on it: the readers
+// waiting for a second connection stop once every table is taken.
+func TestLoadSchemaConcurrency_PoolCappedAtOneConnection(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+	db, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), loadDeadline)
+	defer cancel()
+	tables, excluded, err := loadSchema(ctx, db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err)
+	requireLoadedManyTables(t, dbName, tables, excluded)
+}
+
+// Once a further connection opens, it reads alongside the first: the first
+// read is held until a second read is under way on another connection, which
+// happens only if the load reads tables in parallel.
+func TestLoadSchemaConcurrency_FurtherConnectionsReadInParallel(t *testing.T) {
+	dbName, _ := testutils.CreateUniqueTestDatabase(t)
+	createManyTables(t, dbName)
+
+	var inFlight atomic.Int32
+	overlapped := make(chan struct{})
+	var once sync.Once
+	db := openWithHook(t, dbName, "SHOW CREATE TABLE", func(ctx context.Context, _ driver.Conn) {
+		defer inFlight.Add(-1)
+		if inFlight.Add(1) >= 2 {
+			once.Do(func() { close(overlapped) })
+		}
+		select {
+		case <-overlapped:
+		case <-ctx.Done():
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), loadDeadline)
+	defer cancel()
+	tables, excluded, err := loadSchema(ctx, db, 8, WithoutUnderscoreTables, WithoutArchiveTables)
+	require.NoError(t, err, "no second read ran while the first was held")
+	requireLoadedManyTables(t, dbName, tables, excluded)
 }
