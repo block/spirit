@@ -71,3 +71,27 @@ func TestUnsupportedIdentifierError(t *testing.T) {
 	err = UnsupportedIdentifierError("schema name", "`")
 	require.ErrorContains(t, err, "schema name \"`\" contains a backtick")
 }
+
+func TestIsArchiveTable(t *testing.T) {
+	for _, name := range []string{
+		"users_archive_2024",
+		"orders_archive_2024_01",
+		"logs_archive_2024_01_15",
+		"_users_archive_2024",
+	} {
+		require.True(t, IsArchiveTable(name), name)
+	}
+	for _, name := range []string{
+		"users",
+		"users_archive",
+		"users_archive_24",
+		"users_archive_2024_1",
+		"users_archive_2024_01_15_10",
+		"users_archive_2024x",
+		"users_ARCHIVE_2024",
+		"users_archive-2024",
+		"users_archive_2024_",
+	} {
+		require.False(t, IsArchiveTable(name), name)
+	}
+}
