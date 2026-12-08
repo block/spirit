@@ -406,6 +406,18 @@ func TestLoadSchemaAndExcludedTablesFromDB_SkipsViews(t *testing.T) {
 	require.Len(t, tables, 1)
 	require.Equal(t, "users", tables[0].Name)
 	require.Empty(t, excluded)
+
+	// Naming a view in the keep list does not load it: only base tables are
+	// listed, so a kept view name is simply absent.
+	tables, excluded, err = LoadSchemaKeepingTablesFromDB(t.Context(), db,
+		[]string{"_users_view", "users_archive_2024", "active_users"},
+		WithoutUnderscoreTables,
+		WithoutArchiveTables,
+	)
+	require.NoError(t, err)
+	require.Len(t, tables, 1)
+	require.Equal(t, "users", tables[0].Name)
+	require.Empty(t, excluded)
 }
 
 func TestListTableObjects(t *testing.T) {
