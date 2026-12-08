@@ -78,6 +78,9 @@ func TestIsArchiveTable(t *testing.T) {
 		"orders_archive_2024_01",
 		"logs_archive_2024_01_15",
 		"_users_archive_2024",
+		"_archive_2024",            // the base name may be empty
+		"users_archive_2024_99_99", // the date is checked for shape only
+		"a_archive_b_archive_2024", // only the last _archive_ counts
 	} {
 		require.True(t, IsArchiveTable(name), name)
 	}
@@ -91,6 +94,7 @@ func TestIsArchiveTable(t *testing.T) {
 		"users_ARCHIVE_2024",
 		"users_archive-2024",
 		"users_archive_2024_",
+		"archive_2024", // no underscore before "archive"
 	} {
 		require.False(t, IsArchiveTable(name), name)
 	}

@@ -12,8 +12,19 @@ import (
 
 	_ "github.com/block/mysql"
 	"github.com/block/spirit/pkg/testutils"
+	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/require"
 )
+
+// table.IsArchiveTable and utils.IsArchiveTable are one rule, checked without
+// a database.
+func TestIsArchiveTableMatchesUtils(t *testing.T) {
+	for _, name := range []string{"users_archive_2024", "logs_archive_2024_01_15", "_archive_2024", "users", "users_archive_24"} {
+		require.Equal(t, utils.IsArchiveTable(name), IsArchiveTable(name), name)
+	}
+	require.True(t, IsArchiveTable("users_archive_2024"))
+	require.False(t, IsArchiveTable("users"))
+}
 
 func TestLoadSchemaFromDB(t *testing.T) {
 	dbName, _ := testutils.CreateUniqueTestDatabase(t)
