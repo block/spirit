@@ -29,6 +29,7 @@ spirit migrate --host mydb:3306 --username root --password secret \
 - [replica-dsn](#replica-dsn)
   - [Replica TLS Behavior](#replica-tls-behavior)
 - [replica-max-lag](#replica-max-lag)
+- [require-pq-tls](#require-pq-tls)
 - [skip-autoscaling](#skip-autoscaling)
 - [skip-drop-after-cutover](#skip-drop-after-cutover)
 - [statement](#statement)
@@ -397,6 +398,15 @@ This workload is exactly the right shape to execute in parallel on replicas, but
 - **`replica_preserve_commit_order = OFF`** on the **replica** — an additional 1.3–2× on top of writeset dependency tracking. **Only safe if no downstream consumer of this replica's binlog depends on source commit order** (CDC pipelines, chained replicas, Datawarehouse consumers that tail this replica rather than the source). Verify tolerance before flipping when `log_replica_updates = ON`. Available on both 8.0 and 8.4+.
 
 On managed engines such as AWS Aurora, many of these parameters are static (`pending-reboot`) at the parameter-group level — `SET GLOBAL` works at runtime, but parameter-group changes require an instance reboot to persist.
+
+### require-pq-tls
+
+- Type: Boolean
+- Default value: `false`
+
+Refuses every connection, SQL and binary log alike, whose TLS handshake does not negotiate a hybrid post-quantum key exchange (`X25519MLKEM768`). This protects session keys against an attacker who records traffic now and breaks the classical key exchange later. Amazon Aurora MySQL 3.14 supports it.
+
+It needs a [tls-mode](#tls-mode) that verifies the server: `REQUIRED` against an RDS host, `VERIFY_CA` or `VERIFY_IDENTITY`. Spirit refuses it with `PREFERRED` or `DISABLED`, which allow plaintext, and with `REQUIRED` against other hosts, which does not verify the server. A server without post-quantum key exchange fails the first connection with an error that says so.
 
 ### skip-drop-after-cutover
 
