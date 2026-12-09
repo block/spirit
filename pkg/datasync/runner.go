@@ -109,6 +109,26 @@ type Runner struct {
 	// while setup is still writing it.
 	resuming atomic.Bool
 
+	// checksumResumeWatermark is the initial verification's verified prefix
+	// from the checkpoint this run resumed from: "" on a fresh sync, or when
+	// the previous run had not verified anything it could resume from.
+	// runChecksum opens the checker there instead of at the start, and
+	// dumpCheckpoint writes it back until the checker is built, so stopping
+	// again before verification starts does not lose it. Set during setup,
+	// before any goroutine that reads it starts.
+	checksumResumeWatermark string
+	// checksumContinuous is set once the initial verification has returned
+	// clean, before continuous verification starts. From then on the
+	// checkpoint carries no checksum watermark: continuous verification is
+	// never resumed, and a divergence it finds must be repaired by a full
+	// initial verification on the next run, not skipped by a watermark that
+	// covers the whole table.
+	checksumContinuous atomic.Bool
+	// checkpointMu serializes checkpoint writes, so a periodic write still in
+	// flight cannot land after clearChecksumWatermark and restore a checksum
+	// watermark it read before.
+	checkpointMu sync.Mutex
+
 	status status.Tracker
 
 	// lastCheckpoint is when the checkpoint was last persisted and the
@@ -549,10 +569,18 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("build lockless-checksum chunker: %w", err)
 	}
-	if err := chunker.Open(); err != nil {
+	defer utils.CloseAndLog(chunker)
+	// On a resume, the initial verification continues from the prefix the
+	// previous run verified; the checker opens the chunker there. Otherwise it
+	// starts at the beginning. See checksumResumeWatermark for why that prefix
+	// is still evidence.
+	config := r.checksumConfig()
+	config.Watermark = r.checksumResumeWatermark
+	if config.Watermark != "" {
+		r.logger.Info("lockless checksum: resuming the initial verification at the checkpointed watermark")
+	} else if err := chunker.Open(); err != nil {
 		return fmt.Errorf("open lockless-checksum chunker: %w", err)
 	}
-	defer utils.CloseAndLog(chunker)
 
 	// Restart the applier before the recopier touches it. The copier
 	// stops the applier when the initial copy finishes (see buffered.go:
@@ -579,7 +607,7 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 		}
 	}()
 
-	built, err := checksum.NewChecker([]*sql.DB{r.source.db}, chunker, []change.Source{r.replClient}, r.checksumConfig())
+	built, err := checksum.NewChecker([]*sql.DB{r.source.db}, chunker, []change.Source{r.replClient}, config)
 	if err != nil {
 		return fmt.Errorf("construct lockless checker: %w", err)
 	}
@@ -613,6 +641,12 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	// Initial verification repairs; it returns once a pass is clean.
 	if err := checker.Run(ctx); err != nil {
 		return err
+	}
+	// Continuous verification is never resumed. Clear the checksum watermark
+	// before it starts, including on a crash, so a divergence it finds cannot
+	// be skipped by a resume at a watermark that covers the whole table.
+	if err := r.clearChecksumWatermark(context.WithoutCancel(ctx)); err != nil {
+		return fmt.Errorf("clear the checksum watermark before continuous verification: %w", err)
 	}
 	// RunContinuous resets the per-run counters, so keep the initial
 	// verification's.
@@ -790,7 +824,7 @@ func (r *Runner) setup(ctx context.Context) error {
 	// Read any checkpoint before wiring the change source: the saved position's
 	// encoding decides which built-in client a resumed sync gets (see
 	// change.NewAutoClient), so the read has to come first.
-	watermark, rawPos, hasCheckpoint, err := r.readCheckpoint(ctx)
+	watermark, checksumWatermark, rawPos, hasCheckpoint, err := r.readCheckpoint(ctx)
 	if err != nil {
 		return err
 	}
@@ -831,7 +865,9 @@ func (r *Runner) setup(ctx context.Context) error {
 	// sync resumes its partial copy instead of starting over.
 	if hasCheckpoint {
 		r.resuming.Store(true)
-		r.logger.Info("Found checkpoint on target; resuming", "position", pos)
+		r.checksumResumeWatermark = resumableChecksumWatermark(checksumWatermark, pos)
+		r.logger.Info("Found checkpoint on target; resuming", "position", pos,
+			"resumes_checksum", r.checksumResumeWatermark != "")
 		return r.startResume(ctx, watermark, pos)
 	}
 
@@ -1667,6 +1703,8 @@ func (r *Runner) resolveResumePosition(rawPos string) (string, error) {
 // the copy pipeline is built, and skips writing whenever the watermark isn't
 // ready yet, so it never persists an unparseable watermark.
 func (r *Runner) dumpCheckpoint(ctx context.Context) error {
+	r.checkpointMu.Lock()
+	defer r.checkpointMu.Unlock()
 	r.progMu.RLock()
 	chunker := r.copyChunker
 	repl := r.replClient
@@ -1686,6 +1724,8 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 	if repl != nil {
 		pos = repl.Position()
 	}
+	// Read after the position, never before: see checksumCheckpointWatermark.
+	checksumWatermark := r.checksumCheckpointWatermark()
 	var addr string
 	if r.source.config != nil {
 		addr = r.source.config.Addr
@@ -1695,8 +1735,9 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 		return err
 	}
 	if err := r.checkpointTbl().Write(ctx, checkpoint.Record{
-		CopierWatermark: watermark,
-		Position:        posPayload,
+		CopierWatermark:   watermark,
+		ChecksumWatermark: checksumWatermark,
+		Position:          posPayload,
 	}); err != nil {
 		return err
 	}
@@ -1704,8 +1745,71 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 	return nil
 }
 
+// checksumCheckpointWatermark is the checksum watermark a checkpoint records:
+// the prefix the initial verification has verified, so a restart resumes the
+// verification there instead of at the beginning.
+//
+// A resumed prefix is sound for the same reason it is in move and migrate. A
+// restart replays the change feed from the checkpointed position onto the
+// target, including changes made to rows below the watermark while the sync
+// was stopped, and replaying a full row image twice gives the same result. The
+// rows below the watermark were observed equal no later than the watermark was
+// read, and the caller reads the position first, so every change after that
+// observation is either already applied or replayed. That is the assumption
+// the live checker already makes about a chunk that passed: later changes are
+// replication's job. With one source, which a sync always has, a replayed
+// change cannot remove a row that another feed wrote (see move's
+// checksumResumeWatermark for the case that rules out several).
+//
+// Before the checker is built, the watermark this run resumed from is written
+// back unchanged: those rows are still verified, and the position written with
+// it is the current one. Once the initial verification has returned, nothing
+// is: continuous verification is never resumed (see checksumContinuous).
+func (r *Runner) checksumCheckpointWatermark() string {
+	if r.checksumContinuous.Load() {
+		return ""
+	}
+	r.progMu.RLock()
+	checker := r.locklessChecker
+	r.progMu.RUnlock()
+	if checker == nil {
+		return r.checksumResumeWatermark
+	}
+	// ResumeWatermark reports "" rather than an error when nothing has
+	// resolved yet; a non-nil error is not part of the lockless checker's
+	// contract, and recording no evidence is the safe answer to one.
+	wm, err := checker.ResumeWatermark()
+	if err != nil {
+		return ""
+	}
+	return wm
+}
+
+// resumableChecksumWatermark is the checkpointed checksum watermark a resume
+// may open the verification at. It is evidence only alongside the change-feed
+// position written with it, which replays every change since onto the target;
+// without a position there is nothing to replay from, and verification starts
+// again.
+func resumableChecksumWatermark(checksumWatermark, pos string) string {
+	if pos == "" {
+		return ""
+	}
+	return checksumWatermark
+}
+
+// clearChecksumWatermark marks the initial verification finished and writes a
+// checkpoint without a checksum watermark, so a restart from here re-verifies
+// from the beginning. It holds checkpointMu, so a periodic write that read the
+// older watermark cannot land after it.
+func (r *Runner) clearChecksumWatermark(ctx context.Context) error {
+	r.checkpointMu.Lock()
+	r.checksumContinuous.Store(true)
+	r.checkpointMu.Unlock()
+	return r.dumpCheckpoint(ctx)
+}
+
 // readCheckpoint reports whether the target carries a sync checkpoint and, if
-// so, the saved copier watermark + change-feed position.
+// so, the saved copier watermark, checksum watermark and change-feed position.
 //
 // The "resume" signal is the existence of the checkpoint TABLE, not merely a
 // saved watermark. The table is created (in startFresh) before any rows are
@@ -1714,20 +1818,20 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 // row, leaving partial data behind. Treating that as resumable lets the retry
 // re-copy idempotently instead of tripping the fresh-sync target-empty guard.
 // (watermark/pos may be empty in that case; startResume handles it.)
-func (r *Runner) readCheckpoint(ctx context.Context) (watermark, pos string, ok bool, err error) {
+func (r *Runner) readCheckpoint(ctx context.Context) (watermark, checksumWatermark, pos string, ok bool, err error) {
 	tbl := r.checkpointTbl()
 	exists, e := tbl.Exists(ctx)
 	if e != nil {
-		return "", "", false, fmt.Errorf("failed to check for checkpoint table: %w", e)
+		return "", "", "", false, fmt.Errorf("failed to check for checkpoint table: %w", e)
 	}
 	if !exists {
-		return "", "", false, nil // no checkpoint table → not a prior import; fresh sync
+		return "", "", "", false, nil // no checkpoint table → not a prior import; fresh sync
 	}
 	// The table exists: a prior attempt owns this target. Read its (optional)
 	// latest saved watermark/position.
 	rec, e := tbl.ReadLatest(ctx)
 	if errors.Is(e, checkpoint.ErrNotFound) {
-		return "", "", true, nil // table exists but no row written yet → resume, re-copy from scratch
+		return "", "", "", true, nil // table exists but no row written yet → resume, re-copy from scratch
 	}
 	if checkpoint.IsIncompatible(e) {
 		// The target carries a checkpoint table from an incompatible spirit
@@ -1735,15 +1839,15 @@ func (r *Runner) readCheckpoint(ctx context.Context) (watermark, pos string, ok 
 		// a non-empty target, so fail with an actionable message rather than a
 		// raw "Unknown column" — the operator drops it or re-runs with --force
 		// (which now recovers; see hasResumableCheckpoint).
-		return "", "", false, fmt.Errorf("checkpoint table %q on the target is from an incompatible spirit version (%w); drop it or re-run with --force to start fresh", syncCheckpointTableName, e)
+		return "", "", "", false, fmt.Errorf("checkpoint table %q on the target is from an incompatible spirit version (%w); drop it or re-run with --force to start fresh", syncCheckpointTableName, e)
 	}
 	if e != nil {
-		return "", "", false, fmt.Errorf("failed to read checkpoint: %w", e)
+		return "", "", "", false, fmt.Errorf("failed to read checkpoint: %w", e)
 	}
 	if err := r.checkCheckpointAge(rec); err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	return rec.CopierWatermark, rec.Position, true, nil
+	return rec.CopierWatermark, rec.ChecksumWatermark, rec.Position, true, nil
 }
 
 // checkCheckpointAge refuses to resume from a checkpoint last written more

@@ -23,6 +23,14 @@ changes until the process is signalled. On a clean shutdown it drains the
 outstanding changes and records a checkpoint; a re-run resumes from that
 checkpoint rather than re-copying from scratch.
 
+The checkpoint also records how far the initial verification has got, so a
+run stopped during it resumes the verification instead of starting it again.
+The rows below that point were observed equal, and the resumed change feed
+replays every change made since, including changes made while the sync was
+stopped, so they stay verified. Once the initial verification has finished,
+nothing is recorded: continuous verification is never resumed, and a run
+stopped after it verifies from the beginning again.
+
 ## How it differs from `move`
 
 | | `move` | `sync` |
