@@ -162,6 +162,13 @@ type PassSummary struct {
 	// Continuous is true for a pass of RunContinuous, which never repairs:
 	// a divergence it confirms ends the run instead.
 	Continuous bool
+	// Resumed is true for a pass that started at a checkpointed watermark
+	// (CheckerConfig.Watermark) rather than at the beginning of every table:
+	// the first pass of a checker opened at one. It compared only the rows
+	// above the watermark, so its counts and times describe that part alone;
+	// the rows below were verified by the run that wrote the watermark. Every
+	// later pass resets the chunker and starts at the beginning.
+	Resumed bool
 
 	StartedAt   time.Time
 	CompletedAt time.Time

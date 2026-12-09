@@ -262,6 +262,11 @@ type LocklessChecker struct {
 	// run left the chunker, and pacing the first continuous pass as though it
 	// followed one.
 	hasRun atomic.Bool
+	// walkResumed is true while the chunker's walk is the one the checker
+	// was opened at, from a checkpointed watermark. Any reset of the chunker
+	// starts a walk at the beginning and clears it. It is what
+	// PassSummary.Resumed reports.
+	walkResumed atomic.Bool
 
 	// continuous is sticky, unlike continuousActive: once the caller has
 	// selected background verification there is no run to resume, so no resume
@@ -436,6 +441,9 @@ func newLocklessChecker(
 		firstCleanPassCh: make(chan struct{}),
 		drainBudget:      hotSnapshotDrainBudget,
 	}
+	// NewChecker opens the chunker at cfg.Watermark when there is one, so the
+	// first walk starts there.
+	c.walkResumed.Store(cfg.Watermark != "")
 	c.snapshotChunk = func(ctx context.Context, chunk *table.Chunk) (*hotSnapshot, error) {
 		return captureHotSnapshot(ctx, sourceDBs, targetDBs, chunk)
 	}
@@ -736,6 +744,7 @@ func (c *LocklessChecker) run(ctx context.Context, untilClean bool) error {
 		if err := c.chunker.Reset(); err != nil {
 			return err
 		}
+		c.walkResumed.Store(false)
 	}
 	c.resetRunCounters()
 	c.divergence.reset()
@@ -840,7 +849,11 @@ func (c *LocklessChecker) resetForPass() error {
 	defer c.rolloverMu.Unlock()
 	c.walkedAtRollover, _, _ = c.chunker.Progress()
 	c.rollovers++
-	return c.chunker.Reset()
+	if err := c.chunker.Reset(); err != nil {
+		return err
+	}
+	c.walkResumed.Store(false)
+	return nil
 }
 
 // observeRate records how far the walk advanced since prev, and moves prev to
@@ -2138,6 +2151,7 @@ func (c *LocklessChecker) recordCompletedPass(passNum uint64, started time.Time,
 		Sequence:              c.passSequence.Add(1),
 		Pass:                  passNum,
 		Continuous:            c.continuousActive.Load(),
+		Resumed:               c.walkResumed.Load(),
 		StartedAt:             started,
 		CompletedAt:           time.Now(),
 		Clean:                 clean,
