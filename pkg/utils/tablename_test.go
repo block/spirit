@@ -94,7 +94,16 @@ func TestIsArchiveTable(t *testing.T) {
 		"users_ARCHIVE_2024",
 		"users_archive-2024",
 		"users_archive_2024_",
-		"archive_2024", // no underscore before "archive"
+		"archive_2024",              // no underscore before "archive"
+		"users_archive_202",         // year too short
+		"users_archive_20245",       // year too long
+		"users_archive_2024_001",    // month too long
+		"users_archive_2024_ab",     // month not digits
+		"users_archive_2024-01",     // month separator
+		"users_archive_2024_01_1",   // day too short
+		"users_archive_2024_01_015", // day too long
+		"users_archive_2024_01_ab",  // day not digits
+		"users_archive_2024_01-15",  // day separator
 	} {
 		require.False(t, IsArchiveTable(name), name)
 	}

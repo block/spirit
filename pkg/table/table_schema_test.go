@@ -19,7 +19,7 @@ import (
 // table.IsArchiveTable and utils.IsArchiveTable are one rule, checked without
 // a database.
 func TestIsArchiveTableMatchesUtils(t *testing.T) {
-	for _, name := range []string{"users_archive_2024", "logs_archive_2024_01_15", "_archive_2024", "users", "users_archive_24"} {
+	for _, name := range []string{"users_archive_2024", "orders_archive_2024_01", "logs_archive_2024_01_15", "_archive_2024", "users", "users_archive_24", "users_ARCHIVE_2024"} {
 		require.Equal(t, utils.IsArchiveTable(name), IsArchiveTable(name), name)
 	}
 	require.True(t, IsArchiveTable("users_archive_2024"))
