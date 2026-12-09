@@ -30,6 +30,23 @@ func TestVersion(t *testing.T) {
 	}
 }
 
+// The pre-run version check connects with the run's credentials, so it carries
+// RequirePQTLS: with a mode that allows plaintext it is refused before any
+// dial, rather than connecting in the clear to a server that would accept it.
+func TestVersionPreRunCarriesRequirePQTLS(t *testing.T) {
+	cfg, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	r := Resources{
+		Runtime: Migration,
+		Credentials: Credentials{
+			Host: cfg.Addr, Username: cfg.User, Password: cfg.Passwd,
+			TLSMode: "PREFERRED", RequirePQTLS: true,
+		},
+		phase: PhasePreRun,
+	}
+	require.ErrorContains(t, versionCheck(t.Context(), r, slog.Default()), "require-pq-tls needs --tls-mode")
+}
+
 // TestVersionOnConnections covers the preflight registration, which a move and
 // a sync run against every source and target they connected to.
 func TestVersionOnConnections(t *testing.T) {

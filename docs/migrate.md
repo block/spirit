@@ -406,7 +406,7 @@ On managed engines such as AWS Aurora, many of these parameters are static (`pen
 
 Refuses every connection, SQL and binary log alike, whose TLS handshake does not negotiate a hybrid post-quantum key exchange (`X25519MLKEM768`). This protects session keys against an attacker who records traffic now and breaks the classical key exchange later. Amazon Aurora MySQL 3.14 supports it.
 
-It needs a [tls-mode](#tls-mode) that verifies the server: `REQUIRED` against an RDS host, `VERIFY_CA` or `VERIFY_IDENTITY`. Spirit refuses it with `PREFERRED` or `DISABLED`, which allow plaintext, and with `REQUIRED` against other hosts, which does not verify the server. A server without post-quantum key exchange fails the first connection with an error that says so.
+It needs a [tls-mode](#tls-mode) that verifies the server: `REQUIRED` against an RDS host without [tls-ca](#tls-ca), `VERIFY_CA` or `VERIFY_IDENTITY`. Spirit refuses it with `PREFERRED` or `DISABLED`, which allow plaintext, with `REQUIRED` against other hosts, and with `REQUIRED` together with `--tls-ca`, neither of which verifies the server; use `VERIFY_CA` or `VERIFY_IDENTITY` with a custom CA. A server without post-quantum key exchange fails the first connection, SQL or binary log, with an error that says so. The requirement applies to the connections Spirit opens for `migrate`, `move` and `sync`; `lint`, `diff` and `fmt` do not take the flag.
 
 ### skip-drop-after-cutover
 

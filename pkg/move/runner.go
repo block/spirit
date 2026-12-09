@@ -1526,6 +1526,13 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 	if len(sourceDSNs) == 0 {
 		sourceDSNs = []string{r.move.SourceDSN}
 	}
+	// A DSN's own requirePQTLS is enforced by the driver on its SQL
+	// connections, but the binlog clients (the forward feed reads the sources,
+	// the reverse feed the target) take their TLS config from r.dbConfig, so
+	// carry it there before any connection or client is built.
+	if slices.ContainsFunc(slices.Concat(sourceDSNs, []string{r.move.TargetDSN}), dbconn.DSNRequiresPQTLS) {
+		r.dbConfig.RequirePQTLS = true
+	}
 
 	// Open connections to all sources. The close is registered before the
 	// first connect, so a failure at source i still closes sources 0..i-1.

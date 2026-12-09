@@ -306,6 +306,16 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 	// never fires).
 	r.targetDBConfig = dbconn.NewDBConfig()
 	r.sync.ApplyTo(r.targetDBConfig)
+	// A DSN's own requirePQTLS is enforced by the driver on its SQL
+	// connections, but the binlog client takes its TLS config from
+	// sourceDBConfig (and the target's other pools from targetDBConfig), so
+	// carry it there before any connection or client is built.
+	if dbconn.DSNRequiresPQTLS(r.sync.SourceDSN) {
+		r.sourceDBConfig.RequirePQTLS = true
+	}
+	if dbconn.DSNRequiresPQTLS(r.sync.TargetDSN) {
+		r.targetDBConfig.RequirePQTLS = true
+	}
 
 	// Open the source SQL connection. Even when the change feed is an
 	// injected non-MySQL source, spirit still needs SQL access to the

@@ -92,4 +92,43 @@ func TestBinlogTLSConfigRequiresPostQuantumHandshake(t *testing.T) {
 
 	_, err = handshake(t, []tls.CurveID{tls.X25519, tls.CurveP256})
 	require.Error(t, err, "connected to a server without post-quantum key exchange")
+	// crypto/tls reports only the server's alert; the binlog client explains it
+	// as the driver does a refused SQL handshake.
+	require.NotErrorIs(t, err, mysql.ErrNoPQTLS)
+	explained := ExplainPQTLSError(&DBConfig{RequirePQTLS: true}, err)
+	require.ErrorIs(t, explained, mysql.ErrNoPQTLS)
+	require.ErrorIs(t, explained, err)
+	require.ErrorContains(t, explained, "it may not support post-quantum key exchange")
+	require.Equal(t, err, ExplainPQTLSError(&DBConfig{}, err), "explained without RequirePQTLS")
+}
+
+// The binlog config re-checks the negotiated curve after the handshake, so a
+// handshake that completed on a classical curve is refused even if
+// CurvePreferences were not honoured.
+func TestBinlogTLSConfigVerifyConnectionRefusesClassicalCurve(t *testing.T) {
+	client, err := requirePQTLS(&tls.Config{ServerName: "db.example.test"})
+	require.NoError(t, err)
+	require.ErrorIs(t, client.VerifyConnection(tls.ConnectionState{CurveID: tls.X25519}), mysql.ErrNoPQTLS)
+	require.NoError(t, client.VerifyConnection(tls.ConnectionState{CurveID: tls.X25519MLKEM768}))
+}
+
+// REQUIRED with a custom CA does not verify the server on the SQL path, so it
+// is refused before any dial, on both paths, naming the two flags.
+func TestRequirePQTLSRejectsRequiredWithCustomCA(t *testing.T) {
+	cfg := &DBConfig{TLSMode: "required", TLSCertificatePath: "/ca.pem", RequirePQTLS: true}
+	_, err := New(pqRDSDSN, cfg)
+	require.ErrorIs(t, err, errPQTLSMode)
+	require.ErrorContains(t, err, "--tls-mode REQUIRED with --tls-ca")
+	_, err = GetTLSConfigForBinlog(cfg, "db.cluster-abc.us-east-1.rds.amazonaws.com")
+	require.ErrorIs(t, err, errPQTLSMode)
+	require.ErrorContains(t, err, "--tls-mode REQUIRED with --tls-ca")
+	// The verifying modes take a custom CA.
+	assert.NoError(t, checkPQTLSMode(&DBConfig{TLSMode: "VERIFY_CA", TLSCertificatePath: "/ca.pem", RequirePQTLS: true}))
+}
+
+func TestDSNRequiresPQTLS(t *testing.T) {
+	assert.True(t, DSNRequiresPQTLS(pqRDSDSN+"?requirePQTLS=true"))
+	assert.False(t, DSNRequiresPQTLS(pqRDSDSN))
+	assert.False(t, DSNRequiresPQTLS(""))
+	assert.False(t, DSNRequiresPQTLS("not a dsn?requirePQTLS=true"))
 }
