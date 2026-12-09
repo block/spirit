@@ -183,6 +183,7 @@ observe its load but do not share a single worker budget.
 - [defer-secondary-indexes](#defer-secondary-indexes)
 - [force](#force)
 - [checkpoint-max-age](#checkpoint-max-age)
+- [require-pq-tls](#require-pq-tls)
 - [tls-ca](#tls-ca)
 - [tls-mode](#tls-mode)
 
@@ -307,6 +308,13 @@ refusal of target triggers and events (see [Schema objects](#schema-objects)).
 The maximum age of a checkpoint before Sync refuses to resume from it. A checkpoint's age is the time since it was last written, which for a stopped sync is how long it has been stopped. Catching up that much change stream can be slower than re-copying, and the source may have purged the binary logs in the meantime.
 
 Like [move](move.md#checkpoint-max-age), and unlike [migrate](migrate.md#checkpoint-max-age), Sync does **not** fall back to a fresh copy on its own: the target already holds data. The sync fails with a `checkpoint is too old to safely resume` error. To proceed, either re-run with a larger `--checkpoint-max-age`, or re-run with [`--force`](#force), which treats the checkpoint as unresumable and re-copies.
+
+### require-pq-tls
+
+- Type: Boolean
+- Default value: `false`
+
+Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in the source DSN applies the same requirement to every source connection, the binary log stream included, and one in the target DSN to every target connection. Either also needs `--tls-mode REQUIRED` (RDS host, without `--tls-ca`), `VERIFY_CA` or `VERIFY_IDENTITY`, because the binary log connection takes its TLS from `--tls-mode`, not from the DSN's `tls=`. A target `*sql.DB` a library caller passes in `Target` is used as given, so the caller is responsible for opening it with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
 
 ### tls-ca
 

@@ -48,6 +48,7 @@ The target check runs before the copy and on resume, before move writes anything
 - [lock-wait-timeout](#lock-wait-timeout)
 - [max-commit-latency](#max-commit-latency)
 - [max-connections](#max-connections)
+- [require-pq-tls](#require-pq-tls)
 - [reverse-feed-memory-budget](#reverse-feed-memory-budget)
 - [reverse-window](#reverse-window)
 - [source-dsn](#source-dsn)
@@ -155,6 +156,13 @@ The default of `100ms` is intentionally a high upper bound, so it trims only the
 Sets the fixed size of each source and target connection pool, matching `migrate`. Read and write workers share these pools; increasing worker counts does not grow them. Dedicated monitoring and advisory-lock connections are separate.
 
 The explicit budget must cover `--threads` plus six connections of checksum headroom. During setup, the reserve grows by one connection per source table beyond the first. For example, 20 tables reserve 25 connections, and a smaller pool lowers read concurrency to a minimum of one, allowing background queries to queue. Reusing a connection handle across targets also requires room for each target’s checksum snapshots and locks. Any reduction in read concurrency is logged at INFO. Write workers may wait for a connection. This is a per-pool limit, not a total across the move.
+
+### require-pq-tls
+
+- Type: Boolean
+- Default value: `false`
+
+Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in a source or target DSN applies the same requirement to the whole move, binary log streams included. It also needs `--tls-mode REQUIRED` (RDS host, without `--tls-ca`), `VERIFY_CA` or `VERIFY_IDENTITY`, because the binary log connections take their TLS from `--tls-mode`, not from the DSN's `tls=`. Target `*sql.DB` handles a library caller passes in `Targets` are used as given, so the caller is responsible for opening them with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
 
 ### reverse-feed-memory-budget
 

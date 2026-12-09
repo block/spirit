@@ -105,6 +105,9 @@ type Common struct {
 	// own tls= parameter takes precedence over both.
 	TLSMode            string `name:"tls-mode" help:"TLS connection mode (case insensitive): DISABLED, PREFERRED (default), REQUIRED, VERIFY_CA, VERIFY_IDENTITY" optional:""`
 	TLSCertificatePath string `name:"tls-ca" help:"Path to custom TLS CA certificate file" optional:""`
+	// RequirePQTLS refuses every connection, SQL and binlog, that does not
+	// negotiate a post-quantum TLS key exchange. See dbconn.DBConfig.RequirePQTLS.
+	RequirePQTLS bool `name:"require-pq-tls" help:"Refuse connections whose TLS handshake does not negotiate a post-quantum key exchange (X25519MLKEM768). Needs --tls-mode REQUIRED (RDS host, without --tls-ca), VERIFY_CA or VERIFY_IDENTITY" optional:"" default:"false"`
 }
 
 // Validate rejects explicitly negative thread counts and durations. Zero
@@ -194,5 +197,8 @@ func (c *Common) ApplyTo(config *dbconn.DBConfig) {
 	}
 	if c.TLSCertificatePath != "" {
 		config.TLSCertificatePath = c.TLSCertificatePath
+	}
+	if c.RequirePQTLS {
+		config.RequirePQTLS = true
 	}
 }

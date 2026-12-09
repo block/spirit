@@ -295,7 +295,7 @@ func (c *binlogClient) Start(ctx context.Context) error {
 		// even if the caller discards the Client without calling Close.
 		c.syncer.Close()
 		c.syncer = nil
-		return fmt.Errorf("failed to start binlog streamer: %w", err)
+		return fmt.Errorf("failed to start binlog streamer: %w", c.explainConnectErr(err))
 	}
 	// Start the binlog reader in a go routine, using a context with cancel.
 	// Write the cancel function to c.cancelFunc
@@ -352,7 +352,7 @@ func (c *binlogClient) recreateStreamer() error {
 			"error", err,
 			"position", newStartPos,
 			"config", fmt.Sprintf("host=%s:%d user=%s", c.cfg.Host, c.cfg.Port, c.cfg.User))
-		return fmt.Errorf("failed to start binlog streamer: %w", err)
+		return fmt.Errorf("failed to start binlog streamer: %w", c.explainConnectErr(err))
 	}
 	return nil
 }

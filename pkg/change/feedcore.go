@@ -466,6 +466,14 @@ func (c *feedCore) prepareSyncerConfig() error {
 	return nil
 }
 
+// explainConnectErr names a refused post-quantum handshake in a syncer start
+// failure, as the driver does for SQL connections: without it, a server
+// without post-quantum key exchange fails the binlog connection with a bare
+// TLS alert. See dbconn.ExplainPQTLSError.
+func (c *feedCore) explainConnectErr(err error) error {
+	return dbconn.ExplainPQTLSError(c.dbConfig, err)
+}
+
 // processDDLTables notifies processDDL of every table a DDL event names.
 func (c *feedCore) processDDLTables(info queryEventInfo) {
 	for i, ddlTable := range info.tables {

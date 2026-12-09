@@ -254,6 +254,21 @@ func TestReplicationClientTLSConfig(t *testing.T) {
 	}
 }
 
+// The replica connections copy RequirePQTLS from the main config: with a mode
+// that allows plaintext they are refused before any dial, rather than
+// connecting to a replica that would accept classical TLS or none.
+func TestReplicaConnectionsCarryRequirePQTLS(t *testing.T) {
+	r := &Runner{
+		migration: &Migration{ReplicaDSN: testutils.DSN()},
+		dbConfig:  &dbconn.DBConfig{TLSMode: "PREFERRED", RequirePQTLS: true},
+		logger:    slog.Default(),
+	}
+	t.Cleanup(func() { require.NoError(t, r.closeReplicas()) })
+	_, err := r.buildReplicaThrottlers()
+	require.ErrorContains(t, err, "require-pq-tls needs --tls-mode")
+	require.Empty(t, r.replicas)
+}
+
 func TestReplicaTLSIntegration(t *testing.T) {
 	// This test verifies the end-to-end integration between migration runner
 	// and replica TLS configuration

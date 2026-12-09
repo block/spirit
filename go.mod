@@ -6,7 +6,7 @@ toolchain go1.26.11
 
 require (
 	github.com/alecthomas/kong v1.17.0
-	github.com/block/mysql v1.11.0
+	github.com/block/mysql v1.11.1-0.20261207231013-8d633964df76
 	github.com/go-ini/ini v1.67.0
 	github.com/go-mysql-org/go-mysql v1.17.0
 	github.com/google/uuid v1.6.0

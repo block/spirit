@@ -339,7 +339,7 @@ func (c *gtidClient) Start(ctx context.Context) error {
 	if err != nil {
 		c.syncer.Close()
 		c.syncer = nil
-		return fmt.Errorf("failed to start GTID binlog streamer: %w", err)
+		return fmt.Errorf("failed to start GTID binlog streamer: %w", c.explainConnectErr(err))
 	}
 	ctx, c.cancelFunc = context.WithCancel(ctx)
 	c.streamWG.Go(func() { c.readStream(ctx) })
@@ -372,7 +372,7 @@ func (c *gtidClient) recreateStreamer() error {
 			"error", err,
 			"gtid", c.bufferedGTID.String(),
 			"config", fmt.Sprintf("host=%s:%d user=%s", c.cfg.Host, c.cfg.Port, c.cfg.User))
-		return fmt.Errorf("failed to start GTID binlog streamer: %w", err)
+		return fmt.Errorf("failed to start GTID binlog streamer: %w", c.explainConnectErr(err))
 	}
 	// Drop any half-buffered transaction state — the new stream restarts
 	// at a transaction boundary so any pending {SID,GNO} from before the
