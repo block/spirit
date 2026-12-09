@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	mysql2 "github.com/block/mysql"
+	"github.com/block/spirit/pkg/applier"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/block/spirit/pkg/utils"
@@ -59,12 +60,25 @@ func TestBinlogStartExplainsRefusedPQTLSHandshake(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { utils.CloseAndLog(db) })
 
-	conf := NewClientDefaultConfig()
-	conf.DBConfig = &dbconn.DBConfig{TLSMode: "VERIFY_CA", TLSCertificatePath: caPath, RequirePQTLS: true}
-	client := NewBinlogClient(db, ln.Addr().String(), "u", "p", nil, conf)
-	defer client.Close()
-	err = client.Start(t.Context())
-	require.ErrorIs(t, err, mysql2.ErrNoPQTLS)
-	require.ErrorContains(t, err, "it may not support post-quantum key exchange")
-	require.ErrorContains(t, err, "handshake failure")
+	for name, newClient := range map[string]func(*sql.DB, string, string, string, applier.StreamedChangesWriter, *ClientConfig) Source{
+		"file and position": NewBinlogClient,
+		"GTID":              NewGTIDClient,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conf := NewClientDefaultConfig()
+			conf.DBConfig = &dbconn.DBConfig{TLSMode: "VERIFY_CA", TLSCertificatePath: caPath, RequirePQTLS: true}
+			client := newClient(db, ln.Addr().String(), "u", "p", nil, conf)
+			defer client.Close()
+			requireExplained := func(err error) {
+				t.Helper()
+				require.ErrorIs(t, err, mysql2.ErrNoPQTLS)
+				require.ErrorContains(t, err, "it may not support post-quantum key exchange")
+				require.ErrorContains(t, err, "handshake failure")
+			}
+			requireExplained(client.Start(t.Context()))
+			// A reconnect after a stream failure reuses the config Start
+			// prepared and must explain the refusal the same way.
+			requireExplained(client.(interface{ recreateStreamer() error }).recreateStreamer())
+		})
+	}
 }

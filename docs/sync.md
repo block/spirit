@@ -314,7 +314,7 @@ Like [move](move.md#checkpoint-max-age), and unlike [migrate](migrate.md#checkpo
 - Type: Boolean
 - Default value: `false`
 
-Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in the source DSN applies the same requirement to every source connection, the binary log stream included, and one in the target DSN to every target connection. A target `*sql.DB` a library caller passes in `Target` is used as given, so the caller is responsible for opening it with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
+Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in the source DSN applies the same requirement to every source connection, the binary log stream included, and one in the target DSN to every target connection. Either also needs `--tls-mode REQUIRED` (RDS host, without `--tls-ca`), `VERIFY_CA` or `VERIFY_IDENTITY`, because the binary log connection takes its TLS from `--tls-mode`, not from the DSN's `tls=`. A target `*sql.DB` a library caller passes in `Target` is used as given, so the caller is responsible for opening it with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
 
 ### tls-ca
 

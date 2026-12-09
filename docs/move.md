@@ -162,7 +162,7 @@ The explicit budget must cover `--threads` plus six connections of checksum head
 - Type: Boolean
 - Default value: `false`
 
-Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in a source or target DSN applies the same requirement to the whole move, binary log streams included. Target `*sql.DB` handles a library caller passes in `Targets` are used as given, so the caller is responsible for opening them with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
+Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in a source or target DSN applies the same requirement to the whole move, binary log streams included. It also needs `--tls-mode REQUIRED` (RDS host, without `--tls-ca`), `VERIFY_CA` or `VERIFY_IDENTITY`, because the binary log connections take their TLS from `--tls-mode`, not from the DSN's `tls=`. Target `*sql.DB` handles a library caller passes in `Targets` are used as given, so the caller is responsible for opening them with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
 
 ### reverse-feed-memory-budget
 
