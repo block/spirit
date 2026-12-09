@@ -442,7 +442,7 @@ func newLocklessChecker(
 		drainBudget:      hotSnapshotDrainBudget,
 	}
 	// NewChecker opens the chunker at cfg.Watermark when there is one, so the
-	// first walk starts there.
+	// first walk starts there. It treats "{}" as none.
 	c.walkResumed.Store(cfg.Watermark != "")
 	c.snapshotChunk = func(ctx context.Context, chunk *table.Chunk) (*hotSnapshot, error) {
 		return captureHotSnapshot(ctx, sourceDBs, targetDBs, chunk)
@@ -1093,6 +1093,7 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 			"hot_splits_denied", c.hotSplitsDenied.Load(),
 			"rows_verified", summary.RowsVerified,
 			"clean", summary.Clean,
+			"resumed", summary.Resumed,
 			"sequence", summary.Sequence,
 			"duration", summary.Duration().Round(time.Millisecond).String(),
 		)
@@ -2337,6 +2338,11 @@ func (c *LocklessChecker) DifferencesFound() uint64 {
 // is monotonic: once closed it stays closed. Callers that need a "data
 // is known consistent" gate should select on this channel. Safe to call
 // concurrently with Run.
+//
+// On a checker opened at a checkpointed watermark the first pass compares
+// only the rows above it (PassSummary.Resumed), so the pass that fires this
+// can be that tail; the rows below were verified by the run that wrote the
+// watermark.
 func (c *LocklessChecker) FirstCleanPass() <-chan struct{} {
 	return c.firstCleanPassCh
 }

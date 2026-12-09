@@ -1819,6 +1819,31 @@ func TestPassSummaryResumed(t *testing.T) {
 		require.False(t, lastPass(c).Resumed, "RunContinuous after Run resets the chunker")
 	})
 
+	t.Run("the clean pass after a resumed unclean one", func(t *testing.T) {
+		cfg := fastConfig()
+		cfg.Concurrency = 1
+		cfg.RetryDelay = time.Millisecond
+		cfg.MaxHotAttempts = 2
+		cfg.Watermark = "checkpointed"
+		chunker := newTestChunker(2)
+		hot := chunker.Chunks()[0]
+		// The first chunk changes under every read of the first pass, so it
+		// is deferred and that pass is not clean. The second pass is.
+		var c *LocklessChecker
+		c = newTestChecker(t, chunker, cfg,
+			func(_ context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+				if chunk == hot && c.currentPass.Load() == 1 {
+					return int64(attempt), 0, 10, nil
+				}
+				return 1, 1, 10, nil
+			})
+		require.NoError(t, c.Run(t.Context()))
+		stats := c.Stats()
+		require.Equal(t, uint64(2), stats.PassesCompleted)
+		require.Equal(t, uint64(2), stats.LastCleanPass.Pass)
+		require.False(t, stats.LastCleanPass.Resumed, "the pass after the resumed one started at the beginning")
+	})
+
 	t.Run("a later pass starts at the beginning", func(t *testing.T) {
 		cfg := fastConfig()
 		cfg.Concurrency = 1

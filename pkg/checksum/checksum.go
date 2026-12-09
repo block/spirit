@@ -530,7 +530,18 @@ func NewChecker(sourceDBs []*sql.DB, chunker table.Chunker, feeds []change.Sourc
 	// that way since. Optimistic verification only publishes one for a prefix
 	// it has actually resolved (see LocklessChecker.ResumeWatermark), so
 	// resuming at it is the same trade the snapshot checker makes.
-	if cfg.Watermark != "" {
+	//
+	// A multi-table chunker reports "{}" before any table has a watermark.
+	// Opening at it opens every table from the beginning, so it is opened as
+	// no watermark, and the checker does not mark its first pass resumed.
+	switch cfg.Watermark {
+	case "":
+	case "{}":
+		cfg.Watermark = ""
+		if err := chunker.Open(); err != nil {
+			return nil, err
+		}
+	default:
 		if err := chunker.OpenAtWatermark(cfg.Watermark); err != nil {
 			return nil, err
 		}

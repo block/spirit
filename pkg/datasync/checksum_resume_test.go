@@ -185,6 +185,7 @@ func TestSyncResumesTheInitialChecksum(t *testing.T) {
 	require.Positive(t, stats.LastCleanPass.RowsVerified)
 	require.Less(t, stats.LastCleanPass.RowsVerified, uint64(f.rows), "the pass started at the watermark")
 	require.True(t, stats.LastCleanPass.Resumed, "the pass records that it started at the watermark")
+	require.True(t, stats.LastPass.Resumed)
 	require.Equal(t, "changed while stopped", f.targetVal(2), "the resumed feed replays a change below the watermark")
 	require.Equal(t, "out of band", f.targetVal(1), "the verified prefix is not read again")
 
