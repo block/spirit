@@ -55,9 +55,10 @@
 // Large ranges yield up to eleven children; mismatching descendants above 128
 // rows subdivide immediately without waiting for new source-change evidence.
 // Every child needs fresh verification. Split parents never count as passed.
-// Depth, per-root (shared by descendants), and per-pass budgets bound work;
-// the per-pass budget grows with the number of roots that went hot, so the
-// roots the walk reaches first cannot spend the allowance of the ones after.
+// Depth, per-root (shared by descendants), and per-pass budgets bound work.
+// The per-pass budget is large enough for 512 roots to spend their whole
+// per-root allowance, so a wide band of hot roots is not left unsplit behind
+// the first few the walk reaches.
 //
 // Small unresolved hot ranges freeze a finite source
 // PK/CRC image after a target-key census. Retries require actual matching target
@@ -159,29 +160,27 @@ const (
 	hotSplitDepthLimit = 32
 	hotSplitRootLimit  = 128
 
-	// hotSplitPassLimit is the floor of one pass's split budget, and
-	// hotSplitPassCeiling its ceiling. In between, the budget grows by one
-	// root's allowance (hotSplitRootLimit) for every root range that went
-	// hot this pass; see hotSplitPassBudget.
-	hotSplitPassLimit   = 1024
-	hotSplitPassCeiling = 64 * 1024
-)
+	// hotSplitPassLimit bounds the split attempts of one pass, across all
+	// roots. hotSplitRootLimit already bounds each root, so this binds only
+	// once more than hotSplitPassLimit/hotSplitRootLimit (512) roots have
+	// spent their whole allowance. It used to be 1024, which eight roots
+	// could spend. On a table whose hot rows sit in a band wider than that,
+	// such as recently inserted rows that keep being updated, the roots the
+	// walk reached first spent all of it, and every hot root after them got
+	// ordinary retries only. A root of more than hotSplitTargetRows rows can
+	// never be snapshotted, so it could only be deferred, and every pass ended
+	// unclean for a reason that had nothing to do with the data.
+	//
+	// Past the limit the same thing happens, at 64 times the scale: later hot
+	// roots retry unsplit and may be deferred. The first refusal of a pass
+	// logs a warning, and the pass summary counts every refusal
+	// (hot_splits_denied). The limit stays as a bound on the work of a pass in
+	// which most of a large table is hot: each attempt is up to five pivot
+	// lookups on the source.
+	hotSplitPassLimit = 64 * 1024
 
-// hotSplitPassBudget is how many split attempts one pass may make once roots
-// ranges have gone hot.
-//
-// A fixed budget is spent first come, first served. On a table whose hot rows
-// sit in a band wider than a few roots, such as recently inserted rows that
-// keep being updated, the roots the walk reaches first spend all of it, and
-// every root after them is left with ordinary retries. A root of more than
-// hotSplitTargetRows rows can never be snapshotted, so with ordinary retries
-// alone it can only be deferred, and every pass ends unclean for a reason that
-// has nothing to do with the data. Growing the budget with the number of hot
-// roots gives each one the allowance hotSplitRootLimit already bounds it to.
-// The ceiling still bounds a pass in which most of a large table is hot.
-func hotSplitPassBudget(roots uint64) uint64 {
-	return min(hotSplitPassCeiling, max(hotSplitPassLimit, roots*hotSplitRootLimit))
-}
+	splitLimitWarning = "lockless checksum: the split limit for this pass is spent; hot ranges too large to snapshot will be retried unsplit and may be deferred"
+)
 
 // Shared lockless-checksum pacing. Vars (not consts) so tests can shorten
 // them; production never overrides them. Keeping them here makes the pacing
@@ -275,11 +274,10 @@ type LocklessChecker struct {
 	chunksThisPass         atomic.Uint64
 	hotChunksSplitThisPass atomic.Uint64
 	splitAttempts          atomic.Uint64
-	// hotSplitRoots counts the root ranges that asked to split this pass,
-	// which sizes the pass's split budget (see hotSplitPassBudget).
-	// hotSplitsDenied counts the attempts that budget refused, and
+	// splitPassLimit is hotSplitPassLimit; a field so tests can lower it.
+	// hotSplitsDenied counts the attempts it refused this pass, and
 	// splitBudgetLogged makes the first refusal of a pass log once.
-	hotSplitRoots        atomic.Uint64
+	splitPassLimit       uint64
 	hotSplitsDenied      atomic.Uint64
 	splitBudgetLogged    atomic.Bool
 	chunksPassedThisPass atomic.Uint64
@@ -416,6 +414,7 @@ func newLocklessChecker(
 		cfg.MaxPasses = DefaultLocklessMaxPasses
 	}
 	c := &LocklessChecker{
+		splitPassLimit:   hotSplitPassLimit,
 		cfg:              cfg,
 		recopier:         recopier,
 		sourceDBs:        sourceDBs,
@@ -991,7 +990,6 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 		c.chunksThisPass.Store(0)
 		c.hotChunksSplitThisPass.Store(0)
 		c.splitAttempts.Store(0)
-		c.hotSplitRoots.Store(0)
 		c.hotSplitsDenied.Store(0)
 		c.splitBudgetLogged.Store(false)
 		c.chunksPassedThisPass.Store(0)
@@ -1405,20 +1403,19 @@ func (c *LocklessChecker) trySplitHot(ctx context.Context, res *workResult) bool
 	}
 	if item.splitBudget == nil {
 		item.splitBudget = &atomic.Uint64{}
-		c.hotSplitRoots.Add(1)
 	}
 	// A lagging or divergent lineage must not spend the whole pass budget.
 	// Charge failed attempts too; siblings share this counter across workers.
 	if item.splitBudget.Add(1) > hotSplitRootLimit {
 		return false
 	}
-	if attempts := c.splitAttempts.Add(1); attempts > hotSplitPassBudget(c.hotSplitRoots.Load()) {
+	if attempts := c.splitAttempts.Add(1); attempts > c.splitPassLimit {
 		c.hotSplitsDenied.Add(1)
 		if c.splitBudgetLogged.CompareAndSwap(false, true) {
-			c.cfg.Logger.Warn("lockless checksum: the split budget for this pass is spent; hot ranges too large to snapshot will be retried unsplit and may be deferred",
+			c.cfg.Logger.Warn(splitLimitWarning,
 				"pass_number", c.currentPass.Load(),
-				"split_attempts", attempts-1,
-				"hot_roots", c.hotSplitRoots.Load(),
+				"split_limit", c.splitPassLimit,
+				"roots_at_full_allowance", c.splitPassLimit/hotSplitRootLimit,
 			)
 		}
 		return false
