@@ -762,6 +762,11 @@ func (r *Runner) buildLocklessChunker() (table.Chunker, error) {
 // is known consistent" (e.g. the import feature) should block on this
 // channel.
 //
+// A run that resumed after a clean pass closes it at once, on the earlier
+// run's pass. A run that resumed the initial verification can close it on a
+// pass that compared only the rows above the checkpointed watermark
+// (PassSummary.Resumed); the rows below were verified by the earlier run.
+//
 // The accessor is non-blocking: it returns immediately with a channel
 // the caller can wait on. The Runner-owned channel is closed by an
 // internal goroutine once the checker fires its own FirstCleanPass —
@@ -808,7 +813,9 @@ func (r *Runner) checksumConfig() *checksum.CheckerConfig {
 // InitialChecksumStats returns the statistics of the initial verification,
 // the one that repairs, once it has completed; ok is false before then.
 // ChecksumStats reports the run in progress, and continuous verification
-// starts its counters from zero.
+// starts its counters from zero. On a run that resumed the initial
+// verification at a checkpointed watermark, its passes include the one that
+// compared only the rows above it (PassSummary.Resumed).
 func (r *Runner) InitialChecksumStats() (stats checksum.LocklessCheckerStats, ok bool) {
 	r.progMu.RLock()
 	defer r.progMu.RUnlock()
@@ -2248,6 +2255,9 @@ func appendVerificationStatus(b *status.Block, stats checksum.LocklessCheckerSta
 			p.Duration().Round(time.Second), p.ChunksVerified-p.ChunksVerifiedByRows, p.RowsVerified)
 		if p.ChunksVerifiedByRows > 0 {
 			line += fmt.Sprintf(", %d chunks verified row by row", p.ChunksVerifiedByRows)
+		}
+		if p.Resumed {
+			line += "; resumed at the checkpoint, so only the rows above it"
 		}
 		b.Row("", "%s", line)
 	}

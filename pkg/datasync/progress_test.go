@@ -136,4 +136,8 @@ func TestVerificationStatusBetweenPasses(t *testing.T) {
 	b = status.NewBlock("status")
 	appendVerificationStatus(b, stats)
 	require.Contains(t, b.String(), "(1h30m0s), 3 chunks verified by checksum covering 1234 rows, 2 chunks verified row by row\n")
+	stats.LastCleanPass.Resumed = true
+	b = status.NewBlock("status")
+	appendVerificationStatus(b, stats)
+	require.Contains(t, b.String(), "2 chunks verified row by row; resumed at the checkpoint, so only the rows above it\n")
 }

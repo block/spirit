@@ -1786,6 +1786,102 @@ func TestPassWatermarkInContinuousMode(t *testing.T) {
 	require.Empty(t, wm, "a finite run must not resume from a continuous pass")
 }
 
+// TestPassSummaryResumed: only the first pass of a checker opened at a
+// checkpointed watermark is marked Resumed. A later pass of the same run, and
+// the first pass of a later run, reset the chunker and start at the
+// beginning.
+func TestPassSummaryResumed(t *testing.T) {
+	clean := func(context.Context, *table.Chunk, int) (int64, int64, uint64, error) { return 1, 1, 10, nil }
+	lastPass := func(c *LocklessChecker) *PassSummary { return c.Stats().LastPass }
+
+	t.Run("no watermark", func(t *testing.T) {
+		c := newTestChecker(t, newTestChunker(2), fastConfig(), clean)
+		require.NoError(t, c.Run(t.Context()))
+		require.False(t, lastPass(c).Resumed)
+	})
+
+	t.Run("a later run starts at the beginning", func(t *testing.T) {
+		cfg := fastConfig()
+		cfg.Watermark = "checkpointed"
+		c := newTestChecker(t, newTestChunker(2), cfg, clean)
+		require.NoError(t, c.Run(t.Context()))
+		require.True(t, lastPass(c).Resumed, "the first pass started at the watermark")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- c.RunContinuous(ctx) }()
+		require.Eventually(t, func() bool {
+			p := lastPass(c)
+			return p != nil && p.Continuous
+		}, 30*time.Second, time.Millisecond)
+		cancel()
+		require.NoError(t, <-done)
+		require.False(t, lastPass(c).Resumed, "RunContinuous after Run resets the chunker")
+	})
+
+	t.Run("the clean pass after a resumed unclean one", func(t *testing.T) {
+		cfg := fastConfig()
+		cfg.Concurrency = 1
+		cfg.RetryDelay = time.Millisecond
+		cfg.MaxHotAttempts = 2
+		cfg.Watermark = "checkpointed"
+		chunker := newTestChunker(2)
+		hot := chunker.Chunks()[0]
+		// The first chunk changes under every read of the first pass, so it
+		// is deferred and that pass is not clean. The second pass is.
+		var c *LocklessChecker
+		c = newTestChecker(t, chunker, cfg,
+			func(_ context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+				if chunk == hot && c.currentPass.Load() == 1 {
+					return int64(attempt), 0, 10, nil
+				}
+				return 1, 1, 10, nil
+			})
+		require.NoError(t, c.Run(t.Context()))
+		stats := c.Stats()
+		require.Equal(t, uint64(2), stats.PassesCompleted)
+		require.Equal(t, uint64(2), stats.LastCleanPass.Pass)
+		require.False(t, stats.LastCleanPass.Resumed, "the pass after the resumed one started at the beginning")
+	})
+
+	t.Run("a later pass starts at the beginning", func(t *testing.T) {
+		cfg := fastConfig()
+		cfg.Concurrency = 1
+		cfg.Watermark = "checkpointed"
+		// Two chunks a pass, so the third read is the second pass's first.
+		// It is held until the first pass has been inspected.
+		var reads atomic.Int64
+		hold := make(chan struct{})
+		c := newTestChecker(t, newTestChunker(2), cfg,
+			func(ctx context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+				if reads.Add(1) == 3 {
+					select {
+					case <-hold:
+					case <-ctx.Done():
+						return 0, 0, 0, ctx.Err()
+					}
+				}
+				return 1, 1, 10, nil
+			})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- c.RunContinuous(ctx) }()
+		require.Eventually(t, func() bool {
+			p := lastPass(c)
+			return p != nil && p.Sequence == 1
+		}, 30*time.Second, time.Millisecond)
+		require.True(t, lastPass(c).Resumed, "the first pass started at the watermark")
+		close(hold)
+		require.Eventually(t, func() bool {
+			p := lastPass(c)
+			return p != nil && p.Sequence >= 2
+		}, 30*time.Second, time.Millisecond)
+		cancel()
+		require.NoError(t, <-done)
+		require.False(t, lastPass(c).Resumed, "the next pass reset the chunker")
+	})
+}
+
 func TestHotSnapshotAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
