@@ -244,9 +244,20 @@ func (r *Runner) replClientConfig() *change.ClientConfig {
 func (r *Runner) runCopy(ctx context.Context) error {
 	defer runtime.RecordCopyCompleted(&r.status, r.copier, r.copyRowsAtResume)
 	return r.status.DoContext(ctx, status.CopyRows, func() error {
-		r.logger.Info("Starting copy", "resuming", r.resuming.Load())
-		if err := r.copier.Run(ctx); err != nil {
-			return fmt.Errorf("copy failed: %w", err)
+		// A checkpoint that carries checksum state was written by a run that
+		// had finished its copy: verification only starts once the copy has.
+		// Re-copying the chunks around the copier watermark would race the
+		// feed (a row read by the copier, then deleted by an event the feed
+		// applies first, is inserted back) inside a range the resumed
+		// verification skips as already verified. move skips a finished copy
+		// for the same reason.
+		if r.checksumResume.Phase != "" {
+			r.logger.Info("Copy already complete; resuming verification", "checksum_phase", r.checksumResume.Phase)
+		} else {
+			r.logger.Info("Starting copy", "resuming", r.resuming.Load())
+			if err := r.copier.Run(ctx); err != nil {
+				return fmt.Errorf("copy failed: %w", err)
+			}
 		}
 		if !r.resuming.Load() {
 			if err := r.replClient.SetWatermarkOptimization(ctx, false); err != nil {
@@ -572,7 +583,9 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("build lockless-checksum chunker: %w", err)
 	}
-	defer utils.CloseAndLog(chunker)
+	// A closure, because an unusable checkpointed watermark replaces the
+	// chunker below.
+	defer func() { utils.CloseAndLog(chunker) }()
 	// On a resume, verification continues the pass the previous run had in
 	// progress, from the prefix it had verified; the checker opens the chunker
 	// there. Otherwise it starts at the beginning. See checksum_checkpoint.go
@@ -612,6 +625,24 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	}()
 
 	built, err := checksum.NewChecker([]*sql.DB{r.source.db}, chunker, []change.Source{r.replClient}, config)
+	if err != nil && config.Watermark != "" {
+		// A watermark the chunker cannot open (a table whose key changed, say)
+		// costs a full verification, not the sync: start the repairing
+		// verification from the beginning, and record that, so the next run
+		// does not fail on the same watermark.
+		r.logger.Warn("lockless checksum: cannot open the checkpointed watermark; verifying from the beginning", "error", err)
+		utils.CloseAndLog(chunker)
+		resume = checksumCheckpoint{}
+		r.setChecksumState(ctx, checksumCheckpoint{Phase: checksumPhaseInitial}, false)
+		if chunker, err = r.buildLocklessChunker(); err != nil {
+			return fmt.Errorf("build lockless-checksum chunker: %w", err)
+		}
+		if err := chunker.Open(); err != nil {
+			return fmt.Errorf("open lockless-checksum chunker: %w", err)
+		}
+		config.Watermark = ""
+		built, err = checksum.NewChecker([]*sql.DB{r.source.db}, chunker, []change.Source{r.replClient}, config)
+	}
 	if err != nil {
 		return fmt.Errorf("construct lockless checker: %w", err)
 	}
@@ -684,7 +715,7 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 		// restart from here resumes continuous verification rather than
 		// repeating this one. If the write fails, the last checkpoint resumes
 		// the initial verification at its watermark, which is safe.
-		r.setChecksumState(context.WithoutCancel(ctx), checksumCheckpoint{Phase: checksumPhaseContinuous, FirstCleanPassAt: cleanAt}, true)
+		r.setChecksumState(ctx, checksumCheckpoint{Phase: checksumPhaseContinuous, FirstCleanPassAt: cleanAt}, true)
 	}
 	// Continuous verification: passes keep running until ctx is cancelled.
 	// RunContinuous reports a cancellation as nil; any other error is real.
@@ -698,7 +729,7 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 		r.progMu.Lock()
 		r.carriedFirstCleanPassAt = time.Time{}
 		r.progMu.Unlock()
-		r.setChecksumState(context.WithoutCancel(ctx), checksumCheckpoint{Phase: checksumPhaseInitial}, false)
+		r.setChecksumState(ctx, checksumCheckpoint{Phase: checksumPhaseInitial}, false)
 	}
 	return err
 }
@@ -1607,6 +1638,17 @@ func (r *Runner) startResume(ctx context.Context, watermark, pos string) error {
 	} else {
 		if err := r.copyChunker.Open(); err != nil {
 			return err
+		}
+	}
+	// A checkpoint with checksum state was written after the copy finished,
+	// and runCopy skips the copier for it. Mark the reopened chunker read
+	// before the feed starts: left open at the watermark, it treats every key
+	// at or above it as not yet copied, so Progress reports the tables as
+	// not copied. Marking it read keeps the watermark unchanged, so later
+	// checkpoints still record it.
+	if r.checksumResume.Phase != "" {
+		if err := r.copyChunker.MarkRead(); err != nil {
+			return fmt.Errorf("mark the finished copy read: %w", err)
 		}
 	}
 	if err := r.startResumeChangeSource(ctx, watermark, pos); err != nil {

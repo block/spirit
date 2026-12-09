@@ -173,27 +173,49 @@ func TestSyncResumesTheInitialChecksum(t *testing.T) {
 	h := startRunner(t, r)
 	h.await(r.FirstCleanPass(), 120*time.Second, "FirstCleanPass")
 	stats := h.awaitInitialVerification(30 * time.Second)
-	require.True(t, r.Progress().Resume)
+	progress := r.Progress()
+	require.True(t, progress.Resume)
 	require.Equal(t, checksumPhaseInitial, r.checksumResume.Phase)
+	require.NotEmpty(t, progress.Tables)
+	for _, tbl := range progress.Tables {
+		require.True(t, tbl.IsComplete, "the copy the resume skipped is reported complete: %s", tbl.TableName)
+	}
 	require.NotNil(t, stats.LastCleanPass)
 	require.Equal(t, uint64(1), stats.PassesCompleted, "nothing above the watermark needed a repair")
 	require.Positive(t, stats.LastCleanPass.RowsVerified)
 	require.Less(t, stats.LastCleanPass.RowsVerified, uint64(f.rows), "the pass started at the watermark")
 	require.Equal(t, "changed while stopped", f.targetVal(2), "the resumed feed replays a change below the watermark")
 	require.Equal(t, "out of band", f.targetVal(1), "the verified prefix is not read again")
-	h.stop()
 
-	after := f.stored()
-	require.Equal(t, checksumPhaseContinuous, after.Phase)
-	require.True(t, after.FirstCleanPassAt.After(done.FirstCleanPassAt), "the resumed run's own clean pass is recorded")
+	// Continuous verification reads the whole table, so it finds the row the
+	// resumed initial verification skipped, and the sync fails rather than
+	// repairs. Waiting for that, instead of stopping the sync, keeps the test
+	// independent of how soon the continuous pass gets there.
+	var runErr error
+	select {
+	case runErr = <-h.done:
+		h.returned, h.runErr, h.reported = true, runErr, true
+	case <-time.After(120 * time.Second):
+		require.FailNow(t, "continuous verification did not find the out-of-band row")
+	}
+	require.ErrorIs(t, runErr, checksum.ErrPermanentDivergence)
+	h.close()
+	require.Equal(t, checksumCheckpoint{Version: checksumCheckpointVersion, Phase: checksumPhaseInitial}, f.stored(),
+		"a divergence sends the next run back to a full repairing verification")
 }
 
 // TestSyncResumesContinuousVerification: a sync stopped after its first clean
 // pass resumes continuous verification at the checkpointed watermark. It
 // carries the earlier clean pass, so it is verified from its first moment, and
-// it does not repair. When the resumed continuous pass then finds a
-// divergence, the sync fails, the checkpoint goes back to the initial phase
-// with no watermark, and the next run repairs from the beginning.
+// it does not repair.
+//
+// Only a target row below the watermark is changed out of band. A resumed
+// pass starts at the watermark, so it completes clean, over fewer rows than
+// the table holds, and the pass after it, which starts at the beginning,
+// finds the row. A run that ignored the watermark would fail in its first
+// pass instead, with no clean pass. Then the sync fails, the checkpoint goes
+// back to the initial phase with no watermark, and the next run repairs from
+// the beginning.
 func TestSyncResumesContinuousVerification(t *testing.T) {
 	f := newChecksumResumeFixture(t, "sync_ckresume_cont")
 	f.syncAndStop()
@@ -202,8 +224,6 @@ func TestSyncResumesContinuousVerification(t *testing.T) {
 
 	f.store(checksumCheckpoint{Phase: checksumPhaseContinuous, Watermark: f.twoChunkWatermark(), FirstCleanPassAt: done.FirstCleanPassAt})
 	_, err := f.tgt.ExecContext(t.Context(), "UPDATE t1 SET val='out of band' WHERE id=1")
-	require.NoError(t, err)
-	_, err = f.tgt.ExecContext(t.Context(), "UPDATE t1 SET val='diverged' WHERE id=?", f.rows)
 	require.NoError(t, err)
 
 	r := f.runner()
@@ -220,23 +240,48 @@ func TestSyncResumesContinuousVerification(t *testing.T) {
 	case runErr = <-h.done:
 		h.returned, h.runErr, h.reported = true, runErr, true
 	case <-time.After(120 * time.Second):
-		require.FailNow(t, "the resumed continuous pass did not find the divergence")
+		require.FailNow(t, "continuous verification did not find the out-of-band row")
 	}
 	require.ErrorIs(t, runErr, checksum.ErrPermanentDivergence)
 	h.close()
-	require.Equal(t, "diverged", f.targetVal(f.rows), "continuous verification does not repair")
+	stats := r.ChecksumStats()
+	require.NotNil(t, stats.LastCleanPass, "the resumed pass, which started at the watermark, was clean")
+	require.Less(t, stats.LastCleanPass.RowsVerified, uint64(f.rows), "the resumed pass started at the watermark")
+	require.Equal(t, "out of band", f.targetVal(1), "continuous verification does not repair")
 	require.Equal(t, checksumCheckpoint{Version: checksumCheckpointVersion, Phase: checksumPhaseInitial}, f.stored(),
 		"a divergence sends the next run back to a full repairing verification")
 
-	// The next run repairs both rows, the one below the old watermark too.
+	// The next run starts at the beginning, so it repairs the row.
 	r3 := f.runner()
 	h3 := startRunner(t, r3)
 	h3.await(r3.FirstCleanPass(), 120*time.Second, "FirstCleanPass")
 	h3.awaitInitialVerification(30 * time.Second)
 	require.Empty(t, r3.checksumResume.Watermark)
 	require.Equal(t, "v1", f.targetVal(1))
-	require.Equal(t, fmt.Sprintf("v%d", f.rows), f.targetVal(f.rows))
 	h3.stop()
+}
+
+// TestSyncVerifiesFromTheStartWhenTheWatermarkIsUnusable: a checkpointed
+// watermark the chunker cannot open costs a full repairing verification, not
+// the sync.
+func TestSyncVerifiesFromTheStartWhenTheWatermarkIsUnusable(t *testing.T) {
+	f := newChecksumResumeFixture(t, "sync_ckresume_bad")
+	f.syncAndStop()
+	t1 := table.NewTableInfo(f.srcDB, f.src.DBName, "t1")
+	t1.Host = f.src.Addr
+	unusable, err := json.Marshal(map[string]string{t1.QualifiedName(): "not a watermark"})
+	require.NoError(t, err)
+	f.store(checksumCheckpoint{Phase: checksumPhaseInitial, Watermark: string(unusable)})
+	_, err = f.tgt.ExecContext(t.Context(), "UPDATE t1 SET val='out of band' WHERE id=1")
+	require.NoError(t, err)
+
+	r := f.runner()
+	h := startRunner(t, r)
+	h.await(r.FirstCleanPass(), 120*time.Second, "FirstCleanPass")
+	h.awaitInitialVerification(30 * time.Second)
+	require.Equal(t, "v1", f.targetVal(1), "the verification started at the beginning and repaired")
+	h.stop()
+	require.Equal(t, checksumPhaseContinuous, f.stored().Phase)
 }
 
 func TestChecksumCheckpointEncoding(t *testing.T) {
@@ -259,6 +304,19 @@ func TestChecksumCheckpointEncoding(t *testing.T) {
 		require.NoError(t, err)
 		state.Version = checksumCheckpointVersion
 		require.Equal(t, state, got)
+	}
+
+	// A JSON watermark is embedded as JSON, not escaped into a string.
+	column, err = checksumCheckpoint{Phase: checksumPhaseInitial, Watermark: `{"db.t1":"{\"k\":1}"}`}.encode()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"version":1,"phase":"initial","watermark":{"db.t1":"{\"k\":1}"}}`, column)
+	// One that is not JSON, or is a JSON string, is stored as a string.
+	for _, watermark := range []string{"wm", `"wm"`} {
+		column, err = checksumCheckpoint{Phase: checksumPhaseInitial, Watermark: watermark}.encode()
+		require.NoError(t, err)
+		got, err := decodeChecksumCheckpoint(column)
+		require.NoError(t, err)
+		require.Equal(t, watermark, got.Watermark)
 	}
 
 	for name, column := range map[string]string{
@@ -314,4 +372,24 @@ func TestDumpCheckpointRecordsTheChecksumState(t *testing.T) {
 	require.Equal(t, reset, stored(), "a phase change is written at once")
 	require.NoError(t, r.dumpCheckpoint(t.Context()))
 	require.Equal(t, reset, stored(), "and later checkpoints keep it")
+
+	// Once the checker exists, a checkpoint records the verified prefix of
+	// its pass in progress, which is what a resume opens the chunker at.
+	chunker := table.NewMockChunker("t1", 10)
+	config := checksum.NewCheckerDefaultConfig()
+	config.Lockless = true
+	config.TargetDB = db
+	config.Applier = applier.NewSingleTargetForTest(t, db)
+	config.Watermark = "3"
+	built, err := checksum.NewChecker([]*sql.DB{db}, chunker, []change.Source{&change.MockSource{}}, config)
+	require.NoError(t, err)
+	checker := built.(*checksum.LocklessChecker)
+	require.Equal(t, "3", checker.PassWatermark())
+	r.progMu.Lock()
+	r.locklessChecker = checker
+	r.progMu.Unlock()
+	live := checksumCheckpoint{Phase: checksumPhaseContinuous, FirstCleanPassAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	r.setChecksumState(t.Context(), live, true)
+	live.Version, live.Watermark = checksumCheckpointVersion, "3"
+	require.Equal(t, live, stored(), "the checkpoint records the live pass's watermark")
 }

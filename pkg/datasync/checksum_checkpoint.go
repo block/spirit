@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -62,12 +63,36 @@ type checksumCheckpoint struct {
 	FirstCleanPassAt time.Time `json:"first_clean_pass_at,omitzero"`
 }
 
+// checksumCheckpointWire is checksumCheckpoint as it is stored. A chunker
+// watermark is itself JSON (a multi-table one is a map of per-table JSON), so
+// it is embedded as a JSON value rather than as a string: a string would
+// escape every quote in it again, and the column is a TEXT, which a schema
+// with many tables can fill. A watermark that is not JSON is stored as a
+// string.
+type checksumCheckpointWire struct {
+	Version          int             `json:"version"`
+	Phase            string          `json:"phase"`
+	Watermark        json.RawMessage `json:"watermark,omitempty"`
+	FirstCleanPassAt time.Time       `json:"first_clean_pass_at,omitzero"`
+}
+
 func (c checksumCheckpoint) encode() (string, error) {
 	if c.Phase == "" {
 		return "", nil
 	}
-	c.Version = checksumCheckpointVersion
-	b, err := json.Marshal(c)
+	wire := checksumCheckpointWire{Version: checksumCheckpointVersion, Phase: c.Phase, FirstCleanPassAt: c.FirstCleanPassAt}
+	if c.Watermark != "" {
+		if json.Valid([]byte(c.Watermark)) && !strings.HasPrefix(c.Watermark, `"`) {
+			wire.Watermark = json.RawMessage(c.Watermark)
+		} else {
+			quoted, err := json.Marshal(c.Watermark)
+			if err != nil {
+				return "", fmt.Errorf("encode checksum watermark: %w", err)
+			}
+			wire.Watermark = quoted
+		}
+	}
+	b, err := json.Marshal(wire)
 	if err != nil {
 		return "", fmt.Errorf("encode checksum checkpoint: %w", err)
 	}
@@ -82,9 +107,19 @@ func decodeChecksumCheckpoint(s string) (checksumCheckpoint, error) {
 	if s == "" {
 		return checksumCheckpoint{}, nil
 	}
-	var c checksumCheckpoint
-	if err := json.Unmarshal([]byte(s), &c); err != nil {
+	var wire checksumCheckpointWire
+	if err := json.Unmarshal([]byte(s), &wire); err != nil {
 		return checksumCheckpoint{}, fmt.Errorf("parse checksum checkpoint: %w", err)
+	}
+	c := checksumCheckpoint{Version: wire.Version, Phase: wire.Phase, FirstCleanPassAt: wire.FirstCleanPassAt}
+	switch {
+	case len(wire.Watermark) == 0:
+	case wire.Watermark[0] == '"':
+		if err := json.Unmarshal(wire.Watermark, &c.Watermark); err != nil {
+			return checksumCheckpoint{}, fmt.Errorf("parse checksum watermark: %w", err)
+		}
+	default:
+		c.Watermark = string(wire.Watermark)
 	}
 	if c.Version != checksumCheckpointVersion {
 		return checksumCheckpoint{}, fmt.Errorf("checksum checkpoint version %d is not %d", c.Version, checksumCheckpointVersion)
@@ -136,6 +171,12 @@ func (r *Runner) checksumCheckpointValue() (string, error) {
 		r.progMu.RUnlock()
 		if checker != nil {
 			state.Watermark = checker.PassWatermark()
+			// A multi-table chunker reports "{}" before any table has a
+			// watermark. That resumes nothing, so record nothing, rather
+			// than a resume that would start every table from scratch.
+			if state.Watermark == "{}" {
+				state.Watermark = ""
+			}
 		}
 	}
 	return state.encode()
@@ -146,16 +187,21 @@ func (r *Runner) checksumCheckpointValue() (string, error) {
 // resume in the phase before it. It holds checkpointMu while it changes the
 // state, so a periodic write that read the older state cannot land after it.
 //
-// A failed write is logged rather than returned: the periodic checkpoint
-// writes the same state at its next tick, and a resume from the previous
-// state is safe in every transition this makes (see the comments at its
-// callers).
+// The write is detached from ctx, so a phase change is recorded even as the
+// run is cancelled, and bounded by shutdownCheckpointTimeout, so a target that
+// stops answering cannot hold up shutdown: runContinuous waits for the
+// checksum goroutine before its own final checkpoint. A failed write is logged
+// rather than returned: the periodic and final checkpoints write the same
+// state, and a resume from the previous state is safe in every transition this
+// makes (see the comments at its callers).
 func (r *Runner) setChecksumState(ctx context.Context, state checksumCheckpoint, live bool) {
 	r.checkpointMu.Lock()
 	r.checksumState = state
 	r.checksumLive = live
 	r.checkpointMu.Unlock()
-	if err := r.dumpCheckpoint(ctx); err != nil {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownCheckpointTimeout)
+	defer cancel()
+	if err := r.dumpCheckpoint(writeCtx); err != nil {
 		r.logger.Warn("lockless checksum: could not record the verification phase; the next checkpoint will", "phase", state.Phase, "error", err)
 	}
 }
