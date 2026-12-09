@@ -55,7 +55,9 @@
 // Large ranges yield up to eleven children; mismatching descendants above 128
 // rows subdivide immediately without waiting for new source-change evidence.
 // Every child needs fresh verification. Split parents never count as passed.
-// Depth, per-root (shared by descendants), and per-pass budgets bound work.
+// Depth, per-root (shared by descendants), and per-pass budgets bound work;
+// the per-pass budget grows with the number of roots that went hot, so the
+// roots the walk reaches first cannot spend the allowance of the ones after.
 //
 // Small unresolved hot ranges freeze a finite source
 // PK/CRC image after a target-key census. Retries require actual matching target
@@ -155,9 +157,31 @@ const (
 
 const (
 	hotSplitDepthLimit = 32
-	hotSplitPassLimit  = 1024
 	hotSplitRootLimit  = 128
+
+	// hotSplitPassLimit is the floor of one pass's split budget, and
+	// hotSplitPassCeiling its ceiling. In between, the budget grows by one
+	// root's allowance (hotSplitRootLimit) for every root range that went
+	// hot this pass; see hotSplitPassBudget.
+	hotSplitPassLimit   = 1024
+	hotSplitPassCeiling = 64 * 1024
 )
+
+// hotSplitPassBudget is how many split attempts one pass may make once roots
+// ranges have gone hot.
+//
+// A fixed budget is spent first come, first served. On a table whose hot rows
+// sit in a band wider than a few roots, such as recently inserted rows that
+// keep being updated, the roots the walk reaches first spend all of it, and
+// every root after them is left with ordinary retries. A root of more than
+// hotSplitTargetRows rows can never be snapshotted, so with ordinary retries
+// alone it can only be deferred, and every pass ends unclean for a reason that
+// has nothing to do with the data. Growing the budget with the number of hot
+// roots gives each one the allowance hotSplitRootLimit already bounds it to.
+// The ceiling still bounds a pass in which most of a large table is hot.
+func hotSplitPassBudget(roots uint64) uint64 {
+	return min(hotSplitPassCeiling, max(hotSplitPassLimit, roots*hotSplitRootLimit))
+}
 
 // Shared lockless-checksum pacing. Vars (not consts) so tests can shorten
 // them; production never overrides them. Keeping them here makes the pacing
@@ -251,9 +275,16 @@ type LocklessChecker struct {
 	chunksThisPass         atomic.Uint64
 	hotChunksSplitThisPass atomic.Uint64
 	splitAttempts          atomic.Uint64
-	chunksPassedThisPass   atomic.Uint64
-	mismatchesThisPass     atomic.Uint64 // any chunk that needed >=1 retry
-	mismatchesDetected     atomic.Uint64 // lifetime mismatches
+	// hotSplitRoots counts the root ranges that asked to split this pass,
+	// which sizes the pass's split budget (see hotSplitPassBudget).
+	// hotSplitsDenied counts the attempts that budget refused, and
+	// splitBudgetLogged makes the first refusal of a pass log once.
+	hotSplitRoots        atomic.Uint64
+	hotSplitsDenied      atomic.Uint64
+	splitBudgetLogged    atomic.Bool
+	chunksPassedThisPass atomic.Uint64
+	mismatchesThisPass   atomic.Uint64 // any chunk that needed >=1 retry
+	mismatchesDetected   atomic.Uint64 // lifetime mismatches
 
 	// Per-pass histogram of how many attempts each chunk needed before
 	// it went clean. Buckets are non-overlapping. "attempts" counts every
@@ -960,6 +991,9 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 		c.chunksThisPass.Store(0)
 		c.hotChunksSplitThisPass.Store(0)
 		c.splitAttempts.Store(0)
+		c.hotSplitRoots.Store(0)
+		c.hotSplitsDenied.Store(0)
+		c.splitBudgetLogged.Store(false)
 		c.chunksPassedThisPass.Store(0)
 		c.mismatchesThisPass.Store(0)
 		c.passedFirstAttemptThisPass.Store(0)
@@ -1031,6 +1065,7 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 			"hot_chunks_deferred", deferredHot,
 			"hot_chunks_settled", c.hotChunksSettledThisPass.Load(),
 			"hot_chunks_split", c.hotChunksSplitThisPass.Load(),
+			"hot_splits_denied", c.hotSplitsDenied.Load(),
 			"rows_verified", summary.RowsVerified,
 			"clean", summary.Clean,
 			"sequence", summary.Sequence,
@@ -1370,13 +1405,22 @@ func (c *LocklessChecker) trySplitHot(ctx context.Context, res *workResult) bool
 	}
 	if item.splitBudget == nil {
 		item.splitBudget = &atomic.Uint64{}
+		c.hotSplitRoots.Add(1)
 	}
 	// A lagging or divergent lineage must not spend the whole pass budget.
 	// Charge failed attempts too; siblings share this counter across workers.
 	if item.splitBudget.Add(1) > hotSplitRootLimit {
 		return false
 	}
-	if c.splitAttempts.Add(1) > hotSplitPassLimit {
+	if attempts := c.splitAttempts.Add(1); attempts > hotSplitPassBudget(c.hotSplitRoots.Load()) {
+		c.hotSplitsDenied.Add(1)
+		if c.splitBudgetLogged.CompareAndSwap(false, true) {
+			c.cfg.Logger.Warn("lockless checksum: the split budget for this pass is spent; hot ranges too large to snapshot will be retried unsplit and may be deferred",
+				"pass_number", c.currentPass.Load(),
+				"split_attempts", attempts-1,
+				"hot_roots", c.hotSplitRoots.Load(),
+			)
+		}
 		return false
 	}
 	res.children, res.err = c.splitChunk(ctx, item.chunk, res.newSrc.count)

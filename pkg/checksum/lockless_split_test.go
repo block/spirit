@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -618,4 +619,54 @@ func TestHotSplitBudgetIsSharedPerRoot(t *testing.T) {
 	require.NotNil(t, retry)
 	require.Same(t, first.splitBudget, retry.splitBudget)
 	require.False(t, res.passed)
+}
+
+func TestHotSplitPassBudget(t *testing.T) {
+	require.Equal(t, uint64(hotSplitPassLimit), hotSplitPassBudget(0))
+	require.Equal(t, uint64(hotSplitPassLimit), hotSplitPassBudget(hotSplitPassLimit/hotSplitRootLimit), "the floor holds until the roots' allowances exceed it")
+	require.Equal(t, uint64(hotSplitPassLimit+hotSplitRootLimit), hotSplitPassBudget(hotSplitPassLimit/hotSplitRootLimit+1))
+	require.Equal(t, uint64(hotSplitPassCeiling), hotSplitPassBudget(hotSplitPassCeiling/hotSplitRootLimit+1))
+	require.Equal(t, uint64(hotSplitPassCeiling), hotSplitPassBudget(1<<40))
+}
+
+// A band of hot roots wider than the floor's worth of allowances must not leave
+// the roots the walk reaches last unsplit: each one may spend its own
+// hotSplitRootLimit, however many came before it in the pass.
+func TestHotSplitBudgetDoesNotStarveLaterRoots(t *testing.T) {
+	cfg := fastConfig()
+	c := newTestChecker(t, newTestChunker(1), cfg, func(context.Context, *table.Chunk, int) (int64, int64, uint64, error) { return 0, 0, 0, nil })
+	c.splitChunk = func(context.Context, *table.Chunk, uint64) ([]*table.Chunk, error) {
+		return []*table.Chunk{newTestChunk(0, 1)}, nil
+	}
+	roots := 3 * hotSplitPassLimit / hotSplitRootLimit
+	for i := range roots {
+		root := &workItem{chunk: newTestChunk(uint64(i)*1000, uint64(i+1)*1000), consecutiveSrcChanged: 2}
+		for range hotSplitRootLimit {
+			require.True(t, c.trySplitHot(t.Context(), &workResult{item: root, newSrc: chunkSig{count: 1000}}), "root %d was refused a split within its own allowance", i)
+		}
+		require.False(t, c.trySplitHot(t.Context(), &workResult{item: root, newSrc: chunkSig{count: 1000}}), "the per-root cap still applies")
+	}
+	require.Equal(t, uint64(roots*hotSplitRootLimit), c.splitAttempts.Load())
+	require.Zero(t, c.hotSplitsDenied.Load())
+}
+
+func TestHotSplitBudgetCeilingDeniesAndLogsOnce(t *testing.T) {
+	logs := &settleLogRecorder{}
+	cfg := fastConfig()
+	cfg.Logger = slog.New(logs)
+	c := newTestChecker(t, newTestChunker(1), cfg, func(context.Context, *table.Chunk, int) (int64, int64, uint64, error) { return 0, 0, 0, nil })
+	calls := 0
+	c.splitChunk = func(context.Context, *table.Chunk, uint64) ([]*table.Chunk, error) {
+		calls++
+		return []*table.Chunk{newTestChunk(0, 1)}, nil
+	}
+	c.hotSplitRoots.Store(1 << 20)
+	c.splitAttempts.Store(hotSplitPassCeiling)
+	for i := range 3 {
+		root := &workItem{chunk: newTestChunk(uint64(i)*1000, uint64(i+1)*1000), consecutiveSrcChanged: 2}
+		require.False(t, c.trySplitHot(t.Context(), &workResult{item: root, newSrc: chunkSig{count: 1000}}))
+	}
+	require.Zero(t, calls)
+	require.Equal(t, uint64(3), c.hotSplitsDenied.Load())
+	require.Equal(t, 1, logs.count("lockless checksum: the split budget for this pass is spent; hot ranges too large to snapshot will be retried unsplit and may be deferred"))
 }
