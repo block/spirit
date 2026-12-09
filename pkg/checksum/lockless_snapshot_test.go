@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -327,6 +328,91 @@ func TestHotSnapshotRefreshNeverAddsRows(t *testing.T) {
 	require.False(t, passed)
 	require.Len(t, snapshot.pending, 1)
 	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10)")
+	passed, err = snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.True(t, passed)
+}
+
+// TestHotSnapshotRefreshIgnoresACollatedKeyChange is the case the known-key
+// guard in refresh exists for. Under a case-insensitive collation the point
+// predicate for 'a' also matches 'A', so after a case-only key change the
+// source read returns a key the snapshot never captured. That is no evidence:
+// the work set must not grow, and the captured obligation must not be turned
+// into absence just because its exact bytes were not returned.
+func TestHotSnapshotRefreshIgnoresACollatedKeyChange(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id VARCHAR(20) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES ('a',1)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES ('a',0)")
+	snapshot, err := captureHotSnapshot(t.Context(), []*sql.DB{db}, []*sql.DB{db}, chunk)
+	require.NoError(t, err)
+	require.Len(t, snapshot.pending, 1)
+	captured := maps.Clone(snapshot.pending)
+
+	snapshotExec(t, db, "UPDATE src SET id='A', value=2")
+	passed, err := snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed)
+	require.Equal(t, captured, snapshot.pending, "a collated key change leaves every obligation as captured")
+}
+
+// TestHotSnapshotRefreshTurnsADeletedRowIntoAbsence: a row deleted on the source
+// after capture, and then left alone, has no next change for the settle path
+// to wait on. Refresh observes that the source no longer holds it, so the
+// obligation becomes absence: the target must not hold it either.
+func TestHotSnapshotRefreshTurnsADeletedRowIntoAbsence(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10),(2,20)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10),(2,5)")
+	snapshot, err := captureHotSnapshot(t.Context(), []*sql.DB{db}, []*sql.DB{db}, chunk)
+	require.NoError(t, err)
+
+	snapshotExec(t, db, "DELETE FROM src WHERE id=2")
+	passed, err := snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed, "the target still holds the deleted row")
+	require.Len(t, snapshot.pending, 1)
+	for _, row := range snapshot.pending {
+		require.False(t, row.present, "the source no longer holds the row")
+		require.Equal(t, -1, row.source, "a row no source holds has no owner")
+	}
+
+	passed, err = snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed, "absence is not satisfied while the target holds the row")
+
+	snapshotExec(t, db, "DELETE FROM dst WHERE id=2")
+	passed, err = snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.True(t, passed, "the target no longer holds what the source no longer holds")
+}
+
+// TestHotSnapshotRefreshRestoresAReinsertedRow: absence is an observation, not
+// a verdict. A row the source holds again is again an obligation to match its
+// current image, so a target that still holds an older image stays outstanding
+// until it holds the new one.
+func TestHotSnapshotRefreshRestoresAReinsertedRow(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10),(2,20)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10),(2,5)")
+	snapshot, err := captureHotSnapshot(t.Context(), []*sql.DB{db}, []*sql.DB{db}, chunk)
+	require.NoError(t, err)
+
+	snapshotExec(t, db, "DELETE FROM src WHERE id=2")
+	passed, err := snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed)
+
+	snapshotExec(t, db, "INSERT INTO src VALUES (2,22)")
+	passed, err = snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed, "the target holds an image the source no longer holds")
+	require.Len(t, snapshot.pending, 1)
+	for _, row := range snapshot.pending {
+		require.True(t, row.present, "the source holds the row again")
+		require.Equal(t, 0, row.source)
+	}
+
+	snapshotExec(t, db, "UPDATE dst SET value=22 WHERE id=2")
 	passed, err = snapshot.check(t.Context())
 	require.NoError(t, err)
 	require.True(t, passed)

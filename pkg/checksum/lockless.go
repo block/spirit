@@ -272,6 +272,15 @@ type LocklessChecker struct {
 	hotChunksDeferredThisPass     atomic.Uint64 // unstable chunks revisited next pass
 	hotChunksSettledThisPass      atomic.Uint64 // hot chunks settled against the change stream
 
+	// drainBudget bounds each of checkHotSnapshotAfterDrain's drains. It is
+	// hotSnapshotDrainBudget, held here so a test can shorten it.
+	drainBudget time.Duration
+	// drainBudgetSpent records that a drain in this pass ran out of
+	// drainBudget, which means the feeds are not catching up. The remaining
+	// hot ranges of the pass then defer without draining, so the pass is
+	// extended by one budget rather than one budget per deferred range.
+	drainBudgetSpent atomic.Bool
+
 	permanentFailures atomic.Uint64
 	// confirmedDifferences counts divergences that survived a drain of every
 	// feed (or were settled against the change stream): each one is repaired
@@ -395,6 +404,7 @@ func newLocklessChecker(
 		chunker:          chunker,
 		feeds:            feeds,
 		firstCleanPassCh: make(chan struct{}),
+		drainBudget:      hotSnapshotDrainBudget,
 	}
 	c.snapshotChunk = func(ctx context.Context, chunk *table.Chunk) (*hotSnapshot, error) {
 		return captureHotSnapshot(ctx, sourceDBs, targetDBs, chunk)
@@ -972,6 +982,7 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 		c.recopiesThisPass.Store(0)
 		c.hotChunksDeferredThisPass.Store(0)
 		c.hotChunksSettledThisPass.Store(0)
+		c.drainBudgetSpent.Store(false)
 		c.inFlight.Store(0)
 
 		// Debug-level so production logs aren't swamped on a many-pass
@@ -1480,10 +1491,13 @@ func (c *LocklessChecker) checkHotSnapshot(ctx context.Context, res *workResult,
 	}
 }
 
-// hotSnapshotDrainBudget bounds checkHotSnapshotAfterDrain's drain. It is
-// separate from settleBudget because a full drain waits for the feed's reader
-// to reach the source's current position, which takes as long as the feed
-// lags — seconds for a local binlog reader, longer for a remote stream.
+// hotSnapshotDrainBudget bounds checkHotSnapshotAfterDrain's drain, including
+// any wait for another drain of the same feed to finish. It is separate from
+// settleBudget because a full drain waits for the feed's reader to reach the
+// source's current position, which takes as long as the feed lags — seconds
+// for a local binlog reader, longer for a remote stream. The first drain in a
+// pass to run out of it stops the rest of the pass from draining (see
+// drainBudgetSpent), so this is also the most the step adds to a pass.
 const hotSnapshotDrainBudget = 2 * time.Minute
 
 // checkHotSnapshotAfterDrain is a hot range's last chance before it is
@@ -1499,19 +1513,29 @@ const hotSnapshotDrainBudget = 2 * time.Minute
 // deferred, as it was before this step existed.
 //
 // The drain is not part of the settle budget, and failing to drain within
-// hotSnapshotDrainBudget is not an error: the range defers. A cancelled run is
-// still an error.
+// drainBudget is not an error: the range defers, and so does every later range
+// of the pass that reaches this step, without draining (see drainBudgetSpent).
+// A drain that fails for another reason also defers the range, and is logged
+// at warn because a feed that is broken rather than slow is otherwise
+// invisible. A cancelled run is still an error.
 func (c *LocklessChecker) checkHotSnapshotAfterDrain(ctx context.Context, snapshot *hotSnapshot) (bool, error) {
-	if len(c.feeds) == 0 || len(snapshot.pending) == 0 {
+	if len(c.feeds) == 0 || len(snapshot.pending) == 0 || c.drainBudgetSpent.Load() {
 		return false, nil
 	}
-	drainCtx, cancel := context.WithTimeout(ctx, hotSnapshotDrainBudget)
+	drainCtx, cancel := context.WithTimeout(ctx, c.drainBudget)
 	defer cancel()
 	if err := c.flushFeeds(drainCtx); err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		c.cfg.Logger.Debug("lockless checksum: could not drain the feed before deferring a hot range",
+		if errors.Is(drainCtx.Err(), context.DeadlineExceeded) {
+			if c.drainBudgetSpent.CompareAndSwap(false, true) {
+				c.cfg.Logger.Info("lockless checksum: the feed did not drain within its budget; the rest of this pass defers hot ranges without draining",
+					"chunk", snapshot.chunk.String(), "pass_number", c.currentPass.Load(), "drain_budget", c.drainBudget)
+			}
+			return false, nil
+		}
+		c.cfg.Logger.Warn("lockless checksum: could not drain the feed before deferring a hot range",
 			"chunk", snapshot.chunk.String(), "error", err)
 		return false, nil
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1082,4 +1083,67 @@ func TestCheckHotSnapshotDrainPropagatesCancellation(t *testing.T) {
 	require.ErrorIs(t, res.err, context.Canceled)
 	require.False(t, res.passed)
 	require.False(t, res.deferHot)
+}
+
+// TestCheckHotSnapshotDrainVerifiesRefreshedImage is the whole path the drain
+// step exists for: a row changes once after capture and goes quiet, the target
+// is still behind, settling finds no next change, and the drain brings the
+// target to the new image. Only the refreshed image matches it, so this fails
+// without either the refresh or the drain.
+func TestCheckHotSnapshotDrainVerifiesRefreshedImage(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10),(2,20)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10),(2,5)")
+	snapshot := pendingSnapshot(t, db, chunk, 1) // captured image of row 2 is 20
+	// The source changes once after capture and goes quiet; the target skips 20.
+	snapshotExec(t, db, "UPDATE src SET value=21 WHERE id=2")
+	feed := &parkingFeed{}
+	feed.FlushFn = func(ctx context.Context) error {
+		_, err := db.ExecContext(ctx, "UPDATE dst SET value=21 WHERE id=2")
+		return err
+	}
+	cfg := CheckerConfig{MaxHotAttempts: 1}
+	applySharedDefaults(&cfg)
+	c := newLocklessChecker([]*sql.DB{db}, []*sql.DB{db}, nil, []change.Source{feed}, nil, &cfg)
+
+	res := &workResult{item: &workItem{chunk: chunk}}
+	c.checkHotSnapshot(t.Context(), res, snapshot)
+	require.NoError(t, res.err)
+	require.True(t, res.passed)
+	require.False(t, res.deferHot)
+}
+
+// TestCheckHotSnapshotDrainBudgetSpentSkipsLaterDrains: a feed that cannot
+// drain within the budget defers the range without an error, and the rest of
+// the pass's hot ranges defer without draining, so a feed that is not catching
+// up costs the pass one budget rather than one per range.
+func TestCheckHotSnapshotDrainBudgetSpentSkipsLaterDrains(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10),(2,20)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10),(2,99)")
+
+	var drains atomic.Int32
+	feed := &parkingFeed{}
+	feed.FlushFn = func(ctx context.Context) error {
+		drains.Add(1)
+		<-ctx.Done() // never catches up
+		return ctx.Err()
+	}
+	cfg := CheckerConfig{MaxHotAttempts: 1}
+	applySharedDefaults(&cfg)
+	c := newLocklessChecker([]*sql.DB{db}, []*sql.DB{db}, nil, []change.Source{feed}, nil, &cfg)
+	c.drainBudget = 50 * time.Millisecond
+
+	first := &workResult{item: &workItem{chunk: chunk}}
+	c.checkHotSnapshot(t.Context(), first, pendingSnapshot(t, db, chunk, 1))
+	require.NoError(t, first.err, "running out of the drain budget is not an error")
+	require.True(t, first.deferHot)
+	require.EqualValues(t, 1, drains.Load())
+	require.True(t, c.drainBudgetSpent.Load())
+
+	second := &workResult{item: &workItem{chunk: chunk}}
+	c.checkHotSnapshot(t.Context(), second, pendingSnapshot(t, db, chunk, 1))
+	require.NoError(t, second.err)
+	require.True(t, second.deferHot)
+	require.EqualValues(t, 1, drains.Load(), "a later range in the pass does not drain again")
 }

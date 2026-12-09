@@ -142,9 +142,9 @@ func (s *hotSnapshot) check(ctx context.Context) (bool, error) {
 	return false, s.refresh(ctx)
 }
 
-// refresh re-reads the source image of every outstanding row the source still
-// holds, so the next check compares the target against what the source holds
-// now rather than what it held at capture.
+// refresh re-reads the source image of every outstanding row, so the next
+// check compares the target against what the source holds now rather than what
+// it held at capture.
 //
 // Without it, a row that changed once after capture and then went quiet could
 // never be verified: the change buffer keeps only a key's latest image between
@@ -158,11 +158,14 @@ func (s *hotSnapshot) check(ctx context.Context) (bool, error) {
 // image that is, not what counts as a match, and it changes neither the set of
 // keys nor its size, so the work set stays the finite one captured.
 //
-// Only rows the source holds are refreshed. A key the source no longer holds
-// keeps the obligation it was captured with, so absence is still accepted only
-// where capture observed it. A read that is oversized, or that returns a key
-// that is not outstanding (a collation can match a predicate with different
-// bytes), is no evidence, and every image is left as it was.
+// A key the read does not return is one no source holds now, so its
+// obligation becomes absence, with no owning source: the same standard the
+// settle path applies to a delete event. That is what verifies a row deleted
+// after capture and then left alone, which would otherwise wait for a target
+// image of a row that no longer exists. A key the source holds again replaces
+// its absence obligation in the same way. A read that is oversized, or that
+// returns a key that is not outstanding (a collation can match a predicate with
+// different bytes), is no evidence, and every obligation is left as it was.
 func (s *hotSnapshot) refresh(ctx context.Context) error {
 	if len(s.sourceDBs) == 0 || len(s.pending) == 0 {
 		return nil
@@ -177,6 +180,12 @@ func (s *hotSnapshot) refresh(ctx context.Context) error {
 	for key := range rows {
 		if _, known := s.pending[key]; !known {
 			return nil
+		}
+	}
+	for key, row := range s.pending {
+		if _, held := rows[key]; !held {
+			row.present, row.source = false, -1
+			s.pending[key] = row
 		}
 	}
 	maps.Copy(s.pending, rows)
