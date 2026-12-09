@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -618,4 +620,122 @@ func TestHotSplitBudgetIsSharedPerRoot(t *testing.T) {
 	require.NotNil(t, retry)
 	require.Same(t, first.splitBudget, retry.splitBudget)
 	require.False(t, res.passed)
+}
+
+// A band of hot roots wider than the old 1024-attempt budget (eight roots'
+// allowances) must not leave the roots the walk reaches last unsplit: each one
+// may spend its own hotSplitRootLimit.
+func TestHotSplitBudgetDoesNotStarveLaterRoots(t *testing.T) {
+	cfg := fastConfig()
+	c := newTestChecker(t, newTestChunker(1), cfg, func(context.Context, *table.Chunk, int) (int64, int64, uint64, error) { return 0, 0, 0, nil })
+	c.splitChunk = func(context.Context, *table.Chunk, uint64) ([]*table.Chunk, error) {
+		return []*table.Chunk{newTestChunk(0, 1)}, nil
+	}
+	roots := 3 * 1024 / hotSplitRootLimit
+	for i := range roots {
+		root := &workItem{chunk: newTestChunk(uint64(i)*1000, uint64(i+1)*1000), consecutiveSrcChanged: 2}
+		for range hotSplitRootLimit {
+			require.True(t, c.trySplitHot(t.Context(), &workResult{item: root, newSrc: chunkSig{count: 1000}}), "root %d was refused a split within its own allowance", i)
+		}
+		require.False(t, c.trySplitHot(t.Context(), &workResult{item: root, newSrc: chunkSig{count: 1000}}), "the per-root cap still applies")
+	}
+	require.Equal(t, uint64(roots*hotSplitRootLimit), c.splitAttempts.Load())
+	require.Zero(t, c.hotSplitsDenied.Load())
+}
+
+func TestHotSplitPassLimitDeniesAndLogsOnce(t *testing.T) {
+	logs := &settleLogRecorder{}
+	cfg := fastConfig()
+	cfg.Logger = slog.New(logs)
+	c := newTestChecker(t, newTestChunker(1), cfg, func(context.Context, *table.Chunk, int) (int64, int64, uint64, error) { return 0, 0, 0, nil })
+	calls := 0
+	c.splitChunk = func(context.Context, *table.Chunk, uint64) ([]*table.Chunk, error) {
+		calls++
+		return []*table.Chunk{newTestChunk(0, 1)}, nil
+	}
+	c.splitAttempts.Store(c.splitPassLimit)
+	for i := range 3 {
+		root := &workItem{chunk: newTestChunk(uint64(i)*1000, uint64(i+1)*1000), consecutiveSrcChanged: 2}
+		require.False(t, c.trySplitHot(t.Context(), &workResult{item: root, newSrc: chunkSig{count: 1000}}))
+	}
+	require.Zero(t, calls)
+	require.Equal(t, uint64(3), c.hotSplitsDenied.Load())
+	require.Equal(t, 1, logs.count(splitLimitWarning))
+}
+
+// splitBudgetRecorder keeps each log record's message and attributes.
+type splitBudgetRecorder struct {
+	mu      sync.Mutex
+	records []map[string]any
+}
+
+func (h *splitBudgetRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *splitBudgetRecorder) Handle(_ context.Context, r slog.Record) error {
+	attrs := map[string]any{"msg": r.Message}
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, attrs)
+	return nil
+}
+
+func (h *splitBudgetRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *splitBudgetRecorder) WithGroup(string) slog.Handler      { return h }
+
+func (h *splitBudgetRecorder) withMessage(msg string) []map[string]any {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []map[string]any
+	for _, r := range h.records {
+		if r["msg"] == msg {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// TestHotSplitPassLimitResetsEachPass: the limit, the refusal count and the
+// once-per-pass warning all start again with every pass. Without the reset the
+// warning would fire once per checker, and a continuous run would be silent on
+// every later pass that hit the limit.
+//
+// Three permanently hot roots, a limit of one attempt: in each pass one root
+// splits (its children read equal) and the other two are refused on each of
+// their two hot retries before MaxHotAttempts defers them.
+func TestHotSplitPassLimitResetsEachPass(t *testing.T) {
+	logs := &splitBudgetRecorder{}
+	cfg := fastConfig()
+	cfg.Logger = slog.New(logs)
+	cfg.RetryDelay = time.Millisecond
+	cfg.MaxHotAttempts = 4
+	cfg.MaxPasses = 2
+	var children sync.Map
+	c := newTestChecker(t, newTestChunker(3), cfg, func(_ context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+		if _, child := children.Load(chunk); child {
+			return 5, 5, 10, nil
+		}
+		return int64(attempt), 0, 10, nil
+	})
+	c.splitPassLimit = 1
+	c.splitChunk = func(context.Context, *table.Chunk, uint64) ([]*table.Chunk, error) {
+		child := newTestChunk(0, 1)
+		children.Store(child, true)
+		return []*table.Chunk{child}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.ErrorIs(t, c.RunUntilClean(ctx), ErrVerificationUnresolved)
+
+	warnings := logs.withMessage(splitLimitWarning)
+	require.Len(t, warnings, 2, "one warning per pass that hit the limit")
+	passes := logs.withMessage("lockless checksum pass complete")
+	require.Len(t, passes, 2)
+	for _, pass := range passes {
+		require.Equal(t, uint64(4), pass["hot_splits_denied"], "refusals are counted per pass")
+		require.Equal(t, uint64(1), pass["hot_chunks_split"])
+	}
 }
