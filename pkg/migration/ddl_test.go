@@ -56,22 +56,83 @@ func TestDropForeignKey(t *testing.T) {
 	t.Parallel()
 	dbName, db := testutils.CreateUniqueTestDatabase(t)
 	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkparent (id INT NOT NULL PRIMARY KEY)`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkparent2 (id INT NOT NULL PRIMARY KEY)`)
 	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkchild (
 		id INT NOT NULL PRIMARY KEY,
 		parent_id INT,
-		CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES fkparent (id)
+		parent2_id INT,
+		CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES fkparent (id),
+		CONSTRAINT fk_parent2 FOREIGN KEY (parent2_id) REFERENCES fkparent2 (id)
 	)`)
+	foreignKeys := func() []string {
+		rows, err := db.QueryContext(t.Context(),
+			`SELECT constraint_name FROM information_schema.referential_constraints WHERE constraint_schema = ? AND table_name = 'fkchild' ORDER BY constraint_name`,
+			dbName)
+		require.NoError(t, err)
+		defer utils.CloseAndLog(rows)
+		var names []string
+		for rows.Next() {
+			var name string
+			require.NoError(t, rows.Scan(&name))
+			names = append(names, name)
+		}
+		require.NoError(t, rows.Err())
+		return names
+	}
 
-	m := NewTestRunner(t, "fkchild", "DROP FOREIGN KEY fk_parent", WithThreads(1), WithDBName(dbName))
+	// A lone DROP FOREIGN KEY runs INPLACE and leaves the other foreign key.
+	m := NewTestRunner(t, "fkchild", "DROP FOREIGN KEY fk_parent2", WithThreads(1), WithDBName(dbName))
 	require.NoError(t, m.Run(t.Context()))
 	require.True(t, m.usedInplaceDDL)
 	require.NoError(t, m.Close())
+	require.Equal(t, []string{"fk_parent"}, foreignKeys())
 
-	var count int
+	// Dropping a foreign key together with its backing index also runs
+	// INPLACE: MySQL accepts the pair, though it refuses DROP INDEX alone
+	// while the foreign key needs the index.
+	m = NewTestRunner(t, "fkchild", "DROP FOREIGN KEY fk_parent, DROP INDEX fk_parent", WithThreads(1), WithDBName(dbName))
+	require.NoError(t, m.Run(t.Context()))
+	require.True(t, m.usedInplaceDDL)
+	require.NoError(t, m.Close())
+	require.Empty(t, foreignKeys())
+	var idx int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = ? AND table_name = 'fkchild' AND index_name = 'fk_parent'`,
+		dbName).Scan(&idx))
+	require.Equal(t, 0, idx) // the backing index went with the foreign key
+}
+
+// TestDropForeignKeyWithSharedIndexLeavesTableUntouched tests that dropping a
+// foreign key together with an index another foreign key still needs is
+// refused: MySQL rejects the INPLACE attempt (error 1553), the copy process
+// refuses a table with foreign keys, and the table is left unchanged.
+func TestDropForeignKeyWithSharedIndexLeavesTableUntouched(t *testing.T) {
+	t.Parallel()
+	dbName, db := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkparent (id INT NOT NULL PRIMARY KEY)`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkparent2 (id INT NOT NULL PRIMARY KEY)`)
+	testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE fkchild (
+		id INT NOT NULL PRIMARY KEY,
+		parent_id INT,
+		KEY shared_idx (parent_id),
+		CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES fkparent (id),
+		CONSTRAINT fk_parent2 FOREIGN KEY (parent_id) REFERENCES fkparent2 (id)
+	)`)
+
+	m := NewTestRunner(t, "fkchild", "DROP FOREIGN KEY fk_parent, DROP INDEX shared_idx", WithThreads(1), WithDBName(dbName))
+	require.Error(t, m.Run(t.Context()))
+	require.False(t, m.usedInplaceDDL)
+	require.NoError(t, m.Close())
+
+	var fks, idx int
 	require.NoError(t, db.QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = ? AND table_name = 'fkchild'`,
-		dbName).Scan(&count))
-	require.Equal(t, 0, count)
+		dbName).Scan(&fks))
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = ? AND table_name = 'fkchild' AND index_name = 'shared_idx'`,
+		dbName).Scan(&idx))
+	require.Equal(t, 2, fks)
+	require.Equal(t, 1, idx)
 }
 
 // TestUnsupportedClauseRejectedBeforeDDL tests that a user-supplied ALGORITHM=
