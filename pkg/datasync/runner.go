@@ -109,25 +109,25 @@ type Runner struct {
 	// while setup is still writing it.
 	resuming atomic.Bool
 
-	// checksumResumeWatermark is the initial verification's verified prefix
-	// from the checkpoint this run resumed from: "" on a fresh sync, or when
-	// the previous run had not verified anything it could resume from.
-	// runChecksum opens the checker there instead of at the start, and
-	// dumpCheckpoint writes it back until the checker is built, so stopping
-	// again before verification starts does not lose it. Set during setup,
-	// before any goroutine that reads it starts.
-	checksumResumeWatermark string
-	// checksumContinuous is set once the initial verification has returned
-	// clean, before continuous verification starts. From then on the
-	// checkpoint carries no checksum watermark: continuous verification is
-	// never resumed, and a divergence it finds must be repaired by a full
-	// initial verification on the next run, not skipped by a watermark that
-	// covers the whole table.
-	checksumContinuous atomic.Bool
-	// checkpointMu serializes checkpoint writes, so a periodic write still in
-	// flight cannot land after clearChecksumWatermark and restore a checksum
-	// watermark it read before.
+	// checksumResume is the verification state read from the checkpoint this
+	// run resumed from: the zero value on a fresh sync, or when there is
+	// nothing it may resume (see resumableChecksumCheckpoint). runChecksum
+	// opens the checker at its watermark, in its phase. Set during setup,
+	// before any goroutine that reads it starts. See checksum_checkpoint.go.
+	checksumResume checksumCheckpoint
+	// checksumState is the verification state the checkpoint records. While
+	// checksumLive is set its watermark is replaced by the live checker's
+	// progress. Both are guarded by checkpointMu.
+	checksumState checksumCheckpoint
+	checksumLive  bool
+	// checkpointMu serializes checkpoint writes against checksum phase
+	// changes, so a periodic write still in flight cannot land after a phase
+	// change and record the phase before it.
 	checkpointMu sync.Mutex
+	// carriedFirstCleanPassAt is the clean pass a resumed continuous phase
+	// carries from the run that achieved it. ChecksumStats reports it as the
+	// run's own. Guarded by progMu.
+	carriedFirstCleanPassAt time.Time
 
 	status status.Tracker
 
@@ -560,7 +560,10 @@ func (r *Runner) runContinuous(ctx context.Context) error {
 // FirstCleanPass — and then verifies continuously with RunContinuous until ctx
 // is cancelled or a permanent failure surfaces. RunContinuous never repairs: a
 // divergence it confirms after the first clean pass stops the sync with
-// checksum.ErrPermanentDivergence. Sync always picks the lockless algorithm: it reads at
+// checksum.ErrPermanentDivergence. A resumed run continues whichever of the two
+// the previous run had in progress, from its checkpointed watermark; one that
+// resumes continuous verification skips Run and fires FirstCleanPass at once
+// (see checksum_checkpoint.go). Sync always picks the lockless algorithm: it reads at
 // READ COMMITTED with no table lock and no TrxPool, which is the only one that
 // can run against a live system indefinitely. See pkg/checksum/lockless.go for
 // the convergence model.
@@ -570,16 +573,17 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 		return fmt.Errorf("build lockless-checksum chunker: %w", err)
 	}
 	defer utils.CloseAndLog(chunker)
-	// On a resume, the initial verification continues from the prefix the
-	// previous run verified; the checker opens the chunker there. Otherwise it
-	// starts at the beginning. See checksumResumeWatermark for why that prefix
-	// is still evidence.
+	// On a resume, verification continues the pass the previous run had in
+	// progress, from the prefix it had verified; the checker opens the chunker
+	// there. Otherwise it starts at the beginning. See checksum_checkpoint.go
+	// for why that prefix is still evidence.
+	resume := r.checksumResume
 	config := r.checksumConfig()
-	config.Watermark = r.checksumResumeWatermark
-	if config.Watermark != "" {
-		r.logger.Info("lockless checksum: resuming the initial verification at the checkpointed watermark")
-	} else if err := chunker.Open(); err != nil {
-		return fmt.Errorf("open lockless-checksum chunker: %w", err)
+	config.Watermark = resume.Watermark
+	if config.Watermark == "" {
+		if err := chunker.Open(); err != nil {
+			return fmt.Errorf("open lockless-checksum chunker: %w", err)
+		}
 	}
 
 	// Restart the applier before the recopier touches it. The copier
@@ -619,10 +623,22 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	// Publish the checker so accessors (FirstCleanPass,
 	// ChecksumStats) can observe state from other goroutines. Close
 	// locklessReadyCh exactly once, so callers can block on it.
+	phase := resume.Phase
+	if phase == "" {
+		phase = checksumPhaseInitial
+	}
 	r.progMu.Lock()
 	r.locklessChecker = checker
+	if phase == checksumPhaseContinuous {
+		r.carriedFirstCleanPassAt = resume.FirstCleanPassAt
+	}
 	r.progMu.Unlock()
 	r.locklessCheckerInitOnce.Do(func() { close(r.locklessReadyCh) })
+	// From here the checkpoint records the checker's progress in this phase.
+	r.checkpointMu.Lock()
+	r.checksumState = checksumCheckpoint{Phase: phase, FirstCleanPassAt: resume.FirstCleanPassAt}
+	r.checksumLive = true
+	r.checkpointMu.Unlock()
 
 	// Forward the checker's first-clean-pass signal to the Runner-owned
 	// channel that the FirstCleanPass accessor returns. This decouples
@@ -638,25 +654,53 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 		}
 	}()
 
-	// Initial verification repairs; it returns once a pass is clean.
-	if err := checker.Run(ctx); err != nil {
-		return err
+	if phase == checksumPhaseContinuous {
+		// A pass was clean in an earlier run and nothing has diverged since:
+		// skip the repairing Run and continue the continuous pass. The
+		// clean pass it carries is this run's clean pass too.
+		r.firstCleanPassInitOnce.Do(func() { close(r.firstCleanPassCh) })
+		r.logger.Info("lockless checksum: resuming continuous verification; the earlier clean pass still holds",
+			"first_clean_pass_at", resume.FirstCleanPassAt, "at_watermark", resume.Watermark != "")
+	} else {
+		if resume.Watermark != "" {
+			r.logger.Info("lockless checksum: resuming the initial verification at the checkpointed watermark")
+		}
+		// Initial verification repairs; it returns once a pass is clean.
+		if err := checker.Run(ctx); err != nil {
+			return err
+		}
+		// RunContinuous resets the per-run counters, so keep the initial
+		// verification's.
+		stats := checker.Stats()
+		r.progMu.Lock()
+		r.initialChecksumStats = stats
+		r.initialChecksumDone = true
+		r.progMu.Unlock()
+		cleanAt := stats.FirstCleanPassAt
+		if cleanAt.IsZero() {
+			cleanAt = time.Now()
+		}
+		// Record the clean pass before continuous verification starts, so a
+		// restart from here resumes continuous verification rather than
+		// repeating this one. If the write fails, the last checkpoint resumes
+		// the initial verification at its watermark, which is safe.
+		r.setChecksumState(context.WithoutCancel(ctx), checksumCheckpoint{Phase: checksumPhaseContinuous, FirstCleanPassAt: cleanAt}, true)
 	}
-	// Continuous verification is never resumed. Clear the checksum watermark
-	// before it starts, including on a crash, so a divergence it finds cannot
-	// be skipped by a resume at a watermark that covers the whole table.
-	if err := r.clearChecksumWatermark(context.WithoutCancel(ctx)); err != nil {
-		return fmt.Errorf("clear the checksum watermark before continuous verification: %w", err)
-	}
-	// RunContinuous resets the per-run counters, so keep the initial
-	// verification's.
-	r.progMu.Lock()
-	r.initialChecksumStats = checker.Stats()
-	r.initialChecksumDone = true
-	r.progMu.Unlock()
 	// Continuous verification: passes keep running until ctx is cancelled.
 	// RunContinuous reports a cancellation as nil; any other error is real.
-	return checker.RunContinuous(ctx)
+	err = checker.RunContinuous(ctx)
+	if errors.Is(err, checksum.ErrPermanentDivergence) {
+		// Nothing repairs in continuous verification, so the next run must
+		// repair from the beginning: record the initial phase with no
+		// watermark, and drop the carried clean pass. If the write fails, the
+		// last checkpoint resumes the continuous pass below the range that
+		// diverged, which finds it again.
+		r.progMu.Lock()
+		r.carriedFirstCleanPassAt = time.Time{}
+		r.progMu.Unlock()
+		r.setChecksumState(context.WithoutCancel(ctx), checksumCheckpoint{Phase: checksumPhaseInitial}, false)
+	}
+	return err
 }
 
 // buildLocklessChunker constructs a multi-chunker covering every source
@@ -749,7 +793,13 @@ func (r *Runner) ChecksumStats() checksum.LocklessCheckerStats {
 	if r.locklessChecker == nil {
 		return checksum.LocklessCheckerStats{}
 	}
-	return r.locklessChecker.Stats()
+	stats := r.locklessChecker.Stats()
+	// A resumed continuous phase carries the clean pass an earlier run
+	// achieved. The checker's own is later, if it has one yet.
+	if !r.carriedFirstCleanPassAt.IsZero() {
+		stats.FirstCleanPassAt = r.carriedFirstCleanPassAt
+	}
+	return stats
 }
 
 // setup discovers the source tables, builds the applier and change
@@ -865,9 +915,12 @@ func (r *Runner) setup(ctx context.Context) error {
 	// sync resumes its partial copy instead of starting over.
 	if hasCheckpoint {
 		r.resuming.Store(true)
-		r.checksumResumeWatermark = resumableChecksumWatermark(checksumWatermark, pos)
+		r.checksumResume = r.resumableChecksumCheckpoint(checksumWatermark, pos)
+		r.checkpointMu.Lock()
+		r.checksumState = r.checksumResume
+		r.checkpointMu.Unlock()
 		r.logger.Info("Found checkpoint on target; resuming", "position", pos,
-			"resumes_checksum", r.checksumResumeWatermark != "")
+			"checksum_phase", r.checksumResume.Phase, "checksum_at_watermark", r.checksumResume.Watermark != "")
 		return r.startResume(ctx, watermark, pos)
 	}
 
@@ -1724,8 +1777,11 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 	if repl != nil {
 		pos = repl.Position()
 	}
-	// Read after the position, never before: see checksumCheckpointWatermark.
-	checksumWatermark := r.checksumCheckpointWatermark()
+	// Read after the position, never before: see checksum_checkpoint.go.
+	checksumWatermark, err := r.checksumCheckpointValue()
+	if err != nil {
+		return err
+	}
 	var addr string
 	if r.source.config != nil {
 		addr = r.source.config.Addr
@@ -1743,69 +1799,6 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 	}
 	r.lastCheckpoint.Record(pos)
 	return nil
-}
-
-// checksumCheckpointWatermark is the checksum watermark a checkpoint records:
-// the prefix the initial verification has verified, so a restart resumes the
-// verification there instead of at the beginning.
-//
-// A resumed prefix is sound for the same reason it is in move and migrate. A
-// restart replays the change feed from the checkpointed position onto the
-// target, including changes made to rows below the watermark while the sync
-// was stopped, and replaying a full row image twice gives the same result. The
-// rows below the watermark were observed equal no later than the watermark was
-// read, and the caller reads the position first, so every change after that
-// observation is either already applied or replayed. That is the assumption
-// the live checker already makes about a chunk that passed: later changes are
-// replication's job. With one source, which a sync always has, a replayed
-// change cannot remove a row that another feed wrote (see move's
-// checksumResumeWatermark for the case that rules out several).
-//
-// Before the checker is built, the watermark this run resumed from is written
-// back unchanged: those rows are still verified, and the position written with
-// it is the current one. Once the initial verification has returned, nothing
-// is: continuous verification is never resumed (see checksumContinuous).
-func (r *Runner) checksumCheckpointWatermark() string {
-	if r.checksumContinuous.Load() {
-		return ""
-	}
-	r.progMu.RLock()
-	checker := r.locklessChecker
-	r.progMu.RUnlock()
-	if checker == nil {
-		return r.checksumResumeWatermark
-	}
-	// ResumeWatermark reports "" rather than an error when nothing has
-	// resolved yet; a non-nil error is not part of the lockless checker's
-	// contract, and recording no evidence is the safe answer to one.
-	wm, err := checker.ResumeWatermark()
-	if err != nil {
-		return ""
-	}
-	return wm
-}
-
-// resumableChecksumWatermark is the checkpointed checksum watermark a resume
-// may open the verification at. It is evidence only alongside the change-feed
-// position written with it, which replays every change since onto the target;
-// without a position there is nothing to replay from, and verification starts
-// again.
-func resumableChecksumWatermark(checksumWatermark, pos string) string {
-	if pos == "" {
-		return ""
-	}
-	return checksumWatermark
-}
-
-// clearChecksumWatermark marks the initial verification finished and writes a
-// checkpoint without a checksum watermark, so a restart from here re-verifies
-// from the beginning. It holds checkpointMu, so a periodic write that read the
-// older watermark cannot land after it.
-func (r *Runner) clearChecksumWatermark(ctx context.Context) error {
-	r.checkpointMu.Lock()
-	r.checksumContinuous.Store(true)
-	r.checkpointMu.Unlock()
-	return r.dumpCheckpoint(ctx)
 }
 
 // readCheckpoint reports whether the target carries a sync checkpoint and, if

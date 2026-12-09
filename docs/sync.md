@@ -23,13 +23,21 @@ changes until the process is signalled. On a clean shutdown it drains the
 outstanding changes and records a checkpoint; a re-run resumes from that
 checkpoint rather than re-copying from scratch.
 
-The checkpoint also records how far the initial verification has got, so a
-run stopped during it resumes the verification instead of starting it again.
-The rows below that point were observed equal, and the resumed change feed
-replays every change made since, including changes made while the sync was
-stopped, so they stay verified. Once the initial verification has finished,
-nothing is recorded: continuous verification is never resumed, and a run
-stopped after it verifies from the beginning again.
+The checkpoint also records how far verification has got, and whether a pass
+has been clean yet, so a re-run resumes the verification instead of starting
+it again:
+
+- Before the first clean pass, a re-run continues the initial verification,
+  which repairs what it finds, from where the last run stopped.
+- After it, a re-run continues continuous verification from where the last
+  run stopped, and reports the earlier clean pass as its own, so the sync is
+  not set back to unverified by a restart. Continuous verification does not
+  repair: a divergence it finds stops the sync and records that the next run
+  must verify, and repair, from the beginning.
+
+The rows below the recorded point were observed equal, and the resumed change
+feed replays every change made since, including changes made while the sync
+was stopped, so they stay verified.
 
 ## How it differs from `move`
 
