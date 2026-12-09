@@ -363,12 +363,15 @@ func TestTypePedantic_SameName_TieEmitsInconsistentForAll(t *testing.T) {
 	require.Len(t, violations, 2)
 	tables_seen := map[string]bool{}
 	for _, v := range violations {
-		require.Contains(t, v.Message, "but other tables give the same column other")
-		require.Contains(t, v.Message, `types in use: "int(11)", "int(11) unsigned"`)
+		require.Contains(t, v.Message, "and a different type in other tables")
+		require.Contains(t, v.Message, `Types in use: "int(11)", "int(11) unsigned"`)
 		require.NotNil(t, v.Context["conflicting_types"])
 		tables_seen[v.Location.Table] = true
 	}
 	require.True(t, tables_seen["orders"] && tables_seen["returns"])
+	messages := []string{violations[0].Message, violations[1].Message}
+	require.Contains(t, messages,
+		`Column "qty" has type "int(11)" in table "returns" and a different type in other tables. Types in use: "int(11)", "int(11) unsigned"`)
 }
 
 func TestTypePedantic_SameName_InlinePrimaryKeyCountsAsIndexed(t *testing.T) {
@@ -798,7 +801,7 @@ func TestTypePedantic_SameName_CollationTieEmitsForAll(t *testing.T) {
 	flagged := filterRule(newTypePedantic(t).Lint(tables, nil), "same_name_collation")
 	require.Len(t, flagged, 2)
 	for _, v := range flagged {
-		require.Contains(t, v.Message, "but other tables give the same column other")
+		require.Contains(t, v.Message, "and a different collation in other tables")
 		require.Contains(t, v.Message, "different charsets",
 			"a tie is the most common mixed-charset shape; it needs the consequence too")
 		require.Contains(t, v.Message, "ERROR 1267")
