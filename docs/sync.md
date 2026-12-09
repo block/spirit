@@ -23,6 +23,39 @@ changes until the process is signalled. On a clean shutdown it drains the
 outstanding changes and records a checkpoint; a re-run resumes from that
 checkpoint rather than re-copying from scratch.
 
+The checkpoint also records how far verification has got, and whether a pass
+has been clean yet, so a re-run resumes the verification instead of starting
+it again:
+
+- Before the first clean pass, a re-run continues the initial verification,
+  which repairs what it finds, from where the last run stopped.
+- After it, a re-run continues continuous verification from where the last
+  run stopped, and reports the earlier clean pass as its own, so the sync is
+  not set back to unverified by a restart. Continuous verification does not
+  repair: a divergence it finds stops the sync and records that the next run
+  must verify, and repair, from the beginning.
+
+The rows below the recorded point were observed equal, and the resumed change
+feed replays every change made since, including changes made while the sync
+was stopped, so they stay verified.
+
+That argument covers changes that reach the target through the sync, and only
+those. What a resume does not do:
+
+- It does not read the recorded prefix again, so a target row changed out of
+  band (by something other than the sync) below that point is not found
+  until the next pass that starts at the beginning of the table. After the
+  first clean pass that is the next continuous pass; how long that takes
+  depends on the size of the tables and the pass interval.
+- A restart after the first clean pass does not repair. If the target has
+  diverged, the sync stops instead, and the run after that verifies and
+  repairs from the beginning.
+- The copy is not run again: a resumed verification means the copy had
+  finished, and the change feed keeps the copied rows current.
+
+If the recorded point cannot be used, for example because a table's key has
+changed, the run verifies, and repairs, from the beginning.
+
 ## How it differs from `move`
 
 | | `move` | `sync` |

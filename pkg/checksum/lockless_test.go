@@ -1744,6 +1744,48 @@ func TestResumeWatermarkTracksCurrentWalkOnly(t *testing.T) {
 	}, 30*time.Second, time.Millisecond, "the re-walk publishes its own verified prefix")
 }
 
+// TestPassWatermarkInContinuousMode: continuous verification publishes no
+// ResumeWatermark, because a finite run must not resume from it, but
+// PassWatermark still reports the verified prefix of the pass in progress, so
+// a caller can resume continuous verification from it.
+func TestPassWatermarkInContinuousMode(t *testing.T) {
+	cfg := fastConfig()
+	cfg.Concurrency = 1
+	chunker := newWatermarkChunker(3)
+	// The last chunk is held, so the pass stays in progress with the first
+	// two verified.
+	hold := make(chan struct{})
+	last := chunker.Chunks()[2]
+	c := newTestChecker(t, chunker, cfg,
+		func(ctx context.Context, chunk *table.Chunk, _ int) (int64, int64, uint64, error) {
+			if chunk == last {
+				select {
+				case <-hold:
+				case <-ctx.Done():
+					return 0, 0, 0, ctx.Err()
+				}
+			}
+			return 1, 1, 10, nil
+		})
+	require.Empty(t, c.PassWatermark(), "nothing is verified before the pass starts")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- c.RunContinuous(ctx) }()
+	defer func() {
+		cancel()
+		close(hold)
+		require.NoError(t, <-done, "cancellation ends continuous verification cleanly")
+	}()
+
+	require.Eventually(t, func() bool {
+		return c.PassWatermark() != ""
+	}, 30*time.Second, time.Millisecond, "the verified prefix of a continuous pass must be reported")
+	wm, err := c.ResumeWatermark()
+	require.NoError(t, err)
+	require.Empty(t, wm, "a finite run must not resume from a continuous pass")
+}
+
 func TestHotSnapshotAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

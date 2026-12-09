@@ -2030,6 +2030,30 @@ func (c *LocklessChecker) ResumeWatermark() (string, error) {
 	return wm, nil
 }
 
+// PassWatermark is the verified-clean prefix of the pass in progress, in
+// either mode: what ResumeWatermark reports for a finite run, and the same
+// prefix for a continuous pass, which ResumeWatermark withholds.
+//
+// It is for a caller that resumes continuous verification itself, by opening
+// a new checker at this watermark and calling RunContinuous on it first. That
+// is sound only where every chunk below the watermark still holds, which a
+// caller replaying its change feed from a position read before this watermark
+// can claim, and only while no divergence has been reported: a continuous run
+// does not repair, so a caller that resumes one after ErrPermanentDivergence
+// would skip the very range that diverged. ResumeWatermark stays empty in
+// continuous mode because move and migrate resume with a repairing Run.
+//
+// Between continuous passes it reports the end of the pass that just
+// finished, so a checker resumed there completes an empty pass at once. Like
+// ResumeWatermark, a watermark that is not yet available is "".
+func (c *LocklessChecker) PassWatermark() string {
+	wm, err := c.chunker.GetLowWatermark()
+	if err != nil {
+		return ""
+	}
+	return wm
+}
+
 // bucketPassed records a passed chunk into the per-pass attempts histogram.
 // For fresh-walk passes (isRetry=false) total attempts = 1. For retries,
 // item.attempts counts reads completed BEFORE this one, so total = item.attempts + 1.
