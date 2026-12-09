@@ -268,3 +268,66 @@ func TestHotSnapshotTemporalParseTime(t *testing.T) {
 		})
 	}
 }
+
+// TestHotSnapshotRefreshesAChangedQuietRow is the row the frozen image could
+// never verify: it changed once after capture and then went quiet. The change
+// buffer keeps only a key's latest image, so the target goes straight from the
+// old value to the new one and never holds the captured one. The check must
+// compare against the source's current image, not the captured one.
+func TestHotSnapshotRefreshesAChangedQuietRow(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,5)")
+	snapshot, err := captureHotSnapshot(t.Context(), []*sql.DB{db}, []*sql.DB{db}, chunk)
+	require.NoError(t, err)
+	// The source changes once more and then holds still; the target applies
+	// only the latest image.
+	snapshotExec(t, db, "UPDATE src SET value=11 WHERE id=1")
+	snapshotExec(t, db, "UPDATE dst SET value=11 WHERE id=1")
+	passed, err := snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed, "the target does not hold the captured image")
+	passed, err = snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.True(t, passed, "the target holds the image the source holds now")
+}
+
+// TestHotSnapshotRefreshStillFindsDivergence: refreshing changes which observed
+// source image the target must hold, not whether it must hold one. A target
+// row the source never held stays outstanding however often it is checked.
+func TestHotSnapshotRefreshStillFindsDivergence(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10),(2,20)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10),(2,99)")
+	snapshot, err := captureHotSnapshot(t.Context(), []*sql.DB{db}, []*sql.DB{db}, chunk)
+	require.NoError(t, err)
+	for range 3 {
+		passed, err := snapshot.check(t.Context())
+		require.NoError(t, err)
+		require.False(t, passed)
+		require.Len(t, snapshot.pending, 1)
+	}
+	snapshotExec(t, db, "UPDATE src SET value=21 WHERE id=2")
+	passed, err := snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed, "a refreshed image is still one the target must match")
+}
+
+// TestHotSnapshotRefreshNeverAddsRows: the work set is the one captured. A key
+// the source gains after capture is not an obligation, even though the refresh
+// reads the source again.
+func TestHotSnapshotRefreshNeverAddsRows(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10)")
+	snapshot, err := captureHotSnapshot(t.Context(), []*sql.DB{db}, []*sql.DB{db}, chunk)
+	require.NoError(t, err)
+	snapshotExec(t, db, "INSERT INTO src VALUES (2,20)")
+	passed, err := snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.False(t, passed)
+	require.Len(t, snapshot.pending, 1)
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10)")
+	passed, err = snapshot.check(t.Context())
+	require.NoError(t, err)
+	require.True(t, passed)
+}

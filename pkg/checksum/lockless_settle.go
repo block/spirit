@@ -50,9 +50,11 @@ import (
 //
 // This terminates in the opposite direction from a lock: the more often the row
 // is written, the sooner its next event arrives. The rows that defeat every
-// read-and-compare strategy are exactly the ones this settles fastest, and a row
-// quiet enough that no event arrives inside the budget is one the ordinary poll
-// was already converging on.
+// read-and-compare strategy are exactly the ones this settles fastest. A row
+// quiet enough that no event arrives inside the budget is left to the poll: its
+// source image is refreshed on every failed check (hotSnapshot.refresh), and the
+// range gets one more check after a full drain before it is deferred
+// (checkHotSnapshotAfterDrain).
 //
 // Rows are settled one at a time. The escalation is rare by construction — a
 // range reaches it only after exhausting MaxHotAttempts — and serializing keeps

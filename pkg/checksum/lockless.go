@@ -57,12 +57,15 @@
 // Every child needs fresh verification. Split parents never count as passed.
 // Depth, per-root (shared by descendants), and per-pass budgets bound work.
 //
-// Small unresolved hot ranges freeze a finite source
+// Small unresolved hot ranges capture a finite source
 // PK/CRC image after a target-key census. Retries require actual matching target
-// reads for those images and absence for observed target-only keys. Later inserts
-// do not expand this work set. No stream-backed matches are accepted. Snapshots
-// that exceed their row/byte budget fall back to normal retries; unresolved
-// snapshots defer without making the pass clean.
+// reads for those images and absence for observed target-only keys. A failed
+// retry refreshes the images of the keys the source still holds, so a row that
+// changed once and went quiet is compared against its current value. Later
+// inserts do not expand this work set. No stream-backed matches are accepted.
+// Snapshots that exceed their row/byte budget fall back to normal retries.
+// Before an unresolved snapshot is deferred (without making the pass clean),
+// the feeds are drained in full and it is checked once more.
 //
 // Hot chunks slow but do not block pass completion: they cycle to the back
 // of the FIFO while other entries resolve. After MaxHotAttempts observations,
@@ -1460,10 +1463,59 @@ func (c *LocklessChecker) checkHotSnapshot(ctx context.Context, res *workResult,
 			"chunk", res.item.chunk.String(), "rows_remaining", len(snapshot.pending), "attempts", snapshot.attempts)
 		c.resolveSettledDivergence(ctx, res)
 	case settleUnavailable:
+		passed, err := c.checkHotSnapshotAfterDrain(ctx, snapshot)
+		if err != nil {
+			res.err = fmt.Errorf("verify hot range snapshot after draining the feed: %w", err)
+			return
+		}
+		if passed {
+			res.passed = true
+			c.cfg.Logger.Info("lockless checksum: hot range snapshot verified after draining the feed",
+				"chunk", res.item.chunk.String(), "attempts", snapshot.attempts)
+			return
+		}
 		res.deferHot = true
 		c.cfg.Logger.Info("lockless checksum: hot range could not be settled; deferring to the next pass",
 			"chunk", res.item.chunk.String(), "rows_remaining", len(snapshot.pending), "attempts", snapshot.attempts)
 	}
+}
+
+// hotSnapshotDrainBudget bounds checkHotSnapshotAfterDrain's drain. It is
+// separate from settleBudget because a full drain waits for the feed's reader
+// to reach the source's current position, which takes as long as the feed
+// lags — seconds for a local binlog reader, longer for a remote stream.
+const hotSnapshotDrainBudget = 2 * time.Minute
+
+// checkHotSnapshotAfterDrain is a hot range's last chance before it is
+// deferred: drain every feed in full, then check the snapshot once more.
+//
+// Settling verifies a row only when its next change arrives within
+// settleRowBudget, and gives up on the range at the first row that stays
+// quiet. A row that has gone quiet is exactly the one an ordinary read can
+// verify: the last failed check refreshed its source image (see
+// hotSnapshot.refresh), and a full drain carries the target to at least the
+// source position that image was read at. If the row has not changed since, the
+// target now holds that image. If it has, the check fails and the range is
+// deferred, as it was before this step existed.
+//
+// The drain is not part of the settle budget, and failing to drain within
+// hotSnapshotDrainBudget is not an error: the range defers. A cancelled run is
+// still an error.
+func (c *LocklessChecker) checkHotSnapshotAfterDrain(ctx context.Context, snapshot *hotSnapshot) (bool, error) {
+	if len(c.feeds) == 0 || len(snapshot.pending) == 0 {
+		return false, nil
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, hotSnapshotDrainBudget)
+	defer cancel()
+	if err := c.flushFeeds(drainCtx); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		c.cfg.Logger.Debug("lockless checksum: could not drain the feed before deferring a hot range",
+			"chunk", snapshot.chunk.String(), "error", err)
+		return false, nil
+	}
+	return snapshot.check(ctx)
 }
 
 // noteUnparkableFeeds logs, at info and once per checker, each feed that is not

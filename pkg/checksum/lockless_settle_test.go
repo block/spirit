@@ -3,6 +3,7 @@ package checksum
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -1011,4 +1012,74 @@ func TestRowSettlerOwner(t *testing.T) {
 	require.Same(t, fa, feed)
 
 	require.Nil(t, newRowSettler([]*sql.DB{a}, nil, slog.Default()), "no feed means no settler")
+}
+
+// TestCheckHotSnapshotDrainsBeforeDeferring: settling gives up on a row whose
+// next change does not arrive, which is every row that has gone quiet. Before
+// the range is deferred, the feed is drained in full and the snapshot checked
+// once more, which verifies a quiet row the drain brought level. A drain that
+// leaves the target wrong, or that cannot finish, still defers.
+func TestCheckHotSnapshotDrainsBeforeDeferring(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		target     string // dst row 2 after the drain
+		drainErr   error
+		wantPassed bool
+	}{
+		{name: "drain brings the target level", target: "UPDATE dst SET value=20 WHERE id=2", wantPassed: true},
+		{name: "target still wrong after the drain", target: "UPDATE dst SET value=98 WHERE id=2"},
+		{name: "drain fails", target: "UPDATE dst SET value=20 WHERE id=2", drainErr: errors.New("reader is behind")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+			snapshotExec(t, db, "INSERT INTO src VALUES (1,10),(2,20)")
+			snapshotExec(t, db, "INSERT INTO dst VALUES (1,10),(2,99)")
+			snapshot := pendingSnapshot(t, db, chunk, 1)
+
+			feed := &parkingFeed{} // parks, but no change arrives: the row is quiet
+			feed.FlushFn = func(ctx context.Context) error {
+				if tc.drainErr != nil {
+					return tc.drainErr
+				}
+				_, err := db.ExecContext(ctx, tc.target)
+				return err
+			}
+			cfg := CheckerConfig{MaxHotAttempts: 1}
+			applySharedDefaults(&cfg)
+			c := newLocklessChecker([]*sql.DB{db}, []*sql.DB{db}, nil, []change.Source{feed}, nil, &cfg)
+
+			res := &workResult{item: &workItem{chunk: chunk}}
+			c.checkHotSnapshot(t.Context(), res, snapshot)
+			require.NoError(t, res.err)
+			require.Equal(t, 1, feed.watchCount(), "settling runs first")
+			require.Equal(t, tc.wantPassed, res.passed)
+			require.Equal(t, !tc.wantPassed, res.deferHot)
+			require.Zero(t, c.hotChunksSettledThisPass.Load(), "a poll after a drain is not a settle")
+		})
+	}
+}
+
+// TestCheckHotSnapshotDrainPropagatesCancellation: a drain cut short by the run
+// being cancelled is the run going away, not a deferral.
+func TestCheckHotSnapshotDrainPropagatesCancellation(t *testing.T) {
+	db, chunk := snapshotTestTables(t, "id INT PRIMARY KEY, value INT", []string{"id"})
+	snapshotExec(t, db, "INSERT INTO src VALUES (1,10),(2,20)")
+	snapshotExec(t, db, "INSERT INTO dst VALUES (1,10),(2,99)")
+	snapshot := pendingSnapshot(t, db, chunk, 1)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	feed := &parkingFeed{}
+	feed.FlushFn = func(context.Context) error {
+		cancel()
+		return context.Canceled
+	}
+	cfg := CheckerConfig{MaxHotAttempts: 1}
+	applySharedDefaults(&cfg)
+	c := newLocklessChecker([]*sql.DB{db}, []*sql.DB{db}, nil, []change.Source{feed}, nil, &cfg)
+
+	res := &workResult{item: &workItem{chunk: chunk}}
+	c.checkHotSnapshot(ctx, res, snapshot)
+	require.ErrorIs(t, res.err, context.Canceled)
+	require.False(t, res.passed)
+	require.False(t, res.deferHot)
 }

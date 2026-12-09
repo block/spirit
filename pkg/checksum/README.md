@@ -1243,9 +1243,15 @@ deferred again.
 
 This terminates in the opposite direction from a lock: **the more often the row
 is written, the sooner its next event arrives.** The rows that defeat every
-read-and-compare strategy are exactly the ones this settles fastest, and a row
-quiet enough that no event arrives inside its one-second budget is one the
-ordinary poll was already converging on. A delete event is a verdict too, which
+read-and-compare strategy are exactly the ones this settles fastest. A row
+quiet enough that no event arrives inside its one-second budget is left to the
+poll, which can verify it: every failed check refreshes the source image of each
+outstanding row the source still holds, so a row that changed once after capture
+and then went quiet is compared against its current value rather than against
+an image the target moved past (the change buffer keeps only a key's latest
+image, so the target need never hold the captured one). And before a range that
+could not be settled is deferred, every feed is drained in full and the snapshot
+is checked once more. A delete event is a verdict too, which
 is what lets an obligation that a row be *absent* be settled — no `SELECT` can
 prove a row will stay absent, because there is nothing to hold.
 
@@ -1258,6 +1264,9 @@ it; a rising value alongside a falling `HotChunksDeferredThisPass` is it working
 Three cases still defer rather than settle, and all three are honesty constraints:
 
 - **No change arrives inside the row's budget.** Not the case this exists for.
+  The range then gets one more check after a full drain (bounded at two
+  minutes), which verifies it if the row has stayed quiet since its image was
+  last refreshed.
 - **The row was written again before the target could be read.** The image no
   longer matches what the drain left behind, so the comparison would be against
   a value the target was never meant to hold.
