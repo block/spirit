@@ -3,13 +3,18 @@ package sentinel_test
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/block/mysql"
+	parsermysql "github.com/block/spirit/pkg/parser/mysql"
 	"github.com/block/spirit/pkg/sentinel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -134,6 +139,110 @@ func TestWaitExistsErrorUpFront(t *testing.T) {
 		Logger:              discardLogger(),
 	})
 	require.ErrorIs(t, err, sentinelErr)
+}
+
+// setProbeErrorTolerance overrides ProbeErrorTolerance for one test and
+// restores it afterward.
+func setProbeErrorTolerance(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := sentinel.ProbeErrorTolerance
+	sentinel.ProbeErrorTolerance = d
+	t.Cleanup(func() { sentinel.ProbeErrorTolerance = old })
+}
+
+// prepLimitErr is what the server returns when every max_prepared_stmt_count
+// slot is held: the probe takes an argument, so without interpolateParams it
+// needs a slot.
+var prepLimitErr = &mysql.MySQLError{Number: parsermysql.ErrMaxPreparedStmtCountReached, Message: "Can't create more than max_prepared_stmt_count statements (current value: 16382)"}
+
+// TestWaitTransientProbeErrorRecovers: while waiting, a probe that fails with a
+// transient error keeps the wait alive, and the wait ends normally once the
+// sentinel is dropped. Before this, the first such failure ended the run.
+func TestWaitTransientProbeErrorRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"prepared statement limit", prepLimitErr},
+		{"wrapped prepared statement limit", fmt.Errorf("probe: %w", prepLimitErr)},
+		{"connection lost", driver.ErrBadConn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTiming(t, time.Hour, time.Millisecond)
+			setProbeErrorTolerance(t, time.Hour)
+			var calls atomic.Int32
+			var checksumStarted atomic.Bool
+			var buf bytes.Buffer
+			err := sentinel.Wait(t.Context(), sentinel.WaitConfig{
+				// Present up front, then three failed probes, then dropped.
+				Exists: func(context.Context) (bool, error) {
+					switch n := calls.Add(1); {
+					case n == 1:
+						return true, nil
+					case n <= 4:
+						return false, tc.err
+					default:
+						return false, nil
+					}
+				},
+				RunChecksum:         blockingChecksum(&checksumStarted),
+				InvalidateWatermark: func(context.Context) error { return nil },
+				Logger:              slog.New(slog.NewTextHandler(&buf, nil)),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, int32(5), calls.Load(), "the wait must keep polling through the failed probes")
+			assert.Equal(t, 1, strings.Count(buf.String(), "sentinel probe failed with a transient error"), "a run of failures logs one warning")
+			assert.Contains(t, buf.String(), "sentinel probe recovered")
+		})
+	}
+}
+
+// TestWaitTransientProbeErrorExceedsTolerance: a probe that keeps failing for
+// ProbeErrorTolerance ends the wait with that error, so a pool that never
+// frees up cannot hold the run silently.
+func TestWaitTransientProbeErrorExceedsTolerance(t *testing.T) {
+	setTiming(t, time.Hour, time.Millisecond)
+	setProbeErrorTolerance(t, 30*time.Millisecond)
+	var calls atomic.Int32
+	var checksumStarted, invalidateCalled atomic.Bool
+	err := sentinel.Wait(t.Context(), sentinel.WaitConfig{
+		Exists: func(context.Context) (bool, error) {
+			if calls.Add(1) == 1 {
+				return true, nil
+			}
+			return false, prepLimitErr
+		},
+		RunChecksum:         blockingChecksum(&checksumStarted),
+		InvalidateWatermark: func(context.Context) error { invalidateCalled.Store(true); return nil },
+		Logger:              discardLogger(),
+	})
+	require.ErrorIs(t, err, prepLimitErr)
+	assert.Contains(t, err.Error(), "sentinel probe kept failing")
+	assert.Greater(t, calls.Load(), int32(2), "the wait must retry before giving up")
+	assert.True(t, invalidateCalled.Load())
+}
+
+// TestWaitNonTransientProbeErrorIsFatal: a probe error that is not transient
+// (here a permissions error) still ends the wait on the first failure.
+func TestWaitNonTransientProbeErrorIsFatal(t *testing.T) {
+	setTiming(t, time.Hour, time.Millisecond)
+	setProbeErrorTolerance(t, time.Hour)
+	denied := &mysql.MySQLError{Number: parsermysql.ErrTableaccessDenied, Message: "SELECT command denied"}
+	var calls atomic.Int32
+	var checksumStarted atomic.Bool
+	err := sentinel.Wait(t.Context(), sentinel.WaitConfig{
+		Exists: func(context.Context) (bool, error) {
+			if calls.Add(1) == 1 {
+				return true, nil
+			}
+			return false, denied
+		},
+		RunChecksum:         blockingChecksum(&checksumStarted),
+		InvalidateWatermark: func(context.Context) error { return nil },
+		Logger:              discardLogger(),
+	})
+	require.ErrorIs(t, err, denied)
+	assert.Equal(t, int32(2), calls.Load())
 }
 
 func TestWaitContinuousChecksumFails(t *testing.T) {
