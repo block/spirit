@@ -436,11 +436,11 @@ func (l *TypePedanticLinter) sameNameTypes(refs []tpColRef) []Violation {
 			Linter:   l,
 			Severity: l.sameNameSeverity,
 			Message: fmt.Sprintf(
-				"Column %q in table %q has type %q; inconsistent across schema (types in use: %s)",
-				r.col.Name, r.table.TableName, r.typ, quoteJoin(distinct),
+				"Column %q has type %q in table %q and a different type in other tables. Types in use: %s",
+				r.col.Name, r.typ, r.table.TableName, quoteJoin(distinct),
 			),
 			Location:   &Location{Table: r.table.TableName, Column: &colName},
-			Suggestion: new(fmt.Sprintf("Pick one canonical type for column %q across all tables; the larger/safer type is usually right", r.col.Name)),
+			Suggestion: new(fmt.Sprintf("Pick one canonical type for column %q across all tables. The larger, safer type is usually right", r.col.Name)),
 			Context: map[string]any{
 				"current_type":      r.typ,
 				"conflicting_types": distinct,
@@ -543,8 +543,8 @@ func (l *TypePedanticLinter) sameNameCollations(refs []tpColRef) []Violation {
 			Linter:   l,
 			Severity: l.collationSeverity,
 			Message: fmt.Sprintf(
-				"Column %q in table %q uses collation %q; inconsistent across schema (collations in use: %s) — %s",
-				r.col.Name, r.table.TableName, r.collation, quoteJoin(distinct), consequence,
+				"Column %q uses collation %q in table %q and a different collation in other tables. Collations in use: %s. %s",
+				r.col.Name, r.collation, r.table.TableName, quoteJoin(distinct), capitalize(consequence),
 			),
 			Location:   &Location{Table: r.table.TableName, Column: &colName},
 			Suggestion: new(fmt.Sprintf("Pick one canonical collation for column %q across all tables", r.col.Name)),
