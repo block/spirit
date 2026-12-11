@@ -2,7 +2,7 @@ module github.com/block/spirit
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/alecthomas/kong v1.17.0
