@@ -141,6 +141,35 @@ func ProcedureGrantHasAny(grant, schemaName, procName string, privs ...string) b
 	return hasAnyPrivilege(splitPrivileges(m[1]), privs)
 }
 
+// tableGrantRegexp captures the privilege list, database name and table name
+// from a table-level grant line, e.g.
+//
+//	GRANT SELECT, REFERENCES (`id`) ON `orders`.`customers` TO `user`@`%`
+//
+// capturing "SELECT, REFERENCES (`id`)", "orders" and "customers".
+var tableGrantRegexp = regexp.MustCompile("^GRANT (.+) ON `((?:[^`]|``)+)`\\.`((?:[^`]|``)+)` TO ")
+
+// columnPrivilegeRegexp matches a column-level privilege in a table-level
+// grant line, such as "SELECT (`id`, `name`)", with the comma before it.
+var columnPrivilegeRegexp = regexp.MustCompile(`,?\s*[A-Z][A-Z ]*\s*\([^)]*\)`)
+
+// TableGrantHasAny reports whether a single SHOW GRANTS line is a table-level
+// grant on schemaName.tableName that confers ALL PRIVILEGES or any privilege
+// in privs on the whole table. A column-level privilege, such as
+// REFERENCES (`id`), does not count: it does not confer the privilege on the
+// table, and MySQL refuses a foreign key on the column it names without
+// REFERENCES on the table. A table-level grant
+// names one table and has no wildcards. The names are not compared case
+// sensitively, so a grant is never missed because the server folds names to
+// lower case (lower_case_table_names).
+func TableGrantHasAny(grant, schemaName, tableName string, privs ...string) bool {
+	m := tableGrantRegexp.FindStringSubmatch(grant)
+	if m == nil || !strings.EqualFold(unquoteDBName(m[2]), schemaName) || !strings.EqualFold(unquoteDBName(m[3]), tableName) {
+		return false
+	}
+	return hasAnyPrivilege(splitPrivileges(columnPrivilegeRegexp.ReplaceAllString(m[1], "")), privs)
+}
+
 // unquoteDBName undoes the only escaping SHOW GRANTS applies inside a
 // backquoted database name: a doubled backquote.
 func unquoteDBName(name string) string {
