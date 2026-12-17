@@ -2,7 +2,6 @@ package migration
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -66,15 +65,21 @@ func ReadResumeWindow(ctx context.Context, m *Migration) (contract.ResumeWindow,
 	return limitToCheckpointMaxAge(window, rec.CreatedAt, r.migration.CheckpointMaxAge, time.Now()), nil
 }
 
+// resumeWindowReadTimeout bounds the retention read after a checkpoint write,
+// which outlives the run's context when the run is being stopped.
+const resumeWindowReadTimeout = 10 * time.Second
+
 // recordResumeWindow stores, for Progress, the resume window of the checkpoint
 // DumpCheckpoint just wrote. The checkpoint is already written, so a failure to
 // read the window is logged and reported as an unknown window, never returned.
 func (r *Runner) recordResumeWindow(ctx context.Context, position string, positionAt time.Time) {
+	// The checkpoint is already written, so its window is read even when the
+	// run is being stopped: a stop is exactly when a caller asks for it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resumeWindowReadTimeout)
+	defer cancel()
 	window, err := change.ReadResumeWindow(ctx, r.db, position, positionAt)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			r.logger.Warn("could not read how long this migration could stay stopped and still resume from its checkpoint", "position", position, "error", err)
-		}
+		r.logger.Warn("could not read how long this migration could stay stopped and still resume from its checkpoint", "position", position, "error", err)
 		window = contract.ResumeWindow{Position: position, PositionAt: positionAt}
 	}
 	now := time.Now()

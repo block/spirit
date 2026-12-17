@@ -14,7 +14,7 @@ import (
 
 // TestReadResumeWindowAfterStop stops a migration during its copy, as an
 // operator's stop does, and reads how long it can stay stopped. Progress
-// reported the window of the last checkpoint before the stop, and
+// reports the window of the last checkpoint written before the stop, and
 // ReadResumeWindow reads the same window back from the checkpoint table
 // afterwards: open, and counted from the commit time of the change the
 // checkpoint saved.
@@ -40,9 +40,11 @@ func TestReadResumeWindowAfterStop(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return m.DumpCheckpoint(t.Context()) == nil && !m.Progress().Checkpoint.Resume.PositionAt.IsZero()
 	}, 30*time.Second, 10*time.Millisecond, "timeout waiting for a checkpoint with a commit time")
-	live := m.Progress().Checkpoint
 	cancel()
 	require.ErrorIs(t, <-errCh, context.Canceled)
+	// Read after the run returns: the periodic dumper can write a later
+	// checkpoint between the one above and the stop.
+	live := m.Progress().Checkpoint
 	require.NoError(t, m.Close())
 
 	assert.False(t, live.At.IsZero())
