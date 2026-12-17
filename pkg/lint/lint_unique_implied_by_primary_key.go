@@ -57,13 +57,17 @@ func (l *UniqueImpliedByPrimaryKeyLinter) Lint(existingTables []*statement.Creat
 }
 
 // violation reports an index whose UNIQUE constraint the PRIMARY KEY already
-// enforces. The suggested non-unique index also drops any trailing PRIMARY
-// KEY columns InnoDB appends anyway, which redundant_indexes would otherwise
-// report next.
+// enforces. The suggested non-unique index also drops the PRIMARY KEY columns
+// redundant_indexes would otherwise report next: the whole PRIMARY KEY at the
+// start, or trailing PRIMARY KEY columns InnoDB appends anyway. An index has
+// at most one of the two, because leading with the whole PRIMARY KEY leaves
+// InnoDB nothing to append.
 func (l *UniqueImpliedByPrimaryKeyLinter) violation(tableName string, index statement.Index, primaryKey statement.Index) Violation {
 	parts := indexParts(index)
 	usefulParts := parts
-	if hasRedundant, colCount := hasRedundantPKSuffix(index, primaryKey); hasRedundant {
+	if hasRedundant, colCount := hasRedundantPKPrefix(index, primaryKey); hasRedundant {
+		usefulParts = parts[colCount:]
+	} else if hasRedundant, colCount := hasRedundantPKSuffix(index, primaryKey); hasRedundant {
 		usefulParts = parts[:len(parts)-colCount]
 	}
 	usefulStr := renderIndexParts(usefulParts)
@@ -76,7 +80,8 @@ func (l *UniqueImpliedByPrimaryKeyLinter) violation(tableName string, index stat
 		quotedList(primaryKey.Columns),
 	)
 	suggestion := fmt.Sprintf(
-		"Redefine index %q as INDEX (%s), or drop it if no query needs it.",
+		"Redefine index %q as INDEX (%s), or drop it if no query needs it. "+
+			"First check that no foreign key in another table references it: MySQL refuses to drop an index a foreign key needs.",
 		index.Name,
 		usefulStr,
 	)
@@ -114,12 +119,10 @@ func isUniqueImpliedByPK(index statement.Index, primaryKey statement.Index) bool
 
 // holdsForUniqueness reports whether two rows that differ in pkPart always
 // differ in part: part indexes the same column, either whole or by a prefix
-// at least as long as pkPart's. Direction does not matter for uniqueness.
+// at least as long as pkPart's. Direction does not matter for uniqueness. A
+// functional key part has no column name, so it never holds a PK column.
 func holdsForUniqueness(part, pkPart statement.IndexColumn) bool {
 	if !strings.EqualFold(part.Name, pkPart.Name) {
-		return false
-	}
-	if part.Expression != nil || pkPart.Expression != nil {
 		return false
 	}
 	return part.Length == nil || (pkPart.Length != nil && *part.Length >= *pkPart.Length)

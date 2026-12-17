@@ -1,6 +1,7 @@
 package lint
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/block/spirit/pkg/statement"
@@ -27,36 +28,53 @@ func TestUniqueImpliedByPrimaryKey_HoldsEveryPKColumn(t *testing.T) {
 	assert.Equal(t, SeverityWarning, v.Severity)
 	assert.Equal(t, `UNIQUE index "ux" on columns ("c", "a", "b", "n") holds every PRIMARY KEY column ("a", "b", "c"). The PRIMARY KEY already makes every row unique, so this constraint can never reject a row.`, v.Message)
 	require.NotNil(t, v.Suggestion)
-	assert.Equal(t, `Redefine index "ux" as INDEX (c, a, b, n), or drop it if no query needs it.`, *v.Suggestion)
+	assert.Equal(t, `Redefine index "ux" as INDEX (c, a, b, n), or drop it if no query needs it. `+
+		`First check that no foreign key in another table references it: MySQL refuses to drop an index a foreign key needs.`, *v.Suggestion)
+	assert.Equal(t, []string{"a", "b", "c"}, v.Context["primary_key_columns"])
 }
 
-// The suggestion drops trailing PK columns InnoDB appends anyway, so the
-// non-unique index it proposes is not itself reported by redundant_indexes.
-func TestUniqueImpliedByPrimaryKey_SuggestionDropsPKSuffix(t *testing.T) {
+// MySQL column names are case-insensitive.
+func TestUniqueImpliedByPrimaryKey_ColumnNameCase(t *testing.T) {
+	violations := lintImpliedUnique(t, `CREATE TABLE t1 (A INT, B INT, x INT, PRIMARY KEY (A, B), UNIQUE KEY ux (x, a, b))`)
+	assert.Len(t, violations, 1)
+}
+
+// A functional key part holds no column, so it neither holds a PK column nor
+// stops the other parts from holding them.
+func TestUniqueImpliedByPrimaryKey_FunctionalKeyPart(t *testing.T) {
+	assert.Len(t, lintImpliedUnique(t, `CREATE TABLE t1 (a INT, b INT, PRIMARY KEY (a, b), UNIQUE KEY ux ((a + 0), a, b))`), 1)
+	assert.Empty(t, lintImpliedUnique(t, `CREATE TABLE t1 (a INT, b INT, x INT, PRIMARY KEY (a, b), UNIQUE KEY ux (x, (a + 0), b))`))
+}
+
+// The suggestion drops the PK columns redundant_indexes would report: the
+// whole PK at the start, or trailing PK columns InnoDB appends anyway. So
+// redundant_indexes reports neither the UNIQUE index nor the suggested one.
+func TestUniqueImpliedByPrimaryKey_SuggestionDropsPKColumns(t *testing.T) {
 	tests := []struct {
-		name, createTable, suggested string
+		name, columns, pk, unique, suggested string
 	}{
-		{
-			name:        "full PK at the end",
-			createTable: `CREATE TABLE t1 (a INT, b INT, x INT, PRIMARY KEY (a, b), UNIQUE KEY ux (x, a, b))`,
-			suggested:   "x",
-		},
-		{
-			name:        "PK completed out of order",
-			createTable: `CREATE TABLE t1 (a INT, b INT, x INT, PRIMARY KEY (a, b), UNIQUE KEY ux (a, x, b))`,
-			suggested:   "a, x",
-		},
-		{
-			name:        "PK columns in reverse order",
-			createTable: `CREATE TABLE t1 (a INT, b INT, PRIMARY KEY (a, b), UNIQUE KEY ux (b, a))`,
-			suggested:   "b",
-		},
+		{name: "full PK at the end", columns: "a INT, b INT, x INT", pk: "a, b", unique: "x, a, b", suggested: "x"},
+		{name: "PK completed out of order", columns: "a INT, b INT, x INT", pk: "a, b", unique: "a, x, b", suggested: "a, x"},
+		{name: "PK columns in reverse order", columns: "a INT, b INT", pk: "a, b", unique: "b, a", suggested: "b"},
+		{name: "single-column PK at the start", columns: "id INT, x INT", pk: "id", unique: "id, x", suggested: "x"},
+		{name: "composite PK at the start", columns: "a INT, b INT, x INT", pk: "a, b", unique: "a, b, x", suggested: "x"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			violations := lintImpliedUnique(t, tt.createTable)
+			table := func(index string) *statement.CreateTable {
+				ct, err := statement.ParseCreateTable(fmt.Sprintf("CREATE TABLE t1 (%s, PRIMARY KEY (%s), %s)", tt.columns, tt.pk, index))
+				require.NoError(t, err)
+				return ct
+			}
+			unique := []*statement.CreateTable{table("UNIQUE KEY ux (" + tt.unique + ")")}
+
+			violations := (&UniqueImpliedByPrimaryKeyLinter{}).Lint(unique, nil)
 			require.Len(t, violations, 1)
 			assert.Equal(t, tt.suggested, violations[0].Context["useful_columns"])
+
+			assert.Empty(t, (&RedundantIndexLinter{}).Lint(unique, nil), "redundant_indexes reports the UNIQUE index")
+			suggested := []*statement.CreateTable{table("INDEX ux (" + tt.suggested + ")")}
+			assert.Empty(t, (&RedundantIndexLinter{}).Lint(suggested, nil), "redundant_indexes reports the suggested index")
 		})
 	}
 }

@@ -71,14 +71,15 @@ func (l *RedundantIndexLinter) checkTableIndexes(table *statement.CreateTable) [
 		// against itself, and the checks below are only meaningful for
 		// secondary indexes.
 		//
-		// A UNIQUE index gets no suffix violation. Trailing PK columns that
-		// complete the PK make its constraint one the PK already enforces,
-		// which unique_implied_by_primary_key reports. Any other trailing
-		// columns are part of its uniqueness scope.
-		if primaryKey != nil && index.Type != "PRIMARY KEY" {
+		// A UNIQUE index gets neither check. One that leads with the whole PK,
+		// or whose trailing PK columns complete it, holds every PK column, so
+		// unique_implied_by_primary_key reports it, and its suggestion drops
+		// those columns. Trailing columns that do not complete the PK are part
+		// of its uniqueness scope.
+		if primaryKey != nil && isPlainSecondaryIndex(index) {
 			// Check: Redundant PK suffix
 			// The index ends with PK columns InnoDB would append anyway.
-			if hasRedundant, colCount := hasRedundantPKSuffix(index, *primaryKey); hasRedundant && index.Type != "UNIQUE" {
+			if hasRedundant, colCount := hasRedundantPKSuffix(index, *primaryKey); hasRedundant {
 				violations = append(violations, createPKSuffixViolation(
 					table.GetTableName(),
 					index,
@@ -124,6 +125,12 @@ func (l *RedundantIndexLinter) checkTableIndexes(table *statement.CreateTable) [
 	}
 
 	return violations
+}
+
+// isPlainSecondaryIndex reports whether an index is a secondary index that
+// enforces no constraint: neither the PRIMARY KEY nor a UNIQUE index.
+func isPlainSecondaryIndex(index statement.Index) bool {
+	return index.Type != "PRIMARY KEY" && index.Type != "UNIQUE"
 }
 
 // indexParts returns the structured key parts of an index. The deprecated

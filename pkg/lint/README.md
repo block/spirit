@@ -812,7 +812,7 @@ Detects TIMESTAMP columns, which have problematic behavior in MySQL (automatic i
 
 Detects duplicate indexes, indexes covered by another index's prefix, and redundant primary key prefixes or suffixes in secondary indexes. It evaluates the schema after changes, so adding a redundant index warns and removing one clears the warning.
 
-A UNIQUE index never gets a primary key suffix warning. If its trailing primary key columns complete the primary key, `unique_implied_by_primary_key` reports it instead. Otherwise they are part of what must be unique.
+A UNIQUE index never gets a primary key prefix or suffix warning. If it leads with the whole primary key, or its trailing primary key columns complete it, `unique_implied_by_primary_key` reports it instead. Otherwise the trailing columns are part of what must be unique.
 
 ### unique_implied_by_primary_key
 
@@ -823,6 +823,8 @@ A UNIQUE index never gets a primary key suffix warning. If its trailing primary 
 Detects a UNIQUE index that holds every primary key column. The primary key already makes every row unique, so the UNIQUE constraint can never reject a row, and the index is at most a secondary index. This is about meaning, not performance: with the change buffer off (the default since MySQL 8.4), a UNIQUE and a non-unique secondary index cost the same to maintain. Such indexes are often left behind by refactors that widen the primary key.
 
 A part holds a primary key column when it indexes the whole column, or a prefix at least as long as the primary key's. Direction does not matter. An index with the same key parts as the primary key is reported by `redundant_indexes` as a duplicate.
+
+The suggested non-unique index drops the primary key columns `redundant_indexes` would report next: the whole primary key at the start, or trailing primary key columns InnoDB appends anyway. The linter sees one table, so it cannot tell whether a foreign key in another table references the index. MySQL refuses to drop an index a foreign key needs, so check other tables first.
 
 ```sql
 -- ⚠️ Warning: PRIMARY KEY (a, b, c) already makes (c, a, b, n) unique
