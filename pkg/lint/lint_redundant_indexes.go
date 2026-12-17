@@ -384,7 +384,14 @@ func hasRedundantPKPrefix(index statement.Index, primaryKey statement.Index) (bo
 // InnoDB appends each PK column with its prefix length and direction. A PK
 // with a prefix or descending part is not checked: with PK (id DESC), INDEX
 // (x) stores (x, id DESC), so INDEX (x, id) is not the same index.
+//
+// FULLTEXT and SPATIAL indexes are not checked either. InnoDB does not append
+// the PK to their key, and their column list is what they answer: MATCH
+// (title, code) needs an index on exactly those columns.
 func hasRedundantPKSuffix(index statement.Index, primaryKey statement.Index) (bool, int) {
+	if index.Type == "FULLTEXT" || index.Type == "SPATIAL" {
+		return false, 0
+	}
 	if slices.ContainsFunc(indexParts(primaryKey), isPrefixOrDescending) {
 		return false, 0
 	}
