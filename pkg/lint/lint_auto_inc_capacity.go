@@ -105,7 +105,7 @@ func (l *AutoIncCapacityLinter) Lint(existingTables []*statement.CreateTable, ch
 						Table:  ct.TableName,
 						Column: &col.Name,
 					},
-					Message:  fmt.Sprintf("unsupported column type %q (%d) for an auto-increment column; capacity cannot be checked", col.Type, col.Raw.Tp.GetType()),
+					Message:  fmt.Sprintf("unsupported column type %q (%d) for an auto-increment column, so its capacity cannot be checked", col.Type, col.Raw.Tp.GetType()),
 					Severity: SeverityWarning,
 				})
 
