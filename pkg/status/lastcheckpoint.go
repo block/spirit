@@ -3,6 +3,8 @@ package status
 import (
 	"sync/atomic"
 	"time"
+
+	"github.com/block/spirit/pkg/contract"
 )
 
 // LastCheckpoint records what the last successful checkpoint write saved, so a
@@ -26,8 +28,9 @@ import (
 //
 // Contains sync/atomic values, so it must not be copied after first use.
 type LastCheckpoint struct {
-	nanos    atomic.Int64
-	position atomic.Pointer[string]
+	nanos        atomic.Int64
+	position     atomic.Pointer[string]
+	resumeWindow atomic.Pointer[contract.ResumeWindow]
 }
 
 // Record marks a checkpoint as having just been persisted at position, which is
@@ -38,6 +41,22 @@ func (c *LastCheckpoint) Record(position string) {
 	// Stored last so a reader that sees a fresh age never pairs it with the
 	// position from an older checkpoint.
 	c.nanos.Store(time.Now().UnixNano())
+}
+
+// RecordResumeWindow stores how long a run stopped after the last checkpoint
+// could wait and still resume from it. Runners that do not call it report an
+// unknown window.
+func (c *LastCheckpoint) RecordResumeWindow(window contract.ResumeWindow) {
+	c.resumeWindow.Store(&window)
+}
+
+// ResumeWindow returns what RecordResumeWindow last stored, or an unknown
+// window.
+func (c *LastCheckpoint) ResumeWindow() contract.ResumeWindow {
+	if w := c.resumeWindow.Load(); w != nil {
+		return *w
+	}
+	return contract.ResumeWindow{}
 }
 
 // At returns when the last checkpoint was written, or the zero time if none has

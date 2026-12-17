@@ -121,6 +121,12 @@ type Runner struct {
 	// callers as Progress().Resume, which they poll from their own goroutine
 	// while setup is still writing it.
 	usedResumeFromCheckpoint atomic.Bool
+	// resumedPosition and resumedPositionAt are the position and commit time
+	// of the checkpoint this run resumed from. The feed does not know the
+	// commit time of the position it resumed at until it applies a change, so
+	// DumpCheckpoint carries this one forward while the position is unchanged.
+	resumedPosition   string
+	resumedPositionAt time.Time
 
 	// Attached logger
 	logger *slog.Logger
@@ -863,7 +869,7 @@ func (r *Runner) checkpointTableName() string {
 	if len(r.changes) > 1 {
 		return checkpointTableName
 	}
-	return utils.CheckpointTableName(r.changes[0].table.TableName)
+	return utils.CheckpointTableName(r.changes[0].stmt.Table)
 }
 
 // checkpointTbl returns a handle to this migration's checkpoint table (shared
@@ -1671,6 +1677,8 @@ func (r *Runner) resumeFromCheckpoint(ctx context.Context) error {
 	// baseline left over from an abandoned resume would underflow the
 	// unsigned subtraction in runtime.RecordCopyCompleted.
 	r.copyRowsAtResume = r.copyChunker.RowsCopied()
+	r.resumedPosition = rec.Position
+	r.resumedPositionAt = rec.PositionAt
 	r.usedResumeFromCheckpoint.Store(true)
 	return nil
 }
@@ -1831,8 +1839,14 @@ func (r *Runner) DumpCheckpoint(ctx context.Context) error {
 	if r.replClient == nil || copyChunker == nil {
 		return status.ErrWatermarkNotReady
 	}
-	// Retrieve the safe-flushed position first.
+	// Retrieve the safe-flushed position first. Its commit time is read
+	// before it: both only advance, so the time is never later than the
+	// position's own, and a resume deadline counted from it is never late.
+	positionAt := r.replClient.FeedStats().FlushedEventAt
 	binlogPosition := r.replClient.Position()
+	if positionAt.IsZero() && binlogPosition == r.resumedPosition {
+		positionAt = r.resumedPositionAt
+	}
 	copierWatermark, err := copyChunker.GetLowWatermark()
 	if err != nil {
 		return status.ErrWatermarkNotReady // it might not be ready, we can try again.
@@ -1869,6 +1883,7 @@ func (r *Runner) DumpCheckpoint(ctx context.Context) error {
 		CopierWatermark:   copierWatermark,
 		ChecksumWatermark: checksumWatermark,
 		Position:          binlogPosition,
+		PositionAt:        positionAt,
 		Statement:         r.migration.Statement,
 		OriginalTableName: originalTableName,
 	}); err != nil {
@@ -1878,6 +1893,7 @@ func (r *Runner) DumpCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", status.ErrCouldNotWriteCheckpoint, err)
 	}
 	r.lastCheckpoint.Record(binlogPosition)
+	r.recordResumeWindow(ctx, binlogPosition, positionAt)
 	return nil
 }
 
