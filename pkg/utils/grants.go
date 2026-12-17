@@ -149,25 +149,76 @@ func ProcedureGrantHasAny(grant, schemaName, procName string, privs ...string) b
 // capturing "SELECT, REFERENCES (`id`)", "orders" and "customers".
 var tableGrantRegexp = regexp.MustCompile("^GRANT (.+) ON `((?:[^`]|``)+)`\\.`((?:[^`]|``)+)` TO ")
 
-// columnPrivilegeRegexp matches a column-level privilege in a table-level
-// grant line, such as "SELECT (`id`, `name`)", with the comma before it.
-var columnPrivilegeRegexp = regexp.MustCompile(`,?\s*[A-Z][A-Z ]*\s*\([^)]*\)`)
-
 // TableGrantHasAny reports whether a single SHOW GRANTS line is a table-level
 // grant on schemaName.tableName that confers ALL PRIVILEGES or any privilege
 // in privs on the whole table. A column-level privilege, such as
 // REFERENCES (`id`), does not count: it does not confer the privilege on the
 // table, and MySQL refuses a foreign key on the column it names without
-// REFERENCES on the table. A table-level grant
-// names one table and has no wildcards. The names are not compared case
-// sensitively, so a grant is never missed because the server folds names to
-// lower case (lower_case_table_names).
-func TableGrantHasAny(grant, schemaName, tableName string, privs ...string) bool {
+// REFERENCES on the table. A table-level grant names one table and has no
+// wildcards. foldCase compares the names ignoring case, as the server does
+// when lower_case_table_names is not 0 (see TableNamesEqual).
+func TableGrantHasAny(grant, schemaName, tableName string, foldCase bool, privs ...string) bool {
 	m := tableGrantRegexp.FindStringSubmatch(grant)
-	if m == nil || !strings.EqualFold(unquoteDBName(m[2]), schemaName) || !strings.EqualFold(unquoteDBName(m[3]), tableName) {
+	if m == nil || !TableNamesEqual(unquoteDBName(m[2]), schemaName, foldCase) || !TableNamesEqual(unquoteDBName(m[3]), tableName, foldCase) {
 		return false
 	}
-	return hasAnyPrivilege(splitPrivileges(columnPrivilegeRegexp.ReplaceAllString(m[1], "")), privs)
+	return hasAnyPrivilege(splitPrivileges(withoutColumnPrivileges(m[1])), privs)
+}
+
+// TableNamesEqual compares two database or table names the way the server
+// does: exactly when lower_case_table_names is 0, and ignoring case when it is
+// 1 or 2 (foldCase).
+func TableNamesEqual(a, b string, foldCase bool) bool {
+	if foldCase {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// withoutColumnPrivileges removes the column-level privileges from a
+// table-level grant's privilege list, such as "SELECT (`id`, `name`)" in
+// "SELECT (`id`, `name`), REFERENCES", leaving "REFERENCES". SHOW GRANTS
+// backquotes every column name and doubles a backquote inside one, so a
+// parenthesis or comma inside a backquoted name is part of the name and never
+// ends the column list.
+func withoutColumnPrivileges(privs string) string {
+	var kept []string
+	var current strings.Builder
+	columnLevel := false
+	depth := 0
+	quoted := false
+	endPrivilege := func() {
+		if !columnLevel {
+			kept = append(kept, current.String())
+		}
+		current.Reset()
+		columnLevel = false
+	}
+	for i := 0; i < len(privs); i++ {
+		c := privs[i]
+		switch {
+		case quoted:
+			if c == '`' && i+1 < len(privs) && privs[i+1] == '`' {
+				i++
+			} else if c == '`' {
+				quoted = false
+			}
+		case c == '`':
+			quoted = true
+		case c == '(':
+			depth++
+			columnLevel = true
+		case c == ')':
+			depth--
+		case depth > 0:
+		case c == ',':
+			endPrivilege()
+		default:
+			current.WriteByte(c)
+		}
+	}
+	endPrivilege()
+	return strings.Join(kept, ",")
 }
 
 // unquoteDBName undoes the only escaping SHOW GRANTS applies inside a

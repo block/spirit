@@ -26,7 +26,9 @@ func TestReferencesPrivilege(t *testing.T) {
 	config.User = "root" // needs grant privilege
 	rootDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
 	require.NoError(t, err)
-	defer utils.CloseAndLog(rootDB)
+	// Closed by a cleanup registered before the one that drops the test's
+	// tables and user, so the drops run while the connection is still open.
+	t.Cleanup(func() { utils.CloseAndLog(rootDB) })
 
 	const user = "testrefsprivuser"
 	for _, stmt := range []string{
@@ -42,7 +44,8 @@ func TestReferencesPrivilege(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, stmt := range []string{"DROP TABLE IF EXISTS refpriv_child", "DROP TABLE IF EXISTS refpriv_parent", "DROP USER IF EXISTS " + user} {
-			_, _ = rootDB.ExecContext(context.Background(), stmt)
+			_, err := rootDB.ExecContext(context.Background(), stmt)
+			assert.NoError(t, err, stmt)
 		}
 	})
 
@@ -67,6 +70,26 @@ func TestReferencesPrivilege(t *testing.T) {
 	_, err = userDB.ExecContext(t.Context(), createChild)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Error 1142", "MySQL refuses the statement the check refuses")
+
+	// A column's inline REFERENCES creates a foreign key from MySQL 9.0, so it
+	// needs the privilege there. Earlier versions ignore it, and so does the
+	// check.
+	const createInline = "CREATE TABLE refpriv_child (id BIGINT NOT NULL PRIMARY KEY, parent_id BIGINT NOT NULL REFERENCES refpriv_parent (id))"
+	var version string
+	require.NoError(t, rootDB.QueryRowContext(t.Context(), "SELECT VERSION()").Scan(&version))
+	inlineEnforced := utils.CompareMySQLVersions(version, inlineForeignKeyVersion) >= 0
+	reason, refused, err = PrivilegeRefusal(t.Context(), userDB, "test", createInline, nil)
+	require.NoError(t, err)
+	assert.Equal(t, inlineEnforced, refused, reason)
+	_, err = userDB.ExecContext(t.Context(), createInline)
+	if inlineEnforced {
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Error 1142", "MySQL refuses the statement the check refuses")
+	} else {
+		require.NoError(t, err, "MySQL accepts the statement the check accepts")
+		_, err = rootDB.ExecContext(t.Context(), "DROP TABLE refpriv_child")
+		require.NoError(t, err)
+	}
 
 	grants := []struct {
 		grant   string
@@ -122,11 +145,21 @@ func TestReferencesPrivilegeIgnoresStatementsWithoutForeignKeys(t *testing.T) {
 	}
 }
 
-func TestForeignKeyParents(t *testing.T) {
+func TestParentTables(t *testing.T) {
 	ct, err := statement.ParseCreateTable("CREATE TABLE child (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, c BIGINT, d BIGINT, " +
+		"e BIGINT REFERENCES inline_parent (id), " +
 		"FOREIGN KEY (a) REFERENCES parent (id), FOREIGN KEY (b) REFERENCES other.parent (id), " +
-		"FOREIGN KEY (c) REFERENCES parent (id), FOREIGN KEY (d) REFERENCES child (id))")
+		"FOREIGN KEY (c) REFERENCES Parent (id), FOREIGN KEY (d) REFERENCES Child (id))")
 	require.NoError(t, err)
+	constraints := constraintReferences(ct.Constraints)
+	assert.Equal(t, []tableRef{{table: "inline_parent"}}, inlineReferences(ct.Columns))
+
+	// Names compared ignoring case (lower_case_table_names 1 or 2): Parent is
+	// parent, and Child is the table being created.
 	assert.Equal(t, []tableRef{{schema: "app", table: "parent"}, {schema: "other", table: "parent"}},
-		foreignKeyParents(ct.Constraints, "app", "child"))
+		parentTables(constraints, "app", "child", true))
+	// Names compared exactly (lower_case_table_names 0): Parent and Child are
+	// other tables.
+	assert.Equal(t, []tableRef{{schema: "app", table: "Child"}, {schema: "app", table: "Parent"}, {schema: "app", table: "parent"}, {schema: "other", table: "parent"}},
+		parentTables(constraints, "app", "child", false))
 }

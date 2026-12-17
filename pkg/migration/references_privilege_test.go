@@ -10,6 +10,7 @@ import (
 	"github.com/block/spirit/pkg/check"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/block/spirit/pkg/utils"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,7 +23,9 @@ func TestCreateTableWithoutReferencesPrivilegeIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	rootDB, err := sql.Open("block-mysql", fmt.Sprintf("root:%s@tcp(%s)/%s", cfg.Passwd, cfg.Addr, cfg.DBName))
 	require.NoError(t, err)
-	defer utils.CloseAndLog(rootDB)
+	// Closed by a cleanup registered before the one that drops the test's
+	// tables and user, so the drops run while the connection is still open.
+	t.Cleanup(func() { utils.CloseAndLog(rootDB) })
 
 	const user = "testmigrefsuser"
 	for _, stmt := range []string{
@@ -39,7 +42,8 @@ func TestCreateTableWithoutReferencesPrivilegeIsRefused(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, stmt := range []string{"DROP TABLE IF EXISTS refmig_child", "DROP TABLE IF EXISTS refmig_parent", "DROP USER IF EXISTS " + user} {
-			_, _ = rootDB.ExecContext(context.Background(), stmt)
+			_, err := rootDB.ExecContext(context.Background(), stmt)
+			assert.NoError(t, err, stmt)
 		}
 	})
 
