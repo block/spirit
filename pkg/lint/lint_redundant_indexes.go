@@ -380,7 +380,14 @@ func hasRedundantPKPrefix(index statement.Index, primaryKey statement.Index) (bo
 // B-tree: both store (tenant_id, created_at, id). Spelling out the trailing
 // columns costs no space; it only makes the definition say more than the
 // index does.
+//
+// InnoDB appends each PK column with its prefix length and direction. A PK
+// with a prefix or descending part is not checked: with PK (id DESC), INDEX
+// (x) stores (x, id DESC), so INDEX (x, id) is not the same index.
 func hasRedundantPKSuffix(index statement.Index, primaryKey statement.Index) (bool, int) {
+	if slices.ContainsFunc(indexParts(primaryKey), isPrefixOrDescending) {
+		return false, 0
+	}
 	parts := indexParts(index)
 	for n := min(len(primaryKey.Columns), len(parts)-1); n > 0; n-- {
 		kept, suffix := parts[:len(parts)-n], parts[len(parts)-n:]
@@ -389,6 +396,12 @@ func hasRedundantPKSuffix(index statement.Index, primaryKey statement.Index) (bo
 		}
 	}
 	return false, 0
+}
+
+// isPrefixOrDescending reports whether a key part indexes only a prefix of
+// its column or sorts it descending.
+func isPrefixOrDescending(p statement.IndexColumn) bool {
+	return p.Length != nil || p.Desc
 }
 
 // isRedundantPKSuffix reports whether suffix starts the PK columns InnoDB

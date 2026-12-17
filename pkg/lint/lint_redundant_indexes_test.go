@@ -507,6 +507,22 @@ func TestRedundantIndexLinter_PKSuffixUnderCompositePK(t *testing.T) {
 			expectViolated: false,
 			violatedIndex:  "idx",
 		},
+		{
+			// InnoDB appends only code(8), so INDEX (tenant_id, created_at)
+			// does not hold the whole code column the way this index does.
+			name:           "index (tenant_id, created_at, code) NOT flagged when PK is (tenant_id, code(8))",
+			createTable:    `CREATE TABLE t1 (tenant_id INT, code VARCHAR(64), created_at DATETIME, PRIMARY KEY (tenant_id, code(8)), INDEX idx (tenant_id, created_at, code))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
+		{
+			// InnoDB appends id DESC, so INDEX (tenant_id, created_at) orders
+			// rows differently from this index.
+			name:           "index (tenant_id, created_at, id) NOT flagged when PK is (tenant_id, id DESC)",
+			createTable:    `CREATE TABLE t1 (tenant_id INT, id INT, created_at DATETIME, PRIMARY KEY (tenant_id, id DESC), INDEX idx (tenant_id, created_at, id))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
 	}
 
 	for _, tt := range tests {
