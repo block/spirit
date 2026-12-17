@@ -1223,9 +1223,9 @@ func indexViolated(violations []Violation, indexName string) (bool, string) {
 // prefix of the PRIMARY KEY was flagged with a redundant-PK-suffix warning. The
 // suggested rewrite would have dropped real uniqueness columns from the index.
 //
-// A FULL-PK suffix on a UNIQUE index remains flagged (uniqueness is already
-// guaranteed by the PK, so the spelled-out suffix is vacuous), and non-unique
-// indexes with a partial-PK suffix are still flagged.
+// A UNIQUE index whose suffix completes the PK is left to
+// unique_implied_by_primary_key, and non-unique indexes with a partial-PK
+// suffix are still flagged.
 func TestRedundantIndexLinter_UniquePartialPKSuffix(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -1246,30 +1246,17 @@ func TestRedundantIndexLinter_UniquePartialPKSuffix(t *testing.T) {
 			expectViolated: false,
 		},
 		{
-			// UNIQUE (x, a, b) ends with the FULL PK (a, b). Uniqueness over
-			// (x, a, b) is already guaranteed because (a, b) alone is unique, so
-			// spelling out the PK suffix is vacuous and is still flagged.
-			name: "UNIQUE with full-PK suffix still flagged",
+			// UNIQUE (x, a, b) ends with the full PK (a, b), so the PK already
+			// makes it unique. unique_implied_by_primary_key reports that, and
+			// its suggestion drops the suffix, so this linter does not.
+			name: "UNIQUE with full-PK suffix left to unique_implied_by_primary_key",
 			createTable: `CREATE TABLE t1 (
 				a INT, b INT, x INT,
 				PRIMARY KEY (a, b),
 				UNIQUE KEY ux (x, a, b)
 			)`,
 			index:          "ux",
-			expectViolated: true,
-		},
-		{
-			// UNIQUE (a, x, b) holds every PK column, so the PK already makes
-			// it unique: the trailing b is vacuous even though it is not the
-			// whole PK.
-			name: "UNIQUE completing the PK out of order still flagged",
-			createTable: `CREATE TABLE t1 (
-				a INT, b INT, x INT,
-				PRIMARY KEY (a, b),
-				UNIQUE KEY ux (a, x, b)
-			)`,
-			index:          "ux",
-			expectViolated: true,
+			expectViolated: false,
 		},
 		{
 			// UNIQUE (x, a) is not implied by PK (a, b), even though the index
