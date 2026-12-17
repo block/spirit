@@ -425,6 +425,10 @@ ALTER TABLE users ALTER INDEX idx_email INVISIBLE, DROP INDEX idx_old;
 
 Requires indexes to be made invisible before dropping them as a safety measure. This ensures the index isn't needed before permanently removing it.
 
+A drop that another index covers is reported as Info instead, with the reason it is safe. An index covers the dropped one when the table keeps it visible, or the same ALTER TABLE adds it visible, and its columns with the primary key appended start with the dropped index's columns with the primary key appended. That is the order InnoDB keeps secondary index entries in, so every query that uses the dropped index can use the covering one. This includes rebuilding an index under the same name on the same columns, or on its columns followed by the primary key. A unique index is covered only by a unique index on the same columns, because making an index invisible keeps its constraint in force. When an index serves a unique index's queries but not its uniqueness, the violation keeps the configured severity and says the table will accept duplicate values. No coverage is claimed when the table has no primary key, the ALTER TABLE changes the primary key, the changes hold more than one ALTER TABLE for the table, or the existing table definition is not available.
+
+When an ALTER TABLE drops an index and adds a narrower one under the same name, the violation names the columns the index loses. The index cannot be made invisible first in that case, because the new index has the same name, so the suggestion is to add the new index under another name.
+
 **Configuration Options:**
 
 - `raiseError` (string): Set to `"false"` to demote violations to warnings instead of errors. Default: `"true"`.
@@ -438,6 +442,10 @@ ALTER TABLE users DROP INDEX idx_email;
 -- ✅ Correct
 ALTER TABLE users ALTER INDEX idx_email INVISIBLE;
 -- Wait and monitor performance
+ALTER TABLE users DROP INDEX idx_email;
+
+-- ℹ️ Info: idx_email_id covers idx_email, so no invisible step is needed
+-- (users has PRIMARY KEY (id) and keeps INDEX idx_email_id (email, id))
 ALTER TABLE users DROP INDEX idx_email;
 ```
 
