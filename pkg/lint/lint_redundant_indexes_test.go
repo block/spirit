@@ -423,6 +423,73 @@ type pkSuffixCase struct {
 	redundantColCount int
 }
 
+// TestRedundantIndexLinter_PKSuffixHeldColumns checks which key parts hold a
+// PK column, and so stop InnoDB from appending it: a whole column does, in
+// either direction and letter case; a prefix of it does not.
+func TestRedundantIndexLinter_PKSuffixHeldColumns(t *testing.T) {
+	tests := []pkSuffixCase{
+		{
+			// a(5) does not hold a, so InnoDB appends a and b: INDEX (a(5), x)
+			// stores (a(5), x, a, b), the same key as INDEX (a(5), x, a).
+			name:              "prefix part before the suffix does not hold its PK column",
+			createTable:       `CREATE TABLE t1 (a VARCHAR(20), b INT, x INT, PRIMARY KEY (a, b), INDEX idx (a(5), x, a))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			// a DESC holds a, so InnoDB appends only b.
+			name:              "descending part before the suffix holds its PK column",
+			createTable:       `CREATE TABLE t1 (a INT, b INT, x INT, PRIMARY KEY (a, b), INDEX idx (a DESC, x, b))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			// a(5) is not the whole column InnoDB appends: the index stores
+			// (c, a(5), a, b).
+			name:           "prefix part in the suffix is not the appended PK column",
+			createTable:    `CREATE TABLE t1 (a VARCHAR(20), b INT, c INT, PRIMARY KEY (a, b), INDEX idx (c, a(5)))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
+		{
+			name:              "column names compare case-insensitively",
+			createTable:       `CREATE TABLE t1 (a INT, b INT, x INT, PRIMARY KEY (a, b), INDEX idx (A, x, B))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requirePKSuffix(t, tt)
+		})
+	}
+}
+
+// A FULLTEXT index does not get the PK appended, and its column list is what
+// MATCH ... AGAINST needs, so a PK column in it is never redundant.
+func TestRedundantIndexLinter_PKSuffixIgnoresFulltext(t *testing.T) {
+	tests := []pkSuffixCase{
+		{
+			name:          "full PK at the end",
+			createTable:   `CREATE TABLE t1 (code VARCHAR(20) NOT NULL, title VARCHAR(100), PRIMARY KEY (code), FULLTEXT KEY ft (title, code))`,
+			violatedIndex: "ft",
+		},
+		{
+			name:          "PK column after a held PK column",
+			createTable:   `CREATE TABLE t1 (a VARCHAR(20) NOT NULL, b VARCHAR(20) NOT NULL, c VARCHAR(20) NOT NULL, title VARCHAR(100), PRIMARY KEY (a, b, c), FULLTEXT KEY ft (a, title, b))`,
+			violatedIndex: "ft",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requirePKSuffix(t, tt)
+		})
+	}
+}
+
 // requirePKSuffix lints tc.createTable and requires that tc.violatedIndex has
 // a redundant PRIMARY KEY suffix of tc.redundantColCount columns, or, when
 // tc.expectViolated is false, that it has no suffix violation.
