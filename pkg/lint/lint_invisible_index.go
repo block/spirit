@@ -6,6 +6,7 @@ import (
 
 	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/statement"
+	"github.com/block/spirit/pkg/utils"
 )
 
 func init() {
@@ -63,6 +64,7 @@ func (l *InvisibleIndexBeforeDropLinter) Lint(existingTables []*statement.Create
 	}
 
 	var violations []Violation
+	altersPerTable := alterStatementsPerTable(changes)
 
 	for _, stmt := range changes {
 		// Only check ALTER TABLE statements
@@ -90,11 +92,13 @@ func (l *InvisibleIndexBeforeDropLinter) Lint(existingTables []*statement.Create
 			// match with EqualFold — otherwise a DROP INDEX whose letter-case
 			// differs from the CREATE TABLE definition would falsely flag an
 			// index that is already invisible.
+			var existing *statement.CreateTable
 			madeInvisible := false
 			for _, ct := range existingTables {
 				if !strings.EqualFold(ct.GetTableName(), tableName) {
 					continue
 				}
+				existing = ct
 				for _, idx := range ct.GetIndexes() {
 					if strings.EqualFold(idx.Name, indexName) && idx.Invisible != nil && *idx.Invisible {
 						madeInvisible = true
@@ -102,22 +106,130 @@ func (l *InvisibleIndexBeforeDropLinter) Lint(existingTables []*statement.Create
 					}
 				}
 			}
+			if madeInvisible {
+				continue
+			}
 
-			if !madeInvisible {
-				suggestion := fmt.Sprintf("First make the index invisible: ALTER TABLE %s ALTER INDEX %s INVISIBLE", tableName, indexName)
+			location := &Location{Table: tableName, Index: &indexName}
+			// Each ALTER TABLE is read against the table as it is before any
+			// statement runs. With two ALTERs on one table, each could claim an
+			// index the other drops, so no replacement is claimed.
+			replacement, known := indexReplacement{}, false
+			if altersPerTable[strings.ToLower(tableName)] == 1 {
+				replacement, known = replacementFor(existing, alterStmt, indexName)
+			}
+			if known && replacement.covering != nil {
 				violations = append(violations, Violation{
 					Linter:   l,
-					Severity: severity,
-					Message:  fmt.Sprintf("Index %q should be made invisible before dropping to ensure it's not needed", indexName),
-					Location: &Location{
-						Table: tableName,
-						Index: &indexName,
-					},
+					Severity: SeverityInfo,
+					Message:  coveredDropMessage(indexName, replacement),
+					Location: location,
+				})
+				continue
+			}
+			if known && replacement.coveringWithoutUnique != nil {
+				suggestion := fmt.Sprintf("Keep a unique index on %s unless the table now allows duplicate values", keyPartsPhrase(replacement.dropped.parts))
+				violations = append(violations, Violation{
+					Linter:     l,
+					Severity:   severity,
+					Message:    lostUniquenessMessage(indexName, replacement),
+					Location:   location,
 					Suggestion: &suggestion,
 				})
+				continue
 			}
+			if known && replacement.rebuilt != nil {
+				suggestion := fmt.Sprintf("Add the new index under another name, make %s invisible, and drop it once no query needs it", indexName)
+				violations = append(violations, Violation{
+					Linter:     l,
+					Severity:   severity,
+					Message:    narrowedRebuildMessage(indexName, replacement),
+					Location:   location,
+					Suggestion: &suggestion,
+				})
+				continue
+			}
+
+			suggestion := fmt.Sprintf("First make the index invisible: ALTER TABLE %s ALTER INDEX %s INVISIBLE", tableName, indexName)
+			violations = append(violations, Violation{
+				Linter:     l,
+				Severity:   severity,
+				Message:    fmt.Sprintf("Index %q should be made invisible before dropping to ensure it's not needed", indexName),
+				Location:   location,
+				Suggestion: &suggestion,
+			})
 		}
 	}
 
 	return violations
+}
+
+// alterStatementsPerTable counts the ALTER TABLE statements in changes for
+// each table, keyed by lower-case table name.
+func alterStatementsPerTable(changes []*statement.AbstractStatement) map[string]int {
+	counts := map[string]int{}
+	for _, stmt := range changes {
+		if stmt.IsAlterTable() {
+			counts[strings.ToLower(stmt.Table)]++
+		}
+	}
+	return counts
+}
+
+// coveredDropMessage explains why dropping an index that another index covers
+// needs no invisible step: every query that uses it can use the other index.
+func coveredDropMessage(indexName string, r indexReplacement) string {
+	covering := r.covering
+	same := indexColumnsEqual(covering.parts, r.dropped.parts)
+	if covering.added && strings.EqualFold(covering.name, indexName) {
+		if same {
+			return fmt.Sprintf("Index %q is rebuilt on the same %s, so queries that use it now can still use it. It does not need to be made invisible first.",
+				indexName, keyPartsPhrase(covering.parts))
+		}
+		return fmt.Sprintf("Index %q is rebuilt as an index on %s, which starts with its current %s followed by the primary key, the order it already keeps rows in. Queries that use it now can still use it, so it does not need to be made invisible first.",
+			indexName, keyPartsPhrase(covering.parts), keyPartsPhrase(r.dropped.parts))
+	}
+	if same {
+		return fmt.Sprintf("Index %q has the same %s as %s, so queries that use it now can use that index. It does not need to be made invisible first.",
+			indexName, keyPartsPhrase(r.dropped.parts), describeIndex(covering, false))
+	}
+	return fmt.Sprintf("Index %q is covered by %s. That index starts with %q's %s followed by the primary key, the order %q already keeps rows in, so queries that use it now can use that index. It does not need to be made invisible first.",
+		indexName, describeIndex(covering, true), indexName, keyPartsPhrase(r.dropped.parts), indexName)
+}
+
+// lostUniquenessMessage says that a unique index is replaced by one that
+// serves its queries but not its constraint.
+func lostUniquenessMessage(indexName string, r indexReplacement) string {
+	return fmt.Sprintf("Index %q enforces unique values of %s, and no index left after this ALTER TABLE enforces that, so the table will accept duplicate values once it is dropped. Queries that use it now can use %s.",
+		indexName, keyPartsPhrase(r.dropped.parts), describeIndex(r.coveringWithoutUnique, true))
+}
+
+// describeIndex names an index for a message: by name, with where it comes
+// from, or, for an index the ALTER TABLE adds without a name, by its key
+// parts. withParts adds the key parts of a named index too.
+func describeIndex(idx *secondaryIndex, withParts bool) string {
+	if idx.name == "" {
+		return "the index this ALTER TABLE adds on " + keyPartsPhrase(idx.parts)
+	}
+	described := fmt.Sprintf("index %q", idx.name)
+	if withParts {
+		described += " on " + keyPartsPhrase(idx.parts)
+	}
+	if idx.added {
+		return described + ", which this ALTER TABLE adds"
+	}
+	return described + ", which the table keeps"
+}
+
+// narrowedRebuildMessage says what changes when an ALTER TABLE drops an index
+// and adds one under the same name that does not cover it. Making the old
+// index invisible first is not possible here, because both have the same name.
+func narrowedRebuildMessage(indexName string, r indexReplacement) string {
+	if missing := missingColumns(r.dropped.parts, r.rebuilt.parts); len(missing) > 0 {
+		columns := utils.JoinWithAnd(missing)
+		return fmt.Sprintf("Index %q is rebuilt as an index on %s without %s, so queries that use it to filter or sort on %s will read more rows.",
+			indexName, keyPartsPhrase(r.rebuilt.parts), columns, columns)
+	}
+	return fmt.Sprintf("Index %q is rebuilt as an index on %s instead of %s, which changes the order it keeps rows in, so queries that rely on its current order will have to sort.",
+		indexName, keyPartsPhrase(r.rebuilt.parts), keyPartsPhrase(r.dropped.parts))
 }
