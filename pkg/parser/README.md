@@ -112,6 +112,24 @@ if err != nil {
 alter := stmts[0].(*ast.AlterTableStmt)
 ```
 
+## Normalizing statements
+
+The [`normalize`](normalize/) package replaces the literals of a DML
+statement with `?` markers in one AST walk, and returns both a template
+that is safe to log (literals removed, comments dropped) and the extracted
+values, typed and in template order, for a planner that caches plans by
+template. It returns an error rather than a template it cannot vouch for:
+a parse error carries no input text, and statements other than SELECT,
+set operations, INSERT/REPLACE, UPDATE, DELETE and CALL are refused. The
+positions that stay literal (ORDER BY ordinals, CAST lengths, frame
+bounds, ...) follow Vitess's normalizer and are listed on `normalize.Stmt`.
+
+```go
+n, err := normalize.SQL(parser.New(), "SELECT pad FROM sbtest1 WHERE id IN (1, 2)")
+// n.Template: SELECT `pad` FROM `sbtest1` WHERE `id` IN (?)
+// n.Binds:    [{Kind: BindList, List: [{BindInt 1} {BindInt 2}]}]
+```
+
 ## Regenerating the parser
 
 `parser.go` and `hintparser.go` are generated from `parser.y` and
