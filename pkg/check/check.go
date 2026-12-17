@@ -129,6 +129,15 @@ const (
 	// a failure by running the statement some other way, but must not report
 	// it as a promise that Spirit fails the statement.
 	PhaseTable Phase = 1 << 8
+	// PhasePrivileges marks checks of the privileges a statement needs beyond
+	// the ones the privileges check requires of every run, such as REFERENCES
+	// on the table a new foreign key references. MySQL checks a privilege
+	// however the statement runs, so a failure here is certain on every path,
+	// native DDL included. Callers run them via PrivilegeRefusal, which
+	// supplies one connection, its schema and the statement; a check tagged
+	// with this phase must tolerate every other Resources field being unset.
+	// The migration runner runs this phase before it runs any statement.
+	PhasePrivileges Phase = 1 << 9
 )
 
 // Endpoint is one MySQL server a run reads from or writes to, at one schema.

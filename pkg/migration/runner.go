@@ -437,6 +437,13 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 		return fmt.Errorf("failed to connect to main database (DSN: %s): %w", dbconn.RedactDSN(r.dsn()), err)
 	}
 
+	// A statement the user lacks a privilege for is refused before any
+	// statement runs, whichever way it would run: MySQL checks the privilege
+	// on every path, so a run of several statements would otherwise stop
+	// part-way, at the first one it refuses.
+	if err := r.runChecks(ctx, check.PhasePrivileges); err != nil {
+		return err
+	}
 	if len(r.changes) == 1 {
 		// We only allow non-ALTERs (i.e. CREATE TABLE, DROP TABLE, RENAME TABLE)
 		// in single table mode.
