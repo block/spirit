@@ -39,8 +39,8 @@ func TestAbortCause(t *testing.T) {
 		{name: "ErrorCarryingCauseKept", ctx: aborted, err: wrappedCause, want: wrappedCause},
 		{name: "CancellationCarryingCauseReplacedByCause", ctx: aborted, err: cancelWithCause, want: fatal},
 		{name: "OtherErrorKeptWithoutAbort", ctx: cancelled, err: other, want: other},
-		{name: "OwnershipEvidenceKept", ctx: aborted, err: ambiguous, want: ambiguous},
-		{name: "DurableMutationKept", ctx: aborted, err: durable, want: durable},
+		{name: "OwnershipEvidenceJoinedAfterCause", ctx: aborted, err: ambiguous, want: errors.Join(fatal, ambiguous)},
+		{name: "DurableMutationJoinedAfterCause", ctx: aborted, err: durable, want: errors.Join(fatal, durable)},
 		{name: "PlainCancellationKept", ctx: cancelled, err: context.Canceled, want: context.Canceled},
 		{name: "UnmarkedCauseKept", ctx: unmarked, err: context.Canceled, want: context.Canceled},
 		{name: "LiveContextKept", ctx: live, err: context.Canceled, want: context.Canceled},
@@ -48,6 +48,28 @@ func TestAbortCause(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, AbortCause(tc.ctx, tc.err))
 		})
+	}
+}
+
+// TestWithFatalCauseWithoutCause pins that no cause, or one that is not a
+// fatal abort, leaves err unchanged.
+func TestWithFatalCauseWithoutCause(t *testing.T) {
+	err := errors.New("some failure")
+	require.Equal(t, err, WithFatalCause(nil, err))
+	require.Equal(t, context.Canceled, WithFatalCause(context.Canceled, context.Canceled))
+	require.NoError(t, WithFatalCause(FatalAbort(err), nil))
+}
+
+// TestFatalAbortOutcomeIsFailed pins that an error carrying a fatal-abort
+// cause is recorded as a failed phase, even when the cause is joined to a
+// cancellation or a deadline error.
+func TestFatalAbortOutcomeIsFailed(t *testing.T) {
+	fatal := FatalAbort(errors.New("fatal condition"))
+	for _, err := range []error{
+		errors.Join(fatal, context.DeadlineExceeded),
+		errors.Join(fatal, ErrDurableMutation, context.Canceled),
+	} {
+		require.Equal(t, WorkflowPhaseOutcomeFailed, workflowPhaseOutcome(err))
 	}
 }
 

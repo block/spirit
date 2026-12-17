@@ -18,6 +18,8 @@ import (
 type Lifecycle struct {
 	mu     sync.Mutex
 	cancel context.CancelCauseFunc
+	// fatal is the first fatal-abort cause of this invocation (see MarkFatal).
+	fatal atomic.Pointer[error]
 
 	// Atomic so a caller may read Result as soon as a Run goroutine returns.
 	durableMutation   atomic.Bool
@@ -32,20 +34,22 @@ type Lifecycle struct {
 //	ctx, end := r.lifecycle.Begin(ctx)
 //	defer end(&retErr)
 //
-// end puts a fatal-abort cause in the result: in place of context.Canceled,
-// and ahead of any other error (see status.AbortCause). Then it records the
-// evidence the result carries (see RecordError), then cancels the context.
-// Recording after the substitution
+// end puts the invocation's fatal-abort cause in the result: in place of
+// context.Canceled, and ahead of any other error (see status.WithFatalCause).
+// The cause is the first one MarkFatal or Cancel recorded, or else the one the
+// context was cancelled with. Then end records the evidence the result carries
+// (see RecordError), then cancels the context. Recording after the substitution
 // records the evidence of the error Run returns, which a fatal-abort cause can
 // carry and context.Canceled cannot. Cancelling last changes nothing: a
 // context keeps the first cause it was cancelled with.
 func (l *Lifecycle) Begin(ctx context.Context) (context.Context, func(*error)) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	l.SetCancel(cancel)
+	l.fatal.Store(nil)
 	l.durableMutation.Store(false)
 	l.terminalOwnership.Store(uint32(status.WorkflowTerminalOwnershipNone))
 	return ctx, func(retErr *error) {
-		*retErr = status.AbortCause(ctx, *retErr)
+		*retErr = status.WithFatalCause(l.fatalCause(ctx), *retErr)
 		l.RecordError(*retErr)
 		cancel(nil)
 	}
@@ -61,15 +65,40 @@ func (l *Lifecycle) SetCancel(cancel context.CancelCauseFunc) {
 
 // Cancel cancels the running invocation with cause. A nil cause is an operator
 // cancellation: Run returns context.Canceled. A cause marked with
-// status.FatalAbort is returned by Run instead. It does nothing before Begin
-// (early setup, or test paths that bypass Run).
+// status.FatalAbort is recorded (see MarkFatal) and returned by Run instead.
+// It does nothing before Begin (early setup, or test paths that bypass Run).
 func (l *Lifecycle) Cancel(cause error) {
+	if errors.Is(cause, status.ErrFatalAbort) {
+		l.MarkFatal(cause)
+	}
 	l.mu.Lock()
 	cancel := l.cancel
 	l.mu.Unlock()
 	if cancel != nil {
 		cancel(cause)
 	}
+}
+
+// MarkFatal records cause, a status.FatalAbort error, as the reason this
+// invocation fails, without cancelling it. Only the first cause is kept. Call
+// it before a side effect that can make a phase fail, then Cancel: a phase can
+// fail on the side effect and Run return before the cancellation lands, and
+// end still puts the cause in Run's result.
+func (l *Lifecycle) MarkFatal(cause error) {
+	l.fatal.CompareAndSwap(nil, &cause)
+}
+
+// fatalCause returns the invocation's fatal-abort cause: the first one
+// recorded, or else the cause ctx was cancelled with. nil means ctx is live
+// and nothing was recorded.
+func (l *Lifecycle) fatalCause(ctx context.Context) error {
+	if cause := l.fatal.Load(); cause != nil {
+		return *cause
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return nil
 }
 
 // MarkDurableMutation records that this invocation changed something that a
