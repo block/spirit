@@ -93,6 +93,7 @@ These linters enforce organizational standards and best practices:
 | `redundant_indexes` | Detects duplicate or unnecessary indexes |
 | `reserved_words` | Warns about MySQL reserved words in identifiers |
 | `type_pedantic` | Enforces cross-table type and collation consistency for same-name columns and inferred `{table}_id` foreign keys |
+| `unique_implied_by_primary_key` | Warns when a UNIQUE index holds every primary key column, so its constraint can never reject a row |
 
 ## Violation Severity
 

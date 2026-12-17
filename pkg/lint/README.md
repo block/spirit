@@ -820,6 +820,28 @@ Detects TIMESTAMP columns, which have problematic behavior in MySQL (automatic i
 
 Detects duplicate indexes, indexes covered by another index's prefix, and redundant primary key prefixes or suffixes in secondary indexes. It evaluates the schema after changes, so adding a redundant index warns and removing one clears the warning.
 
+A UNIQUE index never gets a primary key prefix or suffix warning. If it leads with the whole primary key, or its trailing primary key columns complete it, `unique_implied_by_primary_key` reports it instead. Otherwise the trailing columns are part of what must be unique.
+
+### unique_implied_by_primary_key
+
+**Severity**: Warning  
+**Configurable**: No  
+**Checks**: CREATE TABLE, ALTER TABLE (post-state)
+
+Detects a UNIQUE index that holds every primary key column. The primary key already makes every row unique, so the UNIQUE constraint can never reject a row, and the index is at most a secondary index. This is about meaning, not performance: with the change buffer off (the default since MySQL 8.4), a UNIQUE and a non-unique secondary index cost the same to maintain. Such indexes are often left behind by refactors that widen the primary key.
+
+A part holds a primary key column when it indexes the whole column, or a prefix at least as long as the primary key's. Direction does not matter. An index with the same key parts as the primary key is reported by `redundant_indexes` as a duplicate.
+
+The suggested non-unique index drops the primary key columns `redundant_indexes` would report next: the whole primary key at the start, or trailing primary key columns InnoDB appends anyway. The linter sees one table, so it cannot tell whether a foreign key in another table references the index. MySQL refuses to drop an index a foreign key needs, so check other tables first.
+
+```sql
+-- ⚠️ Warning: PRIMARY KEY (a, b, c) already makes (c, a, b, n) unique
+CREATE TABLE t (a INT, b INT, c INT, n INT, PRIMARY KEY (a, b, c), UNIQUE KEY ux (c, a, b, n));
+
+-- ✅ Same index, without the constraint the primary key already enforces
+CREATE TABLE t (a INT, b INT, c INT, n INT, PRIMARY KEY (a, b, c), INDEX ix (c, a, b, n));
+```
+
 ### rename_column
 
 **Severity**: Error (rename), Warning (case change)  
@@ -863,6 +885,7 @@ ALTER TABLE users RENAME COLUMN phone TO PHONE;
 | `reserved_words` | ❌ | ✅ | ✅ | Warning |
 | `spirit_compatible` | ❌ | ✅ | ❌ | Error |
 | `type_pedantic` | ✅ | ✅ | ✅ | Warning |
+| `unique_implied_by_primary_key` | ❌ | ✅ | ✅ | Warning |
 | `unsafe` | ✅ | ❌ | ✅ | Warning |
 | `zero_date` | ❌ | ✅ | ✅ | Warning |
 
