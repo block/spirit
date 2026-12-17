@@ -83,7 +83,7 @@ func TestRegisteredChecks(t *testing.T) {
 	const (
 		pre, stmt, flight, post = PhasePreRun, PhaseStatement, PhasePreflight, PhasePostSetup
 		cut, locked, resume     = PhaseCutover, PhaseCutoverLocked, PhaseResume
-		tbl                     = PhaseTable
+		tbl, priv               = PhaseTable, PhasePrivileges
 		mig, mv, syn            = Migration, Move, Sync
 	)
 	want := map[string]registration{
@@ -102,6 +102,7 @@ func TestRegisteredChecks(t *testing.T) {
 		"primarykeyexists":             {stmt, mig},
 		"primarykeyfloat":              {stmt | post, mig},
 		"privileges":                   {flight, mig | mv},
+		"referencesprivilege":          {priv, mig},
 		"rename":                       {flight, mig},
 		"rename_safety":                {post | resume, mv},
 		"replica":                      {flight, mig},
