@@ -71,10 +71,12 @@ func (l *RedundantIndexLinter) checkTableIndexes(table *statement.CreateTable) [
 		// against itself, and the checks below are only meaningful for
 		// secondary indexes.
 		//
-		// A UNIQUE index's suffix is flagged only when it completes the PK
-		// (see isRedundantPKSuffix): otherwise its trailing columns are part
-		// of its uniqueness scope, and trimming them would drop a constraint.
-		if primaryKey != nil && index.Type != "PRIMARY KEY" {
+		// A UNIQUE index gets neither check. One that leads with the whole PK,
+		// or whose trailing PK columns complete it, holds every PK column, so
+		// unique_implied_by_primary_key reports it, and its suggestion drops
+		// those columns. Trailing columns that do not complete the PK are part
+		// of its uniqueness scope.
+		if primaryKey != nil && isPlainSecondaryIndex(index) {
 			// Check: Redundant PK suffix
 			// The index ends with PK columns InnoDB would append anyway.
 			if hasRedundant, colCount := hasRedundantPKSuffix(index, *primaryKey); hasRedundant {
@@ -123,6 +125,12 @@ func (l *RedundantIndexLinter) checkTableIndexes(table *statement.CreateTable) [
 	}
 
 	return violations
+}
+
+// isPlainSecondaryIndex reports whether an index is a secondary index that
+// enforces no constraint: neither the PRIMARY KEY nor a UNIQUE index.
+func isPlainSecondaryIndex(index statement.Index) bool {
+	return index.Type != "PRIMARY KEY" && index.Type != "UNIQUE"
 }
 
 // indexParts returns the structured key parts of an index. The deprecated
@@ -398,7 +406,7 @@ func hasRedundantPKSuffix(index statement.Index, primaryKey statement.Index) (bo
 	parts := indexParts(index)
 	for n := min(len(primaryKey.Columns), len(parts)-1); n > 0; n-- {
 		kept, suffix := parts[:len(parts)-n], parts[len(parts)-n:]
-		if isRedundantPKSuffix(index.Type, kept, suffix, primaryKey.Columns) {
+		if isRedundantPKSuffix(kept, suffix, primaryKey.Columns) {
 			return true, n
 		}
 	}
@@ -417,20 +425,12 @@ func isPrefixOrDescending(p statement.IndexColumn) bool {
 // An index whose kept parts are only a leading prefix of the PK is left to
 // the duplicate and prefix rules: trimming INDEX (a, b) with PK (a, b) to
 // INDEX (a) would only suggest another redundant index.
-//
-// A UNIQUE index qualifies only when suffix completes the PK, because the PK
-// then already guarantees uniqueness and the constraint is vacuous. Otherwise
-// the trailing columns are part of its uniqueness scope: UNIQUE (x, y, a) is
-// not implied by PK (a, b), so trimming them would drop a constraint.
-func isRedundantPKSuffix(indexType string, kept, suffix []statement.IndexColumn, pk []string) bool {
+func isRedundantPKSuffix(kept, suffix []statement.IndexColumn, pk []string) bool {
 	if isPKPrefix(kept, pk) {
 		return false
 	}
 	appended := pkColumnsAppendedTo(kept, pk)
 	if len(suffix) > len(appended) {
-		return false
-	}
-	if indexType == "UNIQUE" && len(suffix) < len(appended) {
 		return false
 	}
 	for i, part := range suffix {
