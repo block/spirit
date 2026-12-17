@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/block/spirit/pkg/contract"
@@ -86,4 +87,41 @@ func TestFatalGatePastCutOver(t *testing.T) {
 	assert.Equal(t, 0, run.drops)
 	assert.Empty(t, run.cancels)
 	assert.Equal(t, status.CutOver, run.tracker.Get())
+}
+
+// TestFatalGateCauseOutranksPhaseError reproduces block/spirit#1601: the gate
+// drops the checkpoint before it cancels, so a phase still running (the
+// continuous checksum at the sentinel) can fail on the missing checkpoint table
+// with an error that is not context.Canceled. The phase and the run must still
+// report the fatal cause, and keep the phase's error alongside it.
+func TestFatalGateCauseOutranksPhaseError(t *testing.T) {
+	var (
+		gate      FatalGate
+		lifecycle Lifecycle
+		tracker   status.Tracker
+	)
+	tracker.Set(status.WaitingOnSentinelTable)
+	ctx, end := lifecycle.Begin(t.Context())
+	checkpointGone := errors.New("checkpoint table doesn't exist")
+	var dropped bool
+	target := FatalTarget{
+		Noun:           "move",
+		Tracker:        &tracker,
+		DropCheckpoint: func(context.Context) error { dropped = true; return nil },
+		Cancel:         lifecycle.Cancel,
+	}
+
+	phaseErr := tracker.DoContext(ctx, status.WaitingOnSentinelTable, func() error {
+		require.True(t, gate.Trip(contract.FatalReasonSchemaChange, target))
+		require.True(t, dropped)
+		return fmt.Errorf("continuous checksum failed: %w", checkpointGone)
+	})
+	runErr := phaseErr
+	end(&runErr)
+
+	for _, err := range []error{phaseErr, runErr} {
+		require.ErrorIs(t, err, status.ErrFatalAbort)
+		require.ErrorContains(t, err, "move aborted: fatal change feed condition (schema-change)")
+		require.ErrorIs(t, err, checkpointGone)
+	}
 }

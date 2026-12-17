@@ -57,7 +57,7 @@ defer end(&retErr)
 
 `end` does three things, in this order:
 
-1. It replaces a `context.Canceled` result with the fatal-abort cause (`status.AbortCause`).
+1. When the run was aborted, it puts the fatal-abort cause in the result (`status.AbortCause`). The cause replaces a `context.Canceled` result. Any other error is kept, with the cause joined in front of it. The fatal handler drops the checkpoint table before it cancels, so a phase can fail on the missing table before it sees the cancellation. That error must not hide the cause.
 2. It records the evidence that the error carries.
 3. It cancels the context.
 

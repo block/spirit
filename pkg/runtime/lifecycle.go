@@ -32,9 +32,10 @@ type Lifecycle struct {
 //	ctx, end := r.lifecycle.Begin(ctx)
 //	defer end(&retErr)
 //
-// end replaces a context.Canceled result with a fatal-abort cause (see
-// status.AbortCause), then records the evidence the result carries (see
-// RecordError), then cancels the context. Recording after the substitution
+// end puts a fatal-abort cause in the result: in place of context.Canceled,
+// and ahead of any other error (see status.AbortCause). Then it records the
+// evidence the result carries (see RecordError), then cancels the context.
+// Recording after the substitution
 // records the evidence of the error Run returns, which a fatal-abort cause can
 // carry and context.Canceled cannot. Cancelling last changes nothing: a
 // context keeps the first cause it was cancelled with.
