@@ -76,6 +76,15 @@ type DBConfig struct {
 	// TLS Configuration
 	TLSMode            string // TLS connection mode (DISABLED, PREFERRED, REQUIRED, VERIFY_CA, VERIFY_IDENTITY)
 	TLSCertificatePath string // Path to custom TLS certificate file
+	// RequirePQTLS refuses any connection, SQL or binlog, whose TLS handshake
+	// does not negotiate a post-quantum key exchange (X25519MLKEM768). It
+	// needs a TLSMode that verifies the server (REQUIRED against an RDS host
+	// without TLSCertificatePath, VERIFY_CA or VERIFY_IDENTITY), because
+	// PREFERRED and DISABLED allow plaintext and an unverified server could
+	// run a post-quantum handshake of its own. It applies to the connections
+	// Spirit opens: a *sql.DB the caller supplies (such as move.Targets) is
+	// used as given. Default: false.
+	RequirePQTLS bool
 }
 
 func NewDBConfig() *DBConfig {

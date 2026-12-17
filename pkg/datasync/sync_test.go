@@ -1412,6 +1412,32 @@ func TestSyncDeferSecondaryIndexesE2E(t *testing.T) {
 	h.stop()
 }
 
+// A requirePQTLS in the source DSN reaches the DBConfig the binlog client
+// builds its TLS config from, not only the driver's SQL connections; one in
+// the target DSN reaches the target's. With the default PREFERRED mode the run
+// is then refused before the side that asks for it is dialled.
+func TestSyncDSNRequirePQTLSReachesDBConfig(t *testing.T) {
+	cfg, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	plain := cfg.FormatDSN()
+	cfg.TLSConfig, cfg.RequirePQTLS = "true", true
+	pq := cfg.FormatDSN()
+
+	r, err := NewRunner(&Sync{SourceDSN: pq, TargetDSN: plain})
+	require.NoError(t, err)
+	require.ErrorContains(t, r.Run(t.Context()), "require-pq-tls needs --tls-mode")
+	require.True(t, r.sourceDBConfig.RequirePQTLS)
+	require.False(t, r.targetDBConfig.RequirePQTLS)
+	require.NoError(t, r.Close())
+
+	r, err = NewRunner(&Sync{SourceDSN: plain, TargetDSN: pq})
+	require.NoError(t, err)
+	require.ErrorContains(t, r.Run(t.Context()), "require-pq-tls needs --tls-mode")
+	require.False(t, r.sourceDBConfig.RequirePQTLS)
+	require.True(t, r.targetDBConfig.RequirePQTLS)
+	require.NoError(t, r.Close())
+}
+
 // TestSyncValidate covers the Kong Validate() hook: explicitly-negative
 // numeric/duration flags are rejected at parse time, while zero values
 // (meaning "use the default", filled in by NewRunner) pass. Mirrors

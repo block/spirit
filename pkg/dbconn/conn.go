@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -463,6 +464,12 @@ func newDSN(dsn string, config *DBConfig) (string, error) {
 	// in the clear over a plaintext connection.
 	cfg.AllowCleartextPasswords = cfg.TLSConfig != "" && cfg.TLSConfig != tlsDisabledConfigName
 	cfg.AllowNativePasswords = true
+	// The driver enforces the requirement, and rejects the DSN when its TLS
+	// settings could connect without it. A DSN that already asks for it keeps
+	// it whatever the config says.
+	if config.RequirePQTLS {
+		cfg.RequirePQTLS = true
+	}
 
 	return cfg.FormatDSN(), nil
 }
@@ -539,6 +546,9 @@ func newWithConnectTimeout(ctx context.Context, inputDSN string, config *DBConfi
 		configNorm := *config
 		configNorm.TLSMode = strings.ToUpper(config.TLSMode)
 		config = &configNorm
+	}
+	if err := checkPQTLSMode(config); err != nil {
+		return nil, err
 	}
 	dsn, err := newDSN(inputDSN, config)
 	if err != nil {
@@ -753,6 +763,9 @@ func GetTLSConfigForBinlog(config *DBConfig, host string) (*tls.Config, error) {
 	// exact "DISABLED" check below and into the default branch, which built a
 	// PREFERRED-style TLS config for the binlog connection — that then failed
 	// confusingly against a TLS-less server while the main pool worked.
+	if err := checkPQTLSMode(config); err != nil {
+		return nil, err
+	}
 	if config == nil || strings.ToUpper(config.TLSMode) == "DISABLED" {
 		return nil, nil
 	}
@@ -791,7 +804,109 @@ func GetTLSConfigForBinlog(config *DBConfig, host string) (*tls.Config, error) {
 		tlsConfig.ServerName = host
 	}
 
+	if config.RequirePQTLS {
+		return requirePQTLS(tlsConfig)
+	}
 	return tlsConfig, nil
+}
+
+// errPQTLSMode is returned when DBConfig.RequirePQTLS is set with a TLSMode
+// that allows plaintext or does not verify the server.
+var errPQTLSMode = errors.New("require-pq-tls needs --tls-mode REQUIRED (against an RDS host), VERIFY_CA or VERIFY_IDENTITY")
+
+// checkPQTLSMode rejects DBConfig.RequirePQTLS with a TLSMode that could
+// connect without TLS. PREFERRED falls back to plaintext when the server has
+// no TLS, and DISABLED never uses it. REQUIRED against a host that is not RDS
+// does not verify the server, which the driver and requirePQTLS reject.
+// REQUIRED with a custom CA does not verify the server on the SQL path even
+// against an RDS host, while the binlog path verifies against the RDS roots,
+// so it is refused here with the flags the operator typed.
+func checkPQTLSMode(config *DBConfig) error {
+	if config == nil || !config.RequirePQTLS {
+		return nil
+	}
+	switch strings.ToUpper(config.TLSMode) {
+	case "REQUIRED":
+		if config.TLSCertificatePath != "" {
+			return fmt.Errorf("%w; --tls-mode REQUIRED with --tls-ca does not verify the server, use --tls-mode VERIFY_CA or VERIFY_IDENTITY with --tls-ca", errPQTLSMode)
+		}
+		return nil
+	case "VERIFY_CA", "VERIFY_IDENTITY":
+		return nil
+	}
+	return fmt.Errorf("%w; got %q", errPQTLSMode, config.TLSMode)
+}
+
+// DSNRequiresPQTLS reports whether dsn asks for requirePQTLS itself. The
+// driver enforces it on the SQL connections opened with that DSN, but the
+// binlog connection's TLS config is built from DBConfig alone, so a runner
+// that opens a binlog client for a DSN carries it into DBConfig.RequirePQTLS.
+// A DSN that does not parse reports false; the caller's own parse reports it.
+func DSNRequiresPQTLS(dsn string) bool {
+	cfg, err := mysql.ParseDSN(dsn)
+	return err == nil && cfg.RequirePQTLS
+}
+
+// pqCurves are the key exchanges a connection under RequirePQTLS offers.
+var pqCurves = []tls.CurveID{tls.X25519MLKEM768}
+
+// ExplainPQTLSError explains a binlog connection failure under
+// DBConfig.RequirePQTLS the way the driver explains a refused SQL handshake:
+// a server without post-quantum key exchange answers with a bare
+// handshake_failure or protocol_version alert, which names neither cause. The
+// returned error wraps mysql.ErrNoPQTLS and err. Any other error, or any error
+// without RequirePQTLS, is returned unchanged.
+func ExplainPQTLSError(config *DBConfig, err error) error {
+	if err == nil || config == nil || !config.RequirePQTLS || errors.Is(err, mysql.ErrNoPQTLS) {
+		return err
+	}
+	// crypto/tls creates this with errors.New before sending anything, when
+	// none of the configured groups is enabled in this process.
+	if strings.Contains(err.Error(), "tls: no supported elliptic curves for ECDHE") {
+		return fmt.Errorf("%w (crypto/tls in this process has none of %v enabled; check GODEBUG=tlsmlkem and the Go version): %w", mysql.ErrNoPQTLS, pqCurves, err)
+	}
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "remote error" || opErr.Err == nil {
+		return err
+	}
+	// crypto/tls reports a received alert with an unexported type whose text
+	// comes from the same table as the exported AlertError's.
+	switch opErr.Err.Error() {
+	case tls.AlertError(40).Error(), // handshake_failure
+		tls.AlertError(70).Error(), // protocol_version
+		tls.AlertError(71).Error(): // insufficient_security
+		return fmt.Errorf("%w (server refused a TLS 1.3 handshake offering only %v; it may not support post-quantum key exchange): %w", mysql.ErrNoPQTLS, pqCurves, err)
+	}
+	return err
+}
+
+// requirePQTLS restricts the binlog connection's TLS config to post-quantum
+// key exchanges, as the driver's requirePQTLS does for SQL connections, and
+// confirms after the handshake that one was negotiated. The binlog client
+// refuses to connect to a server without TLS once it has a TLS config.
+func requirePQTLS(c *tls.Config) (*tls.Config, error) {
+	if c == nil {
+		return nil, errPQTLSMode
+	}
+	// Without server authentication an active attacker could terminate TLS
+	// with a post-quantum handshake of its own.
+	if c.InsecureSkipVerify && c.VerifyPeerCertificate == nil && c.VerifyConnection == nil {
+		return nil, fmt.Errorf("%w: the binlog connection's TLS config does not verify the server", errPQTLSMode)
+	}
+	c = c.Clone()
+	c.CurvePreferences = pqCurves
+	c.MinVersion = tls.VersionTLS13
+	verify := c.VerifyConnection
+	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if cs.CurveID != tls.X25519MLKEM768 {
+			return fmt.Errorf("%w (binlog connection negotiated %v)", mysql.ErrNoPQTLS, cs.CurveID)
+		}
+		if verify != nil {
+			return verify(cs)
+		}
+		return nil
+	}
+	return c, nil
 }
 
 // SplitDSNs splits a comma-separated list of DSNs into a slice, trimming

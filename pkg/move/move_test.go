@@ -685,6 +685,30 @@ func TestDeltasFlushedDuringIndexRestore(t *testing.T) {
 	require.Positive(t, idxCount, "deferred secondary index should have been restored")
 }
 
+// A requirePQTLS in a source or target DSN reaches the DBConfig the binlog
+// clients build their TLS config from (the forward feed reads the sources,
+// the reverse feed the target), not only the driver's SQL connections. With
+// the default PREFERRED mode the run is then refused before any dial.
+func TestMoveDSNRequirePQTLSReachesBinlogConfig(t *testing.T) {
+	cfg, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	plain := cfg.FormatDSN()
+	cfg.TLSConfig, cfg.RequirePQTLS = "true", true
+	pq := cfg.FormatDSN()
+	for name, m := range map[string]*Move{
+		"source": {SourceDSN: pq, TargetDSN: plain},
+		"target": {SourceDSN: plain, TargetDSN: pq},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, err := NewRunner(m)
+			require.NoError(t, err)
+			defer utils.CloseAndLog(r)
+			require.ErrorContains(t, r.Run(t.Context()), "require-pq-tls needs --tls-mode")
+			require.True(t, r.dbConfig.RequirePQTLS)
+		})
+	}
+}
+
 // TestMoveValidate covers the Kong Validate() hook: explicitly-negative
 // numeric/duration flags are rejected before they can flow into the copier
 // Concurrency and connection pool-size math, while zero values (meaning "use

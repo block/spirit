@@ -120,7 +120,13 @@ type bufferedMap struct {
 	// keep buffering (and deduping) while a flush's applier round
 	// trips are in flight. Lock order: flushMu before Mutex, never the
 	// reverse.
-	flushMu sync.Mutex
+	//
+	// It is a ctxMutex because a drain holds it for its whole dispatch
+	// budget, minutes under load, and a caller that bounds its own flush
+	// with a deadline must not wait past that deadline for someone else's
+	// drain to finish. Flush and SetWatermarkOptimization acquire it with
+	// their context.
+	flushMu ctxMutex
 
 	// flushConcurrency is the maximum number of applier batches a
 	// map-mode drain keeps in flight concurrently; <= 1 means serial.
@@ -1093,7 +1099,9 @@ func (s *bufferedMap) requestFlush() {
 // handled defensively in case anything ever leaves the inactive store
 // non-empty.
 func (s *bufferedMap) Flush(ctx context.Context, underLock bool, locks []contract.TableLock) (allChangesFlushed bool, err error) {
-	s.flushMu.Lock()
+	if err := s.flushMu.LockContext(ctx); err != nil {
+		return false, fmt.Errorf("wait for an in-progress flush: %w", err)
+	}
 	defer s.flushMu.Unlock()
 
 	// Publish why this drain fell short, however it returns. The clients' Flush
@@ -2157,7 +2165,9 @@ func (s *bufferedMap) Close() {
 // ("only the active store may have entries afterwards") only holds if no
 // events can land in the outgoing store during the drain.
 func (s *bufferedMap) SetWatermarkOptimization(ctx context.Context, enabled bool) error {
-	s.flushMu.Lock()
+	if err := s.flushMu.LockContext(ctx); err != nil {
+		return fmt.Errorf("wait for an in-progress flush: %w", err)
+	}
 	defer s.flushMu.Unlock()
 	s.Lock()
 	defer s.Unlock()

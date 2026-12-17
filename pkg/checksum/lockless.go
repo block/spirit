@@ -56,13 +56,19 @@
 // rows subdivide immediately without waiting for new source-change evidence.
 // Every child needs fresh verification. Split parents never count as passed.
 // Depth, per-root (shared by descendants), and per-pass budgets bound work.
+// The per-pass budget is large enough for 512 roots to spend their whole
+// per-root allowance, so a wide band of hot roots is not left unsplit behind
+// the first few the walk reaches.
 //
-// Small unresolved hot ranges freeze a finite source
+// Small unresolved hot ranges capture a finite source
 // PK/CRC image after a target-key census. Retries require actual matching target
-// reads for those images and absence for observed target-only keys. Later inserts
-// do not expand this work set. No stream-backed matches are accepted. Snapshots
-// that exceed their row/byte budget fall back to normal retries; unresolved
-// snapshots defer without making the pass clean.
+// reads for those images and absence for observed target-only keys. A failed
+// retry refreshes the images of the keys the source still holds, so a row that
+// changed once and went quiet is compared against its current value. Later
+// inserts do not expand this work set. No stream-backed matches are accepted.
+// Snapshots that exceed their row/byte budget fall back to normal retries.
+// Before an unresolved snapshot is deferred (without making the pass clean),
+// the feeds are drained in full and it is checked once more.
 //
 // Hot chunks slow but do not block pass completion: they cycle to the back
 // of the FIFO while other entries resolve. After MaxHotAttempts observations,
@@ -155,8 +161,28 @@ const (
 
 const (
 	hotSplitDepthLimit = 32
-	hotSplitPassLimit  = 1024
 	hotSplitRootLimit  = 128
+
+	// hotSplitPassLimit bounds the split attempts of one pass, across all
+	// roots. hotSplitRootLimit already bounds each root, so this binds only
+	// once more than hotSplitPassLimit/hotSplitRootLimit (512) roots have
+	// spent their whole allowance. It used to be 1024, which eight roots
+	// could spend. On a table whose hot rows sit in a band wider than that,
+	// such as recently inserted rows that keep being updated, the roots the
+	// walk reached first spent all of it, and every hot root after them got
+	// ordinary retries only. A root of more than hotSplitTargetRows rows can
+	// never be snapshotted, so it could only be deferred, and every pass ended
+	// unclean for a reason that had nothing to do with the data.
+	//
+	// Past the limit the same thing happens, at 64 times the scale: later hot
+	// roots retry unsplit and may be deferred. The first refusal of a pass
+	// logs a warning, and the pass summary counts every refusal
+	// (hot_splits_denied). The limit stays as a bound on the work of a pass in
+	// which most of a large table is hot: each attempt is up to five pivot
+	// lookups on the source.
+	hotSplitPassLimit = 64 * 1024
+
+	splitLimitWarning = "lockless checksum: the split limit for this pass is spent; hot ranges too large to snapshot will be retried unsplit and may be deferred"
 )
 
 // Shared lockless-checksum pacing. Vars (not consts) so tests can shorten
@@ -236,6 +262,11 @@ type LocklessChecker struct {
 	// run left the chunker, and pacing the first continuous pass as though it
 	// followed one.
 	hasRun atomic.Bool
+	// walkResumed is true while the chunker's walk is the one the checker
+	// was opened at, from a checkpointed watermark. Any reset of the chunker
+	// starts a walk at the beginning and clears it. It is what
+	// PassSummary.Resumed reports.
+	walkResumed atomic.Bool
 
 	// continuous is sticky, unlike continuousActive: once the caller has
 	// selected background verification there is no run to resume, so no resume
@@ -251,9 +282,15 @@ type LocklessChecker struct {
 	chunksThisPass         atomic.Uint64
 	hotChunksSplitThisPass atomic.Uint64
 	splitAttempts          atomic.Uint64
-	chunksPassedThisPass   atomic.Uint64
-	mismatchesThisPass     atomic.Uint64 // any chunk that needed >=1 retry
-	mismatchesDetected     atomic.Uint64 // lifetime mismatches
+	// splitPassLimit is hotSplitPassLimit; a field so tests can lower it.
+	// hotSplitsDenied counts the attempts it refused this pass, and
+	// splitBudgetLogged makes the first refusal of a pass log once.
+	splitPassLimit       uint64
+	hotSplitsDenied      atomic.Uint64
+	splitBudgetLogged    atomic.Bool
+	chunksPassedThisPass atomic.Uint64
+	mismatchesThisPass   atomic.Uint64 // any chunk that needed >=1 retry
+	mismatchesDetected   atomic.Uint64 // lifetime mismatches
 
 	// Per-pass histogram of how many attempts each chunk needed before
 	// it went clean. Buckets are non-overlapping. "attempts" counts every
@@ -268,6 +305,15 @@ type LocklessChecker struct {
 	recopiesThisPass              atomic.Uint64 // chunks rewritten by Recopier
 	hotChunksDeferredThisPass     atomic.Uint64 // unstable chunks revisited next pass
 	hotChunksSettledThisPass      atomic.Uint64 // hot chunks settled against the change stream
+
+	// drainBudget bounds each of checkHotSnapshotAfterDrain's drains. It is
+	// hotSnapshotDrainBudget, held here so a test can shorten it.
+	drainBudget time.Duration
+	// drainBudgetSpent records that a drain in this pass ran out of
+	// drainBudget, which means the feeds are not catching up. The remaining
+	// hot ranges of the pass then defer without draining, so the pass is
+	// extended by one budget rather than one budget per deferred range.
+	drainBudgetSpent atomic.Bool
 
 	permanentFailures atomic.Uint64
 	// confirmedDifferences counts divergences that survived a drain of every
@@ -385,6 +431,7 @@ func newLocklessChecker(
 		cfg.MaxPasses = DefaultLocklessMaxPasses
 	}
 	c := &LocklessChecker{
+		splitPassLimit:   hotSplitPassLimit,
 		cfg:              cfg,
 		recopier:         recopier,
 		sourceDBs:        sourceDBs,
@@ -392,7 +439,11 @@ func newLocklessChecker(
 		chunker:          chunker,
 		feeds:            feeds,
 		firstCleanPassCh: make(chan struct{}),
+		drainBudget:      hotSnapshotDrainBudget,
 	}
+	// NewChecker opens the chunker at cfg.Watermark when there is one, so the
+	// first walk starts there. It treats "{}" as none.
+	c.walkResumed.Store(cfg.Watermark != "")
 	c.snapshotChunk = func(ctx context.Context, chunk *table.Chunk) (*hotSnapshot, error) {
 		return captureHotSnapshot(ctx, sourceDBs, targetDBs, chunk)
 	}
@@ -693,6 +744,7 @@ func (c *LocklessChecker) run(ctx context.Context, untilClean bool) error {
 		if err := c.chunker.Reset(); err != nil {
 			return err
 		}
+		c.walkResumed.Store(false)
 	}
 	c.resetRunCounters()
 	c.divergence.reset()
@@ -797,7 +849,11 @@ func (c *LocklessChecker) resetForPass() error {
 	defer c.rolloverMu.Unlock()
 	c.walkedAtRollover, _, _ = c.chunker.Progress()
 	c.rollovers++
-	return c.chunker.Reset()
+	if err := c.chunker.Reset(); err != nil {
+		return err
+	}
+	c.walkResumed.Store(false)
+	return nil
 }
 
 // observeRate records how far the walk advanced since prev, and moves prev to
@@ -960,6 +1016,8 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 		c.chunksThisPass.Store(0)
 		c.hotChunksSplitThisPass.Store(0)
 		c.splitAttempts.Store(0)
+		c.hotSplitsDenied.Store(0)
+		c.splitBudgetLogged.Store(false)
 		c.chunksPassedThisPass.Store(0)
 		c.mismatchesThisPass.Store(0)
 		c.passedFirstAttemptThisPass.Store(0)
@@ -969,6 +1027,7 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 		c.recopiesThisPass.Store(0)
 		c.hotChunksDeferredThisPass.Store(0)
 		c.hotChunksSettledThisPass.Store(0)
+		c.drainBudgetSpent.Store(false)
 		c.inFlight.Store(0)
 
 		// Debug-level so production logs aren't swamped on a many-pass
@@ -1031,8 +1090,10 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 			"hot_chunks_deferred", deferredHot,
 			"hot_chunks_settled", c.hotChunksSettledThisPass.Load(),
 			"hot_chunks_split", c.hotChunksSplitThisPass.Load(),
+			"hot_splits_denied", c.hotSplitsDenied.Load(),
 			"rows_verified", summary.RowsVerified,
 			"clean", summary.Clean,
+			"resumed", summary.Resumed,
 			"sequence", summary.Sequence,
 			"duration", summary.Duration().Round(time.Millisecond).String(),
 		)
@@ -1376,7 +1437,15 @@ func (c *LocklessChecker) trySplitHot(ctx context.Context, res *workResult) bool
 	if item.splitBudget.Add(1) > hotSplitRootLimit {
 		return false
 	}
-	if c.splitAttempts.Add(1) > hotSplitPassLimit {
+	if attempts := c.splitAttempts.Add(1); attempts > c.splitPassLimit {
+		c.hotSplitsDenied.Add(1)
+		if c.splitBudgetLogged.CompareAndSwap(false, true) {
+			c.cfg.Logger.Warn(splitLimitWarning,
+				"pass_number", c.currentPass.Load(),
+				"split_limit", c.splitPassLimit,
+				"roots_at_full_allowance", c.splitPassLimit/hotSplitRootLimit,
+			)
+		}
 		return false
 	}
 	res.children, res.err = c.splitChunk(ctx, item.chunk, res.newSrc.count)
@@ -1460,10 +1529,72 @@ func (c *LocklessChecker) checkHotSnapshot(ctx context.Context, res *workResult,
 			"chunk", res.item.chunk.String(), "rows_remaining", len(snapshot.pending), "attempts", snapshot.attempts)
 		c.resolveSettledDivergence(ctx, res)
 	case settleUnavailable:
+		passed, err := c.checkHotSnapshotAfterDrain(ctx, snapshot)
+		if err != nil {
+			res.err = fmt.Errorf("verify hot range snapshot after draining the feed: %w", err)
+			return
+		}
+		if passed {
+			res.passed = true
+			c.cfg.Logger.Info("lockless checksum: hot range snapshot verified after draining the feed",
+				"chunk", res.item.chunk.String(), "attempts", snapshot.attempts)
+			return
+		}
 		res.deferHot = true
 		c.cfg.Logger.Info("lockless checksum: hot range could not be settled; deferring to the next pass",
 			"chunk", res.item.chunk.String(), "rows_remaining", len(snapshot.pending), "attempts", snapshot.attempts)
 	}
+}
+
+// hotSnapshotDrainBudget bounds checkHotSnapshotAfterDrain's drain, including
+// any wait for another drain of the same feed to finish. It is separate from
+// settleBudget because a full drain waits for the feed's reader to reach the
+// source's current position, which takes as long as the feed lags — seconds
+// for a local binlog reader, longer for a remote stream. The first drain in a
+// pass to run out of it stops the rest of the pass from draining (see
+// drainBudgetSpent), so this is also the most the step adds to a pass.
+const hotSnapshotDrainBudget = 2 * time.Minute
+
+// checkHotSnapshotAfterDrain is a hot range's last chance before it is
+// deferred: drain every feed in full, then check the snapshot once more.
+//
+// Settling verifies a row only when its next change arrives within
+// settleRowBudget, and gives up on the range at the first row that stays
+// quiet. A row that has gone quiet is exactly the one an ordinary read can
+// verify: the last failed check refreshed its source image (see
+// hotSnapshot.refresh), and a full drain carries the target to at least the
+// source position that image was read at. If the row has not changed since, the
+// target now holds that image. If it has, the check fails and the range is
+// deferred, as it was before this step existed.
+//
+// The drain is not part of the settle budget, and failing to drain within
+// drainBudget is not an error: the range defers, and so does every later range
+// of the pass that reaches this step, without draining (see drainBudgetSpent).
+// A drain that fails for another reason also defers the range, and is logged
+// at warn because a feed that is broken rather than slow is otherwise
+// invisible. A cancelled run is still an error.
+func (c *LocklessChecker) checkHotSnapshotAfterDrain(ctx context.Context, snapshot *hotSnapshot) (bool, error) {
+	if len(c.feeds) == 0 || len(snapshot.pending) == 0 || c.drainBudgetSpent.Load() {
+		return false, nil
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, c.drainBudget)
+	defer cancel()
+	if err := c.flushFeeds(drainCtx); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if errors.Is(drainCtx.Err(), context.DeadlineExceeded) {
+			if c.drainBudgetSpent.CompareAndSwap(false, true) {
+				c.cfg.Logger.Info("lockless checksum: the feed did not drain within its budget; the rest of this pass defers hot ranges without draining",
+					"chunk", snapshot.chunk.String(), "pass_number", c.currentPass.Load(), "drain_budget", c.drainBudget)
+			}
+			return false, nil
+		}
+		c.cfg.Logger.Warn("lockless checksum: could not drain the feed before deferring a hot range",
+			"chunk", snapshot.chunk.String(), "error", err)
+		return false, nil
+	}
+	return snapshot.check(ctx)
 }
 
 // noteUnparkableFeeds logs, at info and once per checker, each feed that is not
@@ -1913,6 +2044,30 @@ func (c *LocklessChecker) ResumeWatermark() (string, error) {
 	return wm, nil
 }
 
+// PassWatermark is the verified-clean prefix of the pass in progress, in
+// either mode: what ResumeWatermark reports for a finite run, and the same
+// prefix for a continuous pass, which ResumeWatermark withholds.
+//
+// It is for a caller that resumes continuous verification itself, by opening
+// a new checker at this watermark and calling RunContinuous on it first. That
+// is sound only where every chunk below the watermark still holds, which a
+// caller replaying its change feed from a position read before this watermark
+// can claim, and only while no divergence has been reported: a continuous run
+// does not repair, so a caller that resumes one after ErrPermanentDivergence
+// would skip the very range that diverged. ResumeWatermark stays empty in
+// continuous mode because move and migrate resume with a repairing Run.
+//
+// Between continuous passes it reports the end of the pass that just
+// finished, so a checker resumed there completes an empty pass at once. Like
+// ResumeWatermark, a watermark that is not yet available is "".
+func (c *LocklessChecker) PassWatermark() string {
+	wm, err := c.chunker.GetLowWatermark()
+	if err != nil {
+		return ""
+	}
+	return wm
+}
+
 // bucketPassed records a passed chunk into the per-pass attempts histogram.
 // For fresh-walk passes (isRetry=false) total attempts = 1. For retries,
 // item.attempts counts reads completed BEFORE this one, so total = item.attempts + 1.
@@ -1997,6 +2152,7 @@ func (c *LocklessChecker) recordCompletedPass(passNum uint64, started time.Time,
 		Sequence:              c.passSequence.Add(1),
 		Pass:                  passNum,
 		Continuous:            c.continuousActive.Load(),
+		Resumed:               c.walkResumed.Load(),
 		StartedAt:             started,
 		CompletedAt:           time.Now(),
 		Clean:                 clean,
@@ -2182,6 +2338,11 @@ func (c *LocklessChecker) DifferencesFound() uint64 {
 // is monotonic: once closed it stays closed. Callers that need a "data
 // is known consistent" gate should select on this channel. Safe to call
 // concurrently with Run.
+//
+// On a checker opened at a checkpointed watermark the first pass compares
+// only the rows above it (PassSummary.Resumed), so the pass that fires this
+// can be that tail; the rows below were verified by the run that wrote the
+// watermark.
 func (c *LocklessChecker) FirstCleanPass() <-chan struct{} {
 	return c.firstCleanPassCh
 }

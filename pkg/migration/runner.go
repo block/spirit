@@ -832,6 +832,7 @@ func (r *Runner) runChecks(ctx context.Context, phase check.Phase) error {
 				Password:           *r.migration.Password,
 				TLSMode:            r.migration.TLSMode,
 				TLSCertificatePath: r.migration.TLSCertificatePath,
+				RequirePQTLS:       r.migration.RequirePQTLS,
 			},
 		}, r.logger, phase); err != nil {
 			return err
@@ -1279,6 +1280,7 @@ func (r *Runner) buildReplicaThrottlers() ([]throttler.Throttler, error) {
 	// Copy TLS settings from main DB config to replica config
 	replicaDBConfig.TLSMode = r.dbConfig.TLSMode
 	replicaDBConfig.TLSCertificatePath = r.dbConfig.TLSCertificatePath
+	replicaDBConfig.RequirePQTLS = r.dbConfig.RequirePQTLS
 
 	throttlers := make([]throttler.Throttler, 0, len(dsns))
 	for _, dsn := range dsns {

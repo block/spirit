@@ -127,7 +127,9 @@ type LocklessCheckerStats struct {
 
 	// FirstCleanPassAt is the wall-clock time at which the first clean
 	// pass completed (zero before that). It equals LastCleanPass.CompletedAt
-	// until a later clean pass replaces LastCleanPass.
+	// until a later clean pass replaces LastCleanPass. That pass can be one
+	// that resumed at a checkpointed watermark and compared only the rows
+	// above it; see PassSummary.Resumed.
 	FirstCleanPassAt time.Time
 
 	// PassStartedAt is when the current (or most recently completed) pass
@@ -142,7 +144,9 @@ type LocklessCheckerStats struct {
 	// before any pass completes. LastCleanPass summarizes the most recent
 	// clean one. Both survive later runs of the same checker, as
 	// FirstCleanPassAt does, so the initial verification's clean pass is
-	// still reported while a continuous run is on its first pass.
+	// still reported while a continuous run is on its first pass. Either can
+	// be a pass that compared only the rows above a checkpointed watermark;
+	// see PassSummary.Resumed.
 	LastPass      *PassSummary
 	LastCleanPass *PassSummary
 }
@@ -162,6 +166,15 @@ type PassSummary struct {
 	// Continuous is true for a pass of RunContinuous, which never repairs:
 	// a divergence it confirms ends the run instead.
 	Continuous bool
+	// Resumed is true for a pass that started at a checkpointed watermark
+	// (CheckerConfig.Watermark) rather than at the beginning of every table:
+	// the first pass of a checker opened at one. For the tables the watermark
+	// names, it compared only the rows above it, so its counts and times
+	// describe that part alone; the rows below were verified by the run that
+	// wrote the watermark. A table the watermark does not name is read from
+	// its beginning, so a pass is marked when at least one table resumed.
+	// Every later pass resets the chunker and starts at the beginning.
+	Resumed bool
 
 	StartedAt   time.Time
 	CompletedAt time.Time

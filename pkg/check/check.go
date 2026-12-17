@@ -172,6 +172,7 @@ type Credentials struct {
 	Password           string
 	TLSMode            string
 	TLSCertificatePath string
+	RequirePQTLS       bool
 }
 
 // Resources is what a run gives its checks. Runtime is required; which of the

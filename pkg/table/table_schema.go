@@ -170,11 +170,17 @@ func LoadSchemaAndExcludedTablesFromDB(ctx context.Context, db *sql.DB, opts ...
 // gets their definitions from this one read path rather than from a second
 // SHOW CREATE TABLE of its own.
 //
+// keep is for tables the caller means to act on. A kept table is not checked
+// against Spirit's own naming, so a name such as _orders_new or _orders_chkpnt
+// loads as ordinary schema if the caller lists it.
+//
 // Names match exactly and case-sensitively against the base table names
-// ListBaseTables returns. A name that matches no base table, including the
-// name of a view, is not an error: it is simply absent from the result, so a
-// caller that requires a table to exist checks the returned names. An empty
-// keep list loads exactly what LoadSchemaAndExcludedTablesFromDB does.
+// ListBaseTables returns, so pass them as SHOW FULL TABLES reports them: on a
+// server with lower_case_table_names=1, fold them to lower case first. A name
+// that matches no base table, including the name of a view, is not an error:
+// it is simply absent from the result, so a caller that requires a table to
+// exist checks the returned names. An empty keep list loads exactly what
+// LoadSchemaAndExcludedTablesFromDB does.
 func LoadSchemaKeepingTablesFromDB(ctx context.Context, db *sql.DB, keep []string, opts ...FilterOption) ([]TableSchema, []ExcludedTable, error) {
 	return loadSchema(ctx, db, SchemaLoadConcurrency, keep, opts...)
 }

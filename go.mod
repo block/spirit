@@ -2,11 +2,11 @@ module github.com/block/spirit
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/alecthomas/kong v1.17.0
-	github.com/block/mysql v1.11.0
+	github.com/block/mysql v1.11.1-block.1
 	github.com/go-ini/ini v1.67.0
 	github.com/go-mysql-org/go-mysql v1.17.0
 	github.com/google/uuid v1.6.0

@@ -23,6 +23,39 @@ changes until the process is signalled. On a clean shutdown it drains the
 outstanding changes and records a checkpoint; a re-run resumes from that
 checkpoint rather than re-copying from scratch.
 
+The checkpoint also records how far verification has got, and whether a pass
+has been clean yet, so a re-run resumes the verification instead of starting
+it again:
+
+- Before the first clean pass, a re-run continues the initial verification,
+  which repairs what it finds, from where the last run stopped.
+- After it, a re-run continues continuous verification from where the last
+  run stopped, and reports the earlier clean pass as its own, so the sync is
+  not set back to unverified by a restart. Continuous verification does not
+  repair: a divergence it finds stops the sync and records that the next run
+  must verify, and repair, from the beginning.
+
+The rows below the recorded point were observed equal, and the resumed change
+feed replays every change made since, including changes made while the sync
+was stopped, so they stay verified.
+
+That argument covers changes that reach the target through the sync, and only
+those. What a resume does not do:
+
+- It does not read the recorded prefix again, so a target row changed out of
+  band (by something other than the sync) below that point is not found
+  until the next pass that starts at the beginning of the table. After the
+  first clean pass that is the next continuous pass; how long that takes
+  depends on the size of the tables and the pass interval.
+- A restart after the first clean pass does not repair. If the target has
+  diverged, the sync stops instead, and the run after that verifies and
+  repairs from the beginning.
+- The copy is not run again: a resumed verification means the copy had
+  finished, and the change feed keeps the copied rows current.
+
+If the recorded point cannot be used, for example because a table's key has
+changed, the run verifies, and repairs, from the beginning.
+
 ## How it differs from `move`
 
 | | `move` | `sync` |
@@ -183,6 +216,7 @@ observe its load but do not share a single worker budget.
 - [defer-secondary-indexes](#defer-secondary-indexes)
 - [force](#force)
 - [checkpoint-max-age](#checkpoint-max-age)
+- [require-pq-tls](#require-pq-tls)
 - [tls-ca](#tls-ca)
 - [tls-mode](#tls-mode)
 
@@ -307,6 +341,13 @@ refusal of target triggers and events (see [Schema objects](#schema-objects)).
 The maximum age of a checkpoint before Sync refuses to resume from it. A checkpoint's age is the time since it was last written, which for a stopped sync is how long it has been stopped. Catching up that much change stream can be slower than re-copying, and the source may have purged the binary logs in the meantime.
 
 Like [move](move.md#checkpoint-max-age), and unlike [migrate](migrate.md#checkpoint-max-age), Sync does **not** fall back to a fresh copy on its own: the target already holds data. The sync fails with a `checkpoint is too old to safely resume` error. To proceed, either re-run with a larger `--checkpoint-max-age`, or re-run with [`--force`](#force), which treats the checkpoint as unresumable and re-copies.
+
+### require-pq-tls
+
+- Type: Boolean
+- Default value: `false`
+
+Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in the source DSN applies the same requirement to every source connection, the binary log stream included, and one in the target DSN to every target connection. Either also needs `--tls-mode REQUIRED` (RDS host, without `--tls-ca`), `VERIFY_CA` or `VERIFY_IDENTITY`, because the binary log connection takes its TLS from `--tls-mode`, not from the DSN's `tls=`. A target `*sql.DB` a library caller passes in `Target` is used as given, so the caller is responsible for opening it with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
 
 ### tls-ca
 

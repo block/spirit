@@ -65,6 +65,7 @@ func preRunVersionCheck(ctx context.Context, r Resources) error {
 	dbConfig := dbconn.NewDBConfig()
 	dbConfig.TLSMode = r.Credentials.TLSMode
 	dbConfig.TLSCertificatePath = r.Credentials.TLSCertificatePath
+	dbConfig.RequirePQTLS = r.Credentials.RequirePQTLS
 
 	db, err := dbconn.New(dsn, dbConfig)
 	if err != nil {
