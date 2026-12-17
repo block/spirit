@@ -127,6 +127,12 @@ func TestBuiltinFuncNamesStayKeywords(t *testing.T) {
 		{"SELECT CHAR(65 USING utf8mb4)", "SELECT CHAR(65 USING UTF8MB4)"},
 		{"SELECT CHAR(65, 66)", "SELECT CHAR(65, 66)"},
 		{"SELECT TRIM(LEADING 'x' FROM a)", "SELECT TRIM(LEADING 'x' FROM `a`)"},
+		// An omitted remstr is a space; an explicit NULL remstr is kept
+		// (it makes the result NULL, and TRIM(FROM a) does not parse).
+		{"SELECT TRIM(TRAILING FROM a)", "SELECT TRIM(TRAILING ' ' FROM `a`)"},
+		{"SELECT TRIM(TRAILING NULL FROM a)", "SELECT TRIM(TRAILING NULL FROM `a`)"},
+		{"SELECT TRIM(NULL FROM a)", "SELECT TRIM(NULL FROM `a`)"},
+		{"SELECT TRIM(a)", "SELECT TRIM(`a`)"},
 		{"SELECT CONVERT(a USING utf8mb4)", "SELECT CONVERT(`a` USING 'utf8mb4')"},
 		{"SELECT EXTRACT(YEAR FROM a)", "SELECT EXTRACT(YEAR FROM `a`)"},
 		{"SELECT DATE_ADD(a, INTERVAL 1 DAY)", "SELECT DATE_ADD(`a`, INTERVAL 1 DAY)"},

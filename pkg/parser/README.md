@@ -74,7 +74,9 @@ syntax. Forking lets us:
   set (upstream only doubles the quote character, so `'a\\b'` restored
   as `'a\b'` and a COMMENT containing a newline restored across two
   lines). `RestoreStringEscapeBackslash` now only affects unquoted
-  output. ENUM and SET columns restore an explicit charset, binary
+  output. `TRIM(NULL FROM x)` restores its explicit `NULL` remstr
+  (upstream drops it, which changes the result and, without a direction,
+  restores `TRIM(FROM x)`, which does not parse). ENUM and SET columns restore an explicit charset, binary
   included (`ENUM('a','b') CHARACTER SET BINARY`); upstream writes a
   column charset only for CHAR/VARCHAR/TEXT, so the restored DDL created
   the column in the table's default charset. Every MySQL 8.0/8.4

@@ -433,12 +433,13 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			ctx.WritePlain(" ")
 			fallthrough
 		case 2:
-			if expr, isValue := n.Args[1].(*ValueExpr); !isValue || expr.GetValue() != nil {
-				if err := n.Args[1].Restore(ctx); err != nil {
-					return fmt.Errorf("an error occurred while restore FuncCallExpr.Args[1]: %w", err)
-				}
-				ctx.WritePlain(" ")
+			// The grammar fills an omitted remstr with ' ', so Args[1] is
+			// always written: a NULL here is an explicit TRIM(NULL FROM x),
+			// whose result is NULL.
+			if err := n.Args[1].Restore(ctx); err != nil {
+				return fmt.Errorf("an error occurred while restore FuncCallExpr.Args[1]: %w", err)
 			}
+			ctx.WritePlain(" ")
 			ctx.WriteKeyWord("FROM ")
 			fallthrough
 		case 1:
