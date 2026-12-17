@@ -45,35 +45,35 @@ func TestInvisibleIndexBeforeDrop_RebuiltOnSameColumnsIsInfo(t *testing.T) {
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a))",
 		"ALTER TABLE t DROP INDEX idx_a, ADD UNIQUE INDEX idx_a (a)")
-	requireCovered(t, v, "Index \"idx_a\" is rebuilt on the same columns (`a`), so queries that use it now can still use it. It does not need to be made invisible first.")
+	requireCovered(t, v, `Index "idx_a" is rebuilt on the same column "a", so queries that use it now can still use it. It does not need to be made invisible first.`)
 }
 
 func TestInvisibleIndexBeforeDrop_RebuiltWithPrimaryKeyAppendedIsInfo(t *testing.T) {
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a))",
 		"ALTER TABLE t DROP INDEX idx_a, ADD INDEX idx_a (a, id)")
-	requireCovered(t, v, "Index \"idx_a\" is rebuilt as (`a`, `id`), which starts with its current columns (`a`) followed by the primary key, the order it already keeps rows in. Queries that use it now can still use it, so it does not need to be made invisible first.")
+	requireCovered(t, v, `Index "idx_a" is rebuilt as an index on columns ("a", "id"), which starts with its current column "a" followed by the primary key, the order it already keeps rows in. Queries that use it now can still use it, so it does not need to be made invisible first.`)
 }
 
 func TestInvisibleIndexBeforeDrop_DuplicateKeptIndexIsInfo(t *testing.T) {
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a), INDEX idx_a_copy (a))",
 		"ALTER TABLE t DROP INDEX idx_a")
-	requireCovered(t, v, "Index \"idx_a\" has the same columns (`a`) as index \"idx_a_copy\", which the table keeps, so queries that use it now can use \"idx_a_copy\". It does not need to be made invisible first.")
+	requireCovered(t, v, `Index "idx_a" has the same column "a" as index "idx_a_copy", which the table keeps, so queries that use it now can use that index. It does not need to be made invisible first.`)
 }
 
 func TestInvisibleIndexBeforeDrop_KeptIndexContinuingWithPrimaryKeyIsInfo(t *testing.T) {
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, b INT, PRIMARY KEY (id), INDEX idx_a (a), INDEX idx_a_id_b (a, id, b))",
 		"ALTER TABLE t DROP INDEX idx_a")
-	requireCovered(t, v, "Index \"idx_a\" is covered by index \"idx_a_id_b\" (`a`, `id`, `b`), which starts with its columns (`a`) followed by the primary key, the order it already keeps rows in. Queries that use it now can use \"idx_a_id_b\", so it does not need to be made invisible first.")
+	requireCovered(t, v, `Index "idx_a" is covered by index "idx_a_id_b" on columns ("a", "id", "b"), which the table keeps. That index starts with "idx_a"'s column "a" followed by the primary key, the order "idx_a" already keeps rows in, so queries that use it now can use that index. It does not need to be made invisible first.`)
 }
 
 func TestInvisibleIndexBeforeDrop_IndexAddedInSameAlterIsInfo(t *testing.T) {
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a))",
 		"ALTER TABLE t ADD INDEX idx_a_new (a), DROP INDEX idx_a")
-	requireCovered(t, v, "Index \"idx_a\" has the same columns (`a`) as index \"idx_a_new\", which the table keeps, so queries that use it now can use \"idx_a_new\". It does not need to be made invisible first.")
+	requireCovered(t, v, `Index "idx_a" has the same column "a" as index "idx_a_new", which this ALTER TABLE adds, so queries that use it now can use that index. It does not need to be made invisible first.`)
 }
 
 // An index on (a, b) keeps rows with the same a ordered by b, not by the
@@ -90,7 +90,7 @@ func TestInvisibleIndexBeforeDrop_WiderRebuildNamesTheOrderChange(t *testing.T) 
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, b INT, PRIMARY KEY (id), INDEX idx_a (a))",
 		"ALTER TABLE t DROP INDEX idx_a, ADD INDEX idx_a (a, b)")
 	assert.Equal(t, SeverityError, v.Severity)
-	assert.Equal(t, "Index \"idx_a\" is rebuilt as (`a`, `b`) instead of (`a`), which changes the order it keeps rows in, so queries that rely on its current order will have to sort.", v.Message)
+	assert.Equal(t, `Index "idx_a" is rebuilt as an index on columns ("a", "b") instead of column "a", which changes the order it keeps rows in, so queries that rely on its current order will have to sort.`, v.Message)
 	require.NotNil(t, v.Suggestion)
 	assert.Equal(t, "Add the new index under another name, make idx_a invisible, and drop it once no query needs it", *v.Suggestion)
 }
@@ -100,7 +100,7 @@ func TestInvisibleIndexBeforeDrop_NarrowerRebuildNamesTheColumnsItLoses(t *testi
 		"CREATE TABLE ledger (id BIGINT NOT NULL, transaction_id BIGINT, tenant_id BIGINT, account_id BIGINT, PRIMARY KEY (id), UNIQUE KEY uq_txn (transaction_id, tenant_id, account_id))",
 		"ALTER TABLE ledger DROP INDEX uq_txn, ADD UNIQUE INDEX uq_txn (transaction_id)")
 	assert.Equal(t, SeverityError, v.Severity)
-	assert.Equal(t, "Index \"uq_txn\" is rebuilt as (`transaction_id`) without `tenant_id` and `account_id`, so queries that use it to filter or sort on `tenant_id` and `account_id` will read more rows.", v.Message)
+	assert.Equal(t, `Index "uq_txn" is rebuilt as an index on column "transaction_id" without "tenant_id" and "account_id", so queries that use it to filter or sort on "tenant_id" and "account_id" will read more rows.`, v.Message)
 	require.NotNil(t, v.Suggestion)
 	assert.Equal(t, "Add the new index under another name, make uq_txn invisible, and drop it once no query needs it", *v.Suggestion)
 }
@@ -223,21 +223,111 @@ func TestInvisibleIndexBeforeDrop_CompositePrimaryKeyIsAppendedOnlyWhereMissing(
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (tenant_id BIGINT NOT NULL, id BIGINT NOT NULL, a INT, PRIMARY KEY (tenant_id, id), INDEX idx_a (a), INDEX idx_a_tenant (a, tenant_id))",
 		"ALTER TABLE t DROP INDEX idx_a")
-	requireCovered(t, v, "Index \"idx_a\" is covered by index \"idx_a_tenant\" (`a`, `tenant_id`), which starts with its columns (`a`) followed by the primary key, the order it already keeps rows in. Queries that use it now can use \"idx_a_tenant\", so it does not need to be made invisible first.")
+	requireCovered(t, v, `Index "idx_a" is covered by index "idx_a_tenant" on columns ("a", "tenant_id"), which the table keeps. That index starts with "idx_a"'s column "a" followed by the primary key, the order "idx_a" already keeps rows in, so queries that use it now can use that index. It does not need to be made invisible first.`)
 }
 
-// Two copies of an index dropped together do not cover each other.
-func TestInvisibleIndexBeforeDrop_CopiesDroppedTogetherAreNotCovered(t *testing.T) {
-	ct, err := statement.ParseCreateTable("CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a), INDEX idx_a_copy (a))")
+// lintIndexDrops runs the linter, configured to raise errors, on alterSQL
+// against the table createSQL defines, and returns every violation.
+func lintIndexDrops(t *testing.T, createSQL, alterSQL string) []Violation {
+	t.Helper()
+	ct, err := statement.ParseCreateTable(createSQL)
 	require.NoError(t, err)
-	stmts, err := statement.New("ALTER TABLE t DROP INDEX idx_a_copy, DROP INDEX idx_a")
+	stmts, err := statement.New(alterSQL)
 	require.NoError(t, err)
 	linter := &InvisibleIndexBeforeDropLinter{}
 	require.NoError(t, linter.Configure(map[string]string{"raiseError": "true"}))
-	violations := linter.Lint([]*statement.CreateTable{ct}, stmts)
-	require.Len(t, violations, 2)
-	for _, v := range violations {
-		assert.Equal(t, SeverityError, v.Severity)
-		assert.Contains(t, v.Message, "should be made invisible before dropping")
+	return linter.Lint([]*statement.CreateTable{ct}, stmts)
+}
+
+// Two copies of an index dropped together do not cover each other, whether one
+// ALTER TABLE drops both or two ALTER TABLEs drop one each. After both run,
+// nothing indexes a.
+func TestInvisibleIndexBeforeDrop_CopiesDroppedTogetherAreNotCovered(t *testing.T) {
+	for name, alter := range map[string]string{
+		"one alter":  "ALTER TABLE t DROP INDEX idx_a_copy, DROP INDEX idx_a",
+		"two alters": "ALTER TABLE t DROP INDEX idx_a_copy; ALTER TABLE t DROP INDEX idx_a",
+	} {
+		t.Run(name, func(t *testing.T) {
+			violations := lintIndexDrops(t,
+				"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a), INDEX idx_a_copy (a))", alter)
+			require.Len(t, violations, 2)
+			for _, v := range violations {
+				assert.Equal(t, SeverityError, v.Severity)
+				assert.Contains(t, v.Message, "should be made invisible before dropping")
+			}
+		})
 	}
+}
+
+// Making a unique index invisible keeps its constraint in force, so an index
+// that serves its queries but not its uniqueness does not replace it. The
+// finding keeps the configured severity and says what the table will accept.
+func TestInvisibleIndexBeforeDrop_UniquenessMustSurvive(t *testing.T) {
+	create := "CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), UNIQUE KEY idx_a (a))"
+	tests := []struct {
+		name       string
+		alter      string
+		message    string
+		infoReason string
+	}{
+		{
+			name:    "rebuilt as non-unique",
+			alter:   "ALTER TABLE t DROP INDEX idx_a, ADD INDEX idx_a (a)",
+			message: `Index "idx_a" enforces unique values of column "a", and no index left after this ALTER TABLE enforces that, so the table will accept duplicate values once it is dropped. Queries that use it now can use index "idx_a" on column "a", which this ALTER TABLE adds.`,
+		},
+		{
+			name:    "rebuilt as unique on more columns",
+			alter:   "ALTER TABLE t DROP INDEX idx_a, ADD UNIQUE INDEX idx_a (a, id)",
+			message: `Index "idx_a" enforces unique values of column "a", and no index left after this ALTER TABLE enforces that, so the table will accept duplicate values once it is dropped. Queries that use it now can use index "idx_a" on columns ("a", "id"), which this ALTER TABLE adds.`,
+		},
+		{
+			name:       "rebuilt as unique on the same column",
+			alter:      "ALTER TABLE t DROP INDEX idx_a, ADD UNIQUE INDEX idx_a (a)",
+			infoReason: `Index "idx_a" is rebuilt on the same column "a"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := lintIndexDrop(t, create, tt.alter)
+			if tt.infoReason != "" {
+				assert.Equal(t, SeverityInfo, v.Severity)
+				assert.Contains(t, v.Message, tt.infoReason)
+				return
+			}
+			assert.Equal(t, SeverityError, v.Severity)
+			assert.Equal(t, tt.message, v.Message)
+			require.NotNil(t, v.Suggestion)
+			assert.Equal(t, `Keep a unique index on column "a" unless the table now allows duplicate values`, *v.Suggestion)
+		})
+	}
+}
+
+func TestInvisibleIndexBeforeDrop_UnnamedAddedIndexIsDescribedByItsColumns(t *testing.T) {
+	v := lintIndexDrop(t,
+		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a))",
+		"ALTER TABLE t ADD INDEX (a), DROP INDEX idx_a")
+	requireCovered(t, v, `Index "idx_a" has the same column "a" as the index this ALTER TABLE adds on column "a", so queries that use it now can use that index. It does not need to be made invisible first.`)
+}
+
+func TestInvisibleIndexBeforeDrop_LongerPrefixIsNotDescribedAsTheSameColumns(t *testing.T) {
+	v := lintIndexDrop(t,
+		"CREATE TABLE t (id BIGINT NOT NULL, a VARCHAR(100), PRIMARY KEY (id), INDEX idx_a (a(10)), INDEX idx_a20 (a(20)))",
+		"ALTER TABLE t DROP INDEX idx_a")
+	requireCovered(t, v, `Index "idx_a" is covered by index "idx_a20" on column "a(20)", which the table keeps. That index starts with "idx_a"'s column "a(10)" followed by the primary key, the order "idx_a" already keeps rows in, so queries that use it now can use that index. It does not need to be made invisible first.`)
+}
+
+func TestInvisibleIndexBeforeDrop_RenamedIndexIsNamedByItsNewName(t *testing.T) {
+	v := lintIndexDrop(t,
+		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id), INDEX idx_a (a), INDEX idx_a_copy (a))",
+		"ALTER TABLE t RENAME INDEX idx_a_copy TO idx_b, DROP INDEX idx_a")
+	requireCovered(t, v, `Index "idx_a" has the same column "a" as index "idx_b", which the table keeps, so queries that use it now can use that index. It does not need to be made invisible first.`)
+}
+
+// With a descending primary key, idx_a stores (a, id DESC), so an index on
+// (a, id) keeps rows in a different order and does not cover it.
+func TestInvisibleIndexBeforeDrop_AppendedPrimaryKeyKeepsItsDirection(t *testing.T) {
+	v := lintIndexDrop(t,
+		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id DESC), INDEX idx_a (a), INDEX idx_a_id (a, id))",
+		"ALTER TABLE t DROP INDEX idx_a")
+	requireUncovered(t, v)
 }
