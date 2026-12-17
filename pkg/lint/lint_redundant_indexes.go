@@ -2,6 +2,7 @@ package lint
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/block/spirit/pkg/statement"
@@ -16,9 +17,9 @@ func init() {
 //  1. Its columns are a prefix of the PRIMARY KEY columns
 //  2. Another index's column list starts with this index's columns (prefix match)
 //  3. Another index has exactly the same columns in the same order (duplicate)
-//  4. The index ends with PRIMARY KEY columns (suffix redundancy) — InnoDB
-//     auto-appends PK columns to secondary indexes, so spelling them out is
-//     wasteful.
+//  4. The index ends with PRIMARY KEY columns InnoDB would append anyway
+//     (suffix redundancy). The index stores the same key without them, so
+//     the definition says more than the index does.
 //  5. The index starts with the full PRIMARY KEY (prefix redundancy) — point
 //     and equality lookups by PK are already served by the clustered index,
 //     so the leading PK columns add no capability that a non-PK-leading
@@ -70,16 +71,12 @@ func (l *RedundantIndexLinter) checkTableIndexes(table *statement.CreateTable) [
 		// against itself, and the checks below are only meaningful for
 		// secondary indexes.
 		//
-		// UNIQUE indexes are also excluded from the partial-PK-suffix branch
-		// (handled inside hasRedundantPKSuffix): a UNIQUE index's trailing
-		// columns are part of its uniqueness scope, not auto-appended PK
-		// bookkeeping, so trimming them would silently drop a data-integrity
-		// constraint.
+		// A UNIQUE index's suffix is flagged only when it completes the PK
+		// (see isRedundantPKSuffix): otherwise its trailing columns are part
+		// of its uniqueness scope, and trimming them would drop a constraint.
 		if primaryKey != nil && index.Type != "PRIMARY KEY" {
 			// Check: Redundant PK suffix
-			// The index explicitly includes PK columns at its end. InnoDB
-			// already appends PK columns to secondary indexes, so spelling
-			// them out wastes space.
+			// The index ends with PK columns InnoDB would append anyway.
 			if hasRedundant, colCount := hasRedundantPKSuffix(index, *primaryKey); hasRedundant {
 				violations = append(violations, createPKSuffixViolation(
 					table.GetTableName(),
@@ -374,68 +371,104 @@ func hasRedundantPKPrefix(index statement.Index, primaryKey statement.Index) (bo
 	return true, pkLen
 }
 
-// hasRedundantPKSuffix checks if an index has a redundant PRIMARY KEY suffix.
-// Returns true and the count of redundant columns if the index ends with PK columns
-// (or a prefix of PK columns).
+// hasRedundantPKSuffix reports whether an index ends with PRIMARY KEY columns
+// that InnoDB would append to it anyway, and how many.
 //
-// In InnoDB, secondary indexes automatically include PK columns, so explicitly
-// adding them at the end is redundant.
+// InnoDB appends to every secondary index the PK columns the index does not
+// already hold whole, in PK order. So with PK (tenant_id, id), INDEX
+// (tenant_id, created_at, id) and INDEX (tenant_id, created_at) are the same
+// B-tree: both store (tenant_id, created_at, id). Spelling out the trailing
+// columns costs no space; it only makes the definition say more than the
+// index does.
 //
-// UNIQUE indexes are excluded from the *partial*-PK-suffix branch: the trailing
-// columns of a UNIQUE index are part of its uniqueness scope (UNIQUE (x, y, a)
-// is not implied by PK (a, b)), so trimming them would drop a data-integrity
-// constraint. A full-PK suffix on a UNIQUE index is still flagged because the
-// PK already guarantees uniqueness, making the spelled-out suffix vacuous.
+// InnoDB appends each PK column with its prefix length and direction. A PK
+// with a prefix or descending part is not checked: with PK (id DESC), INDEX
+// (x) stores (x, id DESC), so INDEX (x, id) is not the same index.
+//
+// FULLTEXT and SPATIAL indexes are not checked either. InnoDB does not append
+// the PK to their key, and their column list is what they answer: MATCH
+// (title, code) needs an index on exactly those columns.
 func hasRedundantPKSuffix(index statement.Index, primaryKey statement.Index) (bool, int) {
-	if len(primaryKey.Columns) == 0 {
+	if index.Type == "FULLTEXT" || index.Type == "SPATIAL" {
 		return false, 0
 	}
-
+	if slices.ContainsFunc(indexParts(primaryKey), isPrefixOrDescending) {
+		return false, 0
+	}
 	parts := indexParts(index)
-	pkLen := len(primaryKey.Columns)
-	indexLen := len(parts)
-
-	// Index must be longer than PK to have a suffix.
-	if indexLen <= pkLen {
-		return false, 0
-	}
-
-	// Try to match the full PK at the end.
-	fullMatch := true
-	for i := range pkLen {
-		if !isPlainPKColumn(parts[indexLen-pkLen+i], primaryKey.Columns[i]) {
-			fullMatch = false
-			break
+	for n := min(len(primaryKey.Columns), len(parts)-1); n > 0; n-- {
+		kept, suffix := parts[:len(parts)-n], parts[len(parts)-n:]
+		if isRedundantPKSuffix(index.Type, kept, suffix, primaryKey.Columns) {
+			return true, n
 		}
 	}
-
-	if fullMatch {
-		return true, pkLen // Full PK suffix is redundant
-	}
-
-	// A partial PK suffix on a UNIQUE index is part of its uniqueness scope,
-	// not redundant auto-append bookkeeping. Only the full-PK case above is
-	// vacuous for UNIQUE; stop here.
-	if index.Type == "UNIQUE" {
-		return false, 0
-	}
-
-	// Check if index ends with a PREFIX of PK
-	// e.g., PK (a, b, c) and INDEX (x, a, b) - the (a, b) suffix is redundant
-	for prefixLen := pkLen - 1; prefixLen > 0; prefixLen-- {
-		match := true
-		for i := range prefixLen {
-			if !isPlainPKColumn(parts[indexLen-prefixLen+i], primaryKey.Columns[i]) {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true, prefixLen // PK prefix suffix is redundant
-		}
-	}
-
 	return false, 0
+}
+
+// isPrefixOrDescending reports whether a key part indexes only a prefix of
+// its column or sorts it descending.
+func isPrefixOrDescending(p statement.IndexColumn) bool {
+	return p.Length != nil || p.Desc
+}
+
+// isRedundantPKSuffix reports whether suffix starts the PK columns InnoDB
+// appends to an index on kept, in the order it appends them.
+//
+// An index whose kept parts are only a leading prefix of the PK is left to
+// the duplicate and prefix rules: trimming INDEX (a, b) with PK (a, b) to
+// INDEX (a) would only suggest another redundant index.
+//
+// A UNIQUE index qualifies only when suffix completes the PK, because the PK
+// then already guarantees uniqueness and the constraint is vacuous. Otherwise
+// the trailing columns are part of its uniqueness scope: UNIQUE (x, y, a) is
+// not implied by PK (a, b), so trimming them would drop a constraint.
+func isRedundantPKSuffix(indexType string, kept, suffix []statement.IndexColumn, pk []string) bool {
+	if isPKPrefix(kept, pk) {
+		return false
+	}
+	appended := pkColumnsAppendedTo(kept, pk)
+	if len(suffix) > len(appended) {
+		return false
+	}
+	if indexType == "UNIQUE" && len(suffix) < len(appended) {
+		return false
+	}
+	for i, part := range suffix {
+		if !isPlainPKColumn(part, appended[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPKPrefix reports whether parts are the leading columns of the PK, in order.
+func isPKPrefix(parts []statement.IndexColumn, pk []string) bool {
+	if len(parts) > len(pk) {
+		return false
+	}
+	for i, part := range parts {
+		if !isPlainPKColumn(part, pk[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// pkColumnsAppendedTo returns the PK columns InnoDB appends to a secondary
+// index on parts: the ones parts do not hold whole, in PK order. A prefix
+// part does not hold its column. A descending part does, so it is not
+// appended again.
+func pkColumnsAppendedTo(parts []statement.IndexColumn, pk []string) []string {
+	var appended []string
+	for _, column := range pk {
+		holds := func(p statement.IndexColumn) bool {
+			return p.Expression == nil && p.Length == nil && strings.EqualFold(p.Name, column)
+		}
+		if !slices.ContainsFunc(parts, holds) {
+			appended = append(appended, column)
+		}
+	}
+	return appended
 }
 
 // createRedundancyViolation creates a violation for prefix or duplicate redundancy
@@ -524,51 +557,25 @@ func createPKSuffixViolation(tableName string, index statement.Index, primaryKey
 	parts := indexParts(index)
 	redundantSuffix := parts[len(parts)-redundantColCount:]
 	usefulPrefix := parts[:len(parts)-redundantColCount]
-	pkCols := primaryKey.Columns[:redundantColCount]
 
-	fullColsPhrase := keyPartsPhrase(parts)
-	quotedSuffix := quotedList(renderedIndexParts(redundantSuffix))
 	redundantSuffixStr := renderIndexParts(redundantSuffix)
 	usefulPrefixStr := renderIndexParts(usefulPrefix)
 
-	var message, suggestion string
-
-	if redundantColCount == len(primaryKey.Columns) {
-		// Full PK is redundant
-		message = fmt.Sprintf(
-			"Index %q on %s has redundant PRIMARY KEY suffix %s. "+
-				"InnoDB automatically appends PK columns to secondary indexes.",
-			index.Name,
-			fullColsPhrase,
-			quotedSuffix,
-		)
-		suggestion = fmt.Sprintf(
-			"Redefine index %q as INDEX (%s). "+
-				"InnoDB will automatically append the PK %s internally, "+
-				"so explicitly including the PK wastes space and provides no benefit.",
-			index.Name,
-			usefulPrefixStr,
-			columnsPhrase(pkCols),
-		)
-	} else {
-		// Prefix of PK is redundant
-		message = fmt.Sprintf(
-			"Index %q on %s has a redundant PRIMARY KEY suffix %s — a leading prefix of the PRIMARY KEY appearing at the end of the index. "+
-				"InnoDB automatically appends the full PK %s to secondary indexes, "+
-				"so spelling out part of the PK at the end of the index is redundant.",
-			index.Name,
-			fullColsPhrase,
-			quotedSuffix,
-			columnsPhrase(primaryKey.Columns),
-		)
-		suggestion = fmt.Sprintf(
-			"Redefine index %q as INDEX (%s). "+
-				"InnoDB will automatically append the full PK %s internally.",
-			index.Name,
-			usefulPrefixStr,
-			quotedList(primaryKey.Columns),
-		)
-	}
+	message := fmt.Sprintf(
+		"Index %q on %s has redundant PRIMARY KEY suffix %s. "+
+			"InnoDB appends the PRIMARY KEY %s to every secondary index, skipping columns the index already holds whole, "+
+			"so INDEX (%s) stores the same key in the same order.",
+		index.Name,
+		keyPartsPhrase(parts),
+		quotedList(renderedIndexParts(redundantSuffix)),
+		quotedList(primaryKey.Columns),
+		usefulPrefixStr,
+	)
+	suggestion := fmt.Sprintf(
+		"Redefine index %q as INDEX (%s), so the definition shows only the columns that order the index.",
+		index.Name,
+		usefulPrefixStr,
+	)
 
 	return Violation{
 		Linter:     &RedundantIndexLinter{},

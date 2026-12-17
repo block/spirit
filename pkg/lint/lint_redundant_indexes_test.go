@@ -326,13 +326,7 @@ func TestRedundantIndexLinter_RedundantToPrimaryKey(t *testing.T) {
 }
 
 func TestRedundantIndexLinter_PKSuffixRedundancy(t *testing.T) {
-	tests := []struct {
-		name              string
-		createTable       string
-		expectViolated    bool
-		violatedIndex     string
-		redundantColCount int
-	}{
+	tests := []pkSuffixCase{
 		{
 			name: "index (b, c, a) has redundant PK suffix (a)",
 			createTable: `CREATE TABLE t1 (
@@ -397,17 +391,7 @@ func TestRedundantIndexLinter_PKSuffixRedundancy(t *testing.T) {
 				INDEX idx (c, b)
 			)`,
 			expectViolated: false,
-		},
-		{
-			name: "index (c, b, a) does NOT have redundant PK suffix when PK is (a, b)",
-			createTable: `CREATE TABLE t1 (
-				a INT,
-				b INT,
-				c INT,
-				PRIMARY KEY (a, b),
-				INDEX idx (c, b, a)
-			)`,
-			expectViolated: false,
+			violatedIndex:  "idx",
 		},
 		{
 			name: "index (a, b) does NOT have suffix when it's same length as PK",
@@ -418,41 +402,199 @@ func TestRedundantIndexLinter_PKSuffixRedundancy(t *testing.T) {
 				INDEX idx (a, b)
 			)`,
 			expectViolated: false, // This is a duplicate, not a suffix issue
+			violatedIndex:  "idx",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			linter := &RedundantIndexLinter{}
-			ct, err := statement.ParseCreateTable(tt.createTable)
-			require.NoError(t, err)
+			requirePKSuffix(t, tt)
+		})
+	}
+}
 
-			violations := linter.Lint([]*statement.CreateTable{ct}, nil)
+// pkSuffixCase is a table and the redundant PRIMARY KEY suffix violation one
+// of its indexes should or should not get.
+type pkSuffixCase struct {
+	name              string
+	createTable       string
+	expectViolated    bool
+	violatedIndex     string
+	redundantColCount int
+}
 
-			if tt.expectViolated {
-				found := false
-				for _, v := range violations {
-					if v.Location != nil && v.Location.Index != nil && *v.Location.Index == tt.violatedIndex {
-						if v.Context != nil {
-							if colCount, ok := v.Context["redundant_col_count"]; ok && colCount == tt.redundantColCount {
-								found = true
-								require.Contains(t, v.Message, "redundant PRIMARY KEY")
-								require.Contains(t, v.Message, "suffix")
-								require.Equal(t, SeverityWarning, v.Severity)
-								break
-							}
-						}
-					}
-				}
-				require.True(t, found, "Expected PK suffix violation for index %s with %d redundant columns", tt.violatedIndex, tt.redundantColCount)
-			} else {
-				// Check that there's no PK suffix violation for this index
-				for _, v := range violations {
-					if v.Location != nil && v.Location.Index != nil && *v.Location.Index == tt.violatedIndex {
-						require.NotContains(t, v.Message, "suffix", "Should not have suffix violation")
-					}
-				}
-			}
+// TestRedundantIndexLinter_PKSuffixHeldColumns checks which key parts hold a
+// PK column, and so stop InnoDB from appending it: a whole column does, in
+// either direction and letter case; a prefix of it does not.
+func TestRedundantIndexLinter_PKSuffixHeldColumns(t *testing.T) {
+	tests := []pkSuffixCase{
+		{
+			// a(5) does not hold a, so InnoDB appends a and b: INDEX (a(5), x)
+			// stores (a(5), x, a, b), the same key as INDEX (a(5), x, a).
+			name:              "prefix part before the suffix does not hold its PK column",
+			createTable:       `CREATE TABLE t1 (a VARCHAR(20), b INT, x INT, PRIMARY KEY (a, b), INDEX idx (a(5), x, a))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			// a DESC holds a, so InnoDB appends only b.
+			name:              "descending part before the suffix holds its PK column",
+			createTable:       `CREATE TABLE t1 (a INT, b INT, x INT, PRIMARY KEY (a, b), INDEX idx (a DESC, x, b))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			// a(5) is not the whole column InnoDB appends: the index stores
+			// (c, a(5), a, b).
+			name:           "prefix part in the suffix is not the appended PK column",
+			createTable:    `CREATE TABLE t1 (a VARCHAR(20), b INT, c INT, PRIMARY KEY (a, b), INDEX idx (c, a(5)))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
+		{
+			name:              "column names compare case-insensitively",
+			createTable:       `CREATE TABLE t1 (a INT, b INT, x INT, PRIMARY KEY (a, b), INDEX idx (A, x, B))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requirePKSuffix(t, tt)
+		})
+	}
+}
+
+// A FULLTEXT index does not get the PK appended, and its column list is what
+// MATCH ... AGAINST needs, so a PK column in it is never redundant.
+func TestRedundantIndexLinter_PKSuffixIgnoresFulltext(t *testing.T) {
+	tests := []pkSuffixCase{
+		{
+			name:          "full PK at the end",
+			createTable:   `CREATE TABLE t1 (code VARCHAR(20) NOT NULL, title VARCHAR(100), PRIMARY KEY (code), FULLTEXT KEY ft (title, code))`,
+			violatedIndex: "ft",
+		},
+		{
+			name:          "PK column after a held PK column",
+			createTable:   `CREATE TABLE t1 (a VARCHAR(20) NOT NULL, b VARCHAR(20) NOT NULL, c VARCHAR(20) NOT NULL, title VARCHAR(100), PRIMARY KEY (a, b, c), FULLTEXT KEY ft (a, title, b))`,
+			violatedIndex: "ft",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requirePKSuffix(t, tt)
+		})
+	}
+}
+
+// requirePKSuffix lints tc.createTable and requires that tc.violatedIndex has
+// a redundant PRIMARY KEY suffix of tc.redundantColCount columns, or, when
+// tc.expectViolated is false, that it has no suffix violation.
+func requirePKSuffix(t *testing.T, tc pkSuffixCase) {
+	t.Helper()
+	ct, err := statement.ParseCreateTable(tc.createTable)
+	require.NoError(t, err)
+	violations := (&RedundantIndexLinter{}).Lint([]*statement.CreateTable{ct}, nil)
+
+	for _, v := range violations {
+		if !isViolationOnIndex(v, tc.violatedIndex) {
+			continue
+		}
+		if !tc.expectViolated {
+			require.NotContains(t, v.Message, "suffix", "Should not have suffix violation")
+			continue
+		}
+		if v.Context["redundant_col_count"] == tc.redundantColCount {
+			require.Contains(t, v.Message, "redundant PRIMARY KEY suffix")
+			require.Equal(t, SeverityWarning, v.Severity)
+			return
+		}
+	}
+	require.False(t, tc.expectViolated, "Expected PK suffix violation for index %s with %d redundant columns", tc.violatedIndex, tc.redundantColCount)
+}
+
+func isViolationOnIndex(v Violation, index string) bool {
+	return v.Location != nil && v.Location.Index != nil && *v.Location.Index == index
+}
+
+// TestRedundantIndexLinter_PKSuffixUnderCompositePK checks the suffix rule
+// against the columns InnoDB appends: the PK columns the index does not
+// already hold whole, in PK order. An index as long as the PK can still end
+// with them, and so can one that holds part of the PK earlier.
+func TestRedundantIndexLinter_PKSuffixUnderCompositePK(t *testing.T) {
+	tests := []pkSuffixCase{
+		{
+			// InnoDB appends only a, because the index already holds b, so
+			// INDEX (c, b) stores the same key (c, b, a).
+			name:              "index (c, b, a) has redundant PK suffix (a) when PK is (a, b)",
+			createTable:       `CREATE TABLE t1 (a INT, b INT, c INT, PRIMARY KEY (a, b), INDEX idx (c, b, a))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			// As long as the PK, but INDEX (c) stores the same key (c, a, b).
+			name:              "index (c, a) has redundant PK suffix (a) when PK is (a, b)",
+			createTable:       `CREATE TABLE t1 (a INT, b INT, c INT, PRIMARY KEY (a, b), INDEX idx (c, a))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			name:              "index (b, a) has redundant PK suffix (a) when PK is (a, b)",
+			createTable:       `CREATE TABLE t1 (a INT, b INT, PRIMARY KEY (a, b), INDEX idx (b, a))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			// A tenant-first index: InnoDB appends only id, which the index
+			// already ends with, so INDEX (tenant_id, created_at) is the same.
+			name:              "index (tenant_id, created_at, id) has redundant PK suffix (id) when PK is (tenant_id, id)",
+			createTable:       `CREATE TABLE t1 (tenant_id INT, id INT, created_at DATETIME, PRIMARY KEY (tenant_id, id), INDEX idx (tenant_id, created_at, id))`,
+			expectViolated:    true,
+			violatedIndex:     "idx",
+			redundantColCount: 1,
+		},
+		{
+			// InnoDB appends the PK ascending, so a descending a orders the
+			// index differently.
+			name:           "index (c, a DESC) does NOT have redundant PK suffix when PK is (a, b)",
+			createTable:    `CREATE TABLE t1 (a INT, b INT, c INT, PRIMARY KEY (a, b), INDEX idx (c, a DESC))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
+		{
+			// INDEX (a, b) is a prefix of the PK, left to the prefix rule.
+			name:           "index (a, b) does NOT have suffix when it is a prefix of PK (a, b, c)",
+			createTable:    `CREATE TABLE t1 (a INT, b INT, c INT, PRIMARY KEY (a, b, c), INDEX idx (a, b))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
+		{
+			// InnoDB appends only code(8), so INDEX (tenant_id, created_at)
+			// does not hold the whole code column the way this index does.
+			name:           "index (tenant_id, created_at, code) NOT flagged when PK is (tenant_id, code(8))",
+			createTable:    `CREATE TABLE t1 (tenant_id INT, code VARCHAR(64), created_at DATETIME, PRIMARY KEY (tenant_id, code(8)), INDEX idx (tenant_id, created_at, code))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
+		{
+			// InnoDB appends id DESC, so INDEX (tenant_id, created_at) orders
+			// rows differently from this index.
+			name:           "index (tenant_id, created_at, id) NOT flagged when PK is (tenant_id, id DESC)",
+			createTable:    `CREATE TABLE t1 (tenant_id INT, id INT, created_at DATETIME, PRIMARY KEY (tenant_id, id DESC), INDEX idx (tenant_id, created_at, id))`,
+			expectViolated: false,
+			violatedIndex:  "idx",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requirePKSuffix(t, tt)
 		})
 	}
 }
@@ -1182,6 +1324,31 @@ func TestRedundantIndexLinter_UniquePartialPKSuffix(t *testing.T) {
 			)`,
 			index:          "ux",
 			expectViolated: true,
+		},
+		{
+			// UNIQUE (a, x, b) holds every PK column, so the PK already makes
+			// it unique: the trailing b is vacuous even though it is not the
+			// whole PK.
+			name: "UNIQUE completing the PK out of order still flagged",
+			createTable: `CREATE TABLE t1 (
+				a INT, b INT, x INT,
+				PRIMARY KEY (a, b),
+				UNIQUE KEY ux (a, x, b)
+			)`,
+			index:          "ux",
+			expectViolated: true,
+		},
+		{
+			// UNIQUE (x, a) is not implied by PK (a, b), even though the index
+			// is no longer than the PK.
+			name: "UNIQUE with partial-PK suffix as long as the PK NOT flagged",
+			createTable: `CREATE TABLE t1 (
+				a INT, b INT, x INT,
+				PRIMARY KEY (a, b),
+				UNIQUE KEY ux (x, a)
+			)`,
+			index:          "ux",
+			expectViolated: false,
 		},
 		{
 			// Non-unique INDEX (x, y, a) with PK (a, b): partial-PK suffix `a`

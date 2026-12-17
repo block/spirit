@@ -15,11 +15,11 @@ import (
 // It diffs two schemas, shows the generated DDL, and lints the changes.
 type DiffCmd struct {
 	// Source of existing schema (exactly one required)
-	SourceDSN string `help:"MySQL DSN for existing schema. TLS is attempted by default; add tls=false to the DSN to disable it" xor:"source" required:"" env:"MYSQL_DSN"`
+	SourceDSN string `help:"MySQL DSN for existing schema. TLS is attempted by default. Add tls=false to the DSN to disable it" xor:"source" required:"" env:"MYSQL_DSN"`
 	SourceDir string `help:"Directory of CREATE TABLE .sql files for existing schema" xor:"source" required:"" type:"existingdir"`
 
 	// Target / proposed changes (exactly one required)
-	TargetDSN   string   `help:"MySQL DSN for target schema (will diff against source). TLS is attempted by default; add tls=false to the DSN to disable it" xor:"target" required:""`
+	TargetDSN   string   `help:"MySQL DSN for target schema (will diff against source). TLS is attempted by default. Add tls=false to the DSN to disable it" xor:"target" required:""`
 	TargetDir   string   `help:"Directory of CREATE TABLE .sql files for target state" xor:"target" required:"" type:"existingdir"`
 	TargetAlter []string `help:"ALTER TABLE statement(s) to apply" short:"a" xor:"target" required:""`
 
