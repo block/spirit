@@ -42,10 +42,10 @@ func TestReadResumeWindowAfterStop(t *testing.T) {
 	}, 30*time.Second, 10*time.Millisecond, "timeout waiting for a checkpoint with a commit time")
 	cancel()
 	require.ErrorIs(t, <-errCh, context.Canceled)
-	// Read after the run returns: the periodic dumper can write a later
-	// checkpoint between the one above and the stop.
-	live := m.Progress().Checkpoint
+	// Read after Close: the periodic dumper can still be writing a later
+	// checkpoint when Run returns, and Close is what waits for it.
 	require.NoError(t, m.Close())
+	live := m.Progress().Checkpoint
 
 	assert.False(t, live.At.IsZero())
 	assert.Equal(t, contract.ResumeWindowOpen, live.Resume.State)

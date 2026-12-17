@@ -197,7 +197,9 @@ type Progress struct {
 	Checkpoint CheckpointProgress
 }
 
-// CheckpointProgress reports the last checkpoint a run wrote.
+// CheckpointProgress reports the last checkpoint a run wrote. A checkpoint
+// write in flight when Run returns can still land until Close returns, so the
+// report is final only after Close.
 type CheckpointProgress struct {
 	// At is when it was written, or the zero time before the first one.
 	At time.Time
