@@ -1,0 +1,247 @@
+package archive
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"sync/atomic"
+	"time"
+
+	"github.com/block/spirit/pkg/dbconn/sqlescape"
+	"github.com/block/spirit/pkg/table"
+	"github.com/block/spirit/pkg/throttler"
+	"golang.org/x/sync/errgroup"
+)
+
+// chunkRetries is how many times a chunk is tried before the archive fails.
+const chunkRetries = 5
+
+// tryNumColumn is added to the staging table. Each run of an archive is a new
+// try, and stamps the rows it stages with its try number. A resumed try walks
+// again the key ranges above its checkpoint, where an earlier try may already
+// have staged rows that are no longer in the source; the column lets the
+// checksum compare only the rows this try staged.
+const tryNumColumn = "try_num"
+
+// mover moves the rows that match the WHERE clause from the source table to
+// the staging table, one chunk per transaction. Each transaction copies the
+// chunk, checks the copy against the source, and deletes the chunk from the
+// source, so a row is always in exactly one of the two tables.
+type mover struct {
+	db        *sql.DB
+	src       *table.TableInfo
+	stage     *table.TableInfo
+	tryNum    int
+	chunker   table.MappedChunker
+	key       string
+	threads   int
+	throttler throttler.Throttler
+	logger    *slog.Logger
+
+	// columns is the column list copied from source to stage. srcChecksum and
+	// stageChecksum are the CONCAT() arguments of each side's checksum.
+	columns       string
+	srcChecksum   string
+	stageChecksum string
+
+	rowsMoved atomic.Uint64
+	// rowsTotal is how many rows matched the WHERE clause when the run
+	// started, or 0 when counting them would need a table scan.
+	rowsTotal uint64
+}
+
+type moverConfig struct {
+	db              *sql.DB
+	src             *table.TableInfo
+	stage           *table.TableInfo
+	tryNum          int
+	key             string
+	where           string
+	watermark       string // where an earlier run of the query stopped; "" for the start
+	threads         int
+	targetChunkTime time.Duration
+	throttler       throttler.Throttler
+	logger          *slog.Logger
+}
+
+// newMover returns a mover positioned at cfg.watermark.
+func newMover(ctx context.Context, cfg moverConfig) (*mover, error) {
+	chunker, err := table.NewChunker(cfg.src, table.ChunkerConfig{
+		Logger:          cfg.logger,
+		Key:             cfg.key,
+		Where:           cfg.where,
+		TargetChunkTime: cfg.targetChunkTime,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The mapping leaves out try_num, which the source does not have.
+	mapping := table.NewColumnMapping(cfg.src, cfg.stage, nil)
+	srcChecksum, stageChecksum, err := mapping.ChecksumExprs()
+	if err != nil {
+		return nil, err
+	}
+	columns, _ := mapping.Columns()
+	m := &mover{
+		db:            cfg.db,
+		src:           cfg.src,
+		stage:         cfg.stage,
+		tryNum:        cfg.tryNum,
+		chunker:       chunker,
+		key:           cfg.key,
+		threads:       cfg.threads,
+		throttler:     cfg.throttler,
+		logger:        cfg.logger,
+		columns:       columns,
+		srcChecksum:   srcChecksum,
+		stageChecksum: stageChecksum,
+	}
+	if err := m.countRows(ctx, cfg.where); err != nil {
+		return nil, err
+	}
+	return m, m.open(cfg.watermark)
+}
+
+// countRows counts the matching rows for progress reporting, but only when an
+// index covers the count; otherwise the count would scan the table.
+func (m *mover) countRows(ctx context.Context, where string) error {
+	count := "SELECT COUNT(*) FROM " + m.src.QuotedTableName + " WHERE " + where
+	_, covering, err := QueryIndex(ctx, m.db, count)
+	if err != nil || !covering {
+		return err
+	}
+	return m.db.QueryRowContext(ctx, count).Scan(&m.rowsTotal)
+}
+
+// open starts the walk at watermark, or at the start of the key range when
+// watermark is empty. A watermark the chunker cannot resume from is skipped
+// with a warning: the walk then starts over, and finds the ranges an earlier
+// run moved already empty.
+func (m *mover) open(watermark string) error {
+	if watermark == "" {
+		return m.chunker.Open()
+	}
+	if err := m.chunker.OpenAtWatermark(watermark); err != nil {
+		m.logger.Warn("could not resume from checkpoint, starting from the beginning", "error", err)
+		return m.chunker.Open()
+	}
+	return nil
+}
+
+// run moves every chunk. It returns the first error, after the chunks in
+// flight finish.
+func (m *mover) run(ctx context.Context) error {
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(m.threads)
+	for gctx.Err() == nil {
+		chunk, err := m.chunker.Next()
+		if errors.Is(err, table.ErrTableIsRead) {
+			break
+		}
+		if err != nil {
+			g.Go(func() error { return err })
+			break
+		}
+		g.Go(func() error { return m.moveChunk(gctx, chunk) })
+	}
+	return g.Wait()
+}
+
+// moveChunk moves one chunk, retrying failed transactions with backoff.
+func (m *mover) moveChunk(ctx context.Context, chunk *table.Chunk) error {
+	m.throttler.BlockWait(ctx)
+	start := time.Now()
+	var rows int64
+	var err error
+	for i := range chunkRetries {
+		if rows, err = m.moveChunkOnce(ctx, chunk); err == nil {
+			break
+		}
+		m.logger.Warn("could not move chunk", "chunk", chunk.String(), "attempt", i+1, "error", err)
+		time.Sleep(time.Duration(i*rand.IntN(10)) * time.Millisecond)
+	}
+	if err != nil {
+		return fmt.Errorf("could not move chunk %s after %d attempts: %w", chunk.String(), chunkRetries, err)
+	}
+	m.rowsMoved.Add(uint64(rows))
+	m.chunker.Feedback(chunk, time.Since(start), uint64(rows))
+	return nil
+}
+
+// moveChunkOnce copies a chunk to the staging table, checks the copy, and
+// deletes the chunk from the source, in one transaction. It returns the number
+// of rows moved.
+func (m *mover) moveChunkOnce(ctx context.Context, chunk *table.Chunk) (int64, error) {
+	tx, err := m.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }() // a no-op after Commit
+	// The shared next-key locks keep rows from changing or entering the chunk
+	// until it is deleted. INSERT IGNORE leaves a row whose key is already
+	// staged; the checksum, which counts only this try's rows, then fails.
+	res, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT IGNORE INTO %s (%s, %s) SELECT %s, %d FROM %s FORCE INDEX (%s) WHERE %s FOR SHARE",
+		m.stage.QuotedTableName, m.columns, sqlescape.EscapeIdentifier(tryNumColumn),
+		m.columns, m.tryNum, m.src.QuotedTableName, sqlescape.EscapeIdentifier(m.key), chunk.String(),
+	))
+	if err != nil {
+		return 0, fmt.Errorf("could not copy chunk: %w", err)
+	}
+	copied, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := m.verifyChunk(ctx, tx, chunk); err != nil {
+		return 0, err
+	}
+	res, err = tx.ExecContext(ctx, "DELETE FROM "+m.src.QuotedTableName+" WHERE "+chunk.String())
+	if err != nil {
+		return 0, fmt.Errorf("could not delete chunk from source: %w", err)
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if deleted != copied {
+		return 0, fmt.Errorf("chunk %s: copied %d rows but would delete %d", chunk.String(), copied, deleted)
+	}
+	return copied, tx.Commit()
+}
+
+// verifyChunk checks that the rows this try staged for the chunk match the
+// chunk in the source.
+func (m *mover) verifyChunk(ctx context.Context, tx *sql.Tx, chunk *table.Chunk) error {
+	var srcSum, stageSum, srcCount, stageCount int64
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT BIT_XOR(CRC32(CONCAT(%s))), COUNT(*) FROM %s WHERE %s",
+		m.srcChecksum, m.src.QuotedTableName, chunk.String(),
+	)).Scan(&srcSum, &srcCount); err != nil {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT BIT_XOR(CRC32(CONCAT(%s))), COUNT(*) FROM %s WHERE %s AND %s = %d",
+		m.stageChecksum, m.stage.QuotedTableName, chunk.String(), sqlescape.EscapeIdentifier(tryNumColumn), m.tryNum,
+	)).Scan(&stageSum, &stageCount); err != nil {
+		return err
+	}
+	if srcSum != stageSum || srcCount != stageCount {
+		return fmt.Errorf("checksum mismatch for chunk %s: source %d (%d rows), staged %d (%d rows)",
+			chunk.String(), srcSum, srcCount, stageSum, stageCount)
+	}
+	return nil
+}
+
+// lowWatermark returns the chunker's low watermark: every key below it is staged.
+func (m *mover) lowWatermark() (string, error) {
+	return m.chunker.GetLowWatermark()
+}
+
+// progress describes how many rows are moved.
+func (m *mover) progress() string {
+	moved := m.rowsMoved.Load()
+	if m.rowsTotal == 0 {
+		return fmt.Sprintf("%d rows moved", moved)
+	}
+	return fmt.Sprintf("%d/%d rows moved (%.2f%%)", moved, m.rowsTotal, float64(moved)/float64(m.rowsTotal)*100)
+}

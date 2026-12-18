@@ -17,7 +17,7 @@ func init() {
 	// connection of its own. A move and a sync have no PhasePreRun: they
 	// check every source and target they connected to at PhasePreflight. A
 	// migration runs the preflight registration too, against its source.
-	register(check{name: "version", run: versionCheck, phases: PhasePreRun | PhasePreflight, runtimes: Migration | Move | Sync})
+	register(check{name: "version", run: versionCheck, phases: PhasePreRun | PhasePreflight, runtimes: Migration | Move | Sync | Archive})
 }
 
 // versionCheck requires MySQL 8.0 or later on every server the run uses.

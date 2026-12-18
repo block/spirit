@@ -27,6 +27,7 @@ cd cmd/spirit && go build
 ./spirit lint --help
 ./spirit diff --help
 ./spirit fmt --help
+./spirit archive --help
 ```
 
 Spirit uses [Kong](https://github.com/alecthomas/kong) for CLI argument parsing with subcommands. The CLI structs are defined in `pkg/migration/`, `pkg/move/`, and `pkg/lint/` respectively.
@@ -153,7 +154,7 @@ The project uses golangci-lint v2 with `gofmt` and `goimports` formatters enable
 
 ```
 cmd/
-  spirit/     → Single CLI entry point with subcommands: migrate, move, lint, diff, fmt
+  spirit/     → Single CLI entry point with subcommands: migrate, move, sync, lint, diff, fmt, archive
 
 pkg/
   migration/  → Orchestrator for single-table schema changes (main entry point)
@@ -168,6 +169,7 @@ pkg/
   statement/  → SQL parsing via pkg/parser (ALTER, CREATE, DROP, RENAME)
   lint/       → Static analysis framework for schemas and DDL (built-in linters)
   fmt/        → Schema file formatter (canonicalize CREATE TABLE .sql files)
+  archive/    → Row archiver: moves the rows a query matches into a staging table, one chunk per transaction, then renames it to the destination
   throttler/  → Rate limiting interface (noop, mock, replica-lag based)
   status/     → State machine and progress reporting
   runtime/    → Runner pieces shared by the triplet: status block, Progress report, fatal change-feed handler, Run lifecycle

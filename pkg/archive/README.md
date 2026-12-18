@@ -1,0 +1,25 @@
+# archive
+
+Package `archive` implements `spirit archive`: it moves the rows a `SELECT` matches out of a table and into a new table. User documentation is in [docs/archive.md](../../docs/archive.md).
+
+## Files
+
+| File | Contents |
+|------|----------|
+| `archive.go` | The Kong CLI binding (`Archive`) |
+| `runner.go` | `Runner`: connects, takes the advisory lock, runs the checks, walks the source, and publishes the result. Implements `status.Task` so `status.WatchTask` writes the periodic status and checkpoint |
+| `mover.go` | `mover`: the per-chunk transaction (copy with `try_num`, checksum, delete, commit) |
+| `stage.go` | `stageTable`: the `_<dest>_stage` table's lifecycle — create or continue, `try_num` numbering, column checks, and the final rename |
+| `query.go` | Query parsing and validation, and folding of time functions such as `NOW()` |
+| `explain.go` | Choosing the index to walk from `EXPLAIN FORMAT=JSON` |
+
+## Invariants
+
+- A row is in exactly one of the source and the staging table at every commit: each chunk copies, verifies and deletes in one transaction, and fails if the delete count differs from the copy count.
+- The checksum compares the source chunk with the staging rows of the current try only (`try_num`). The staging table can hold rows an earlier try moved from a key range this try walks again.
+- The checkpoint (`pkg/checkpoint`, `_<table>_archive_chkpnt`) is an optimization. Ignoring it is always safe: the walk then finds the already-moved ranges empty.
+- The destination is created only by the final `RENAME`, so it is complete or absent.
+
+## Origin
+
+This package replaces the standalone polt archiver. It keeps polt's per-chunk move and `try_num` design and drops its S3/Parquet destinations, its separate stage and archive commands, its run IDs and its audit database.
