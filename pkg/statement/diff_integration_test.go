@@ -257,7 +257,7 @@ func TestDiffIntegrationKeyBlockSize(t *testing.T) {
 
 // A table created from `year(4)` is stored as a plain `year`, so it must diff
 // clean against the declaration it was created from. Without
-// yearDisplayWidthNormalizer the diff emits `MODIFY COLUMN ... year(4)` on
+// yearDisplayWidthCanonicalizer the diff emits `MODIFY COLUMN ... year(4)` on
 // every run.
 func TestDiffIntegrationYearDisplayWidthCreatedAsDeclared(t *testing.T) {
 	const declaredSQL = "CREATE TABLE diff_year_width (" +
@@ -295,7 +295,7 @@ func TestDiffIntegrationYearDisplayWidthConverges(t *testing.T) {
 
 // A literal default on a year column is stored as a four-digit year, so a table
 // created from these declarations must diff clean against them. Without
-// yearDefaultNormalizer the diff emits `MODIFY COLUMN ... DEFAULT 99` against
+// yearDefaultCanonicalizer the diff emits `MODIFY COLUMN ... DEFAULT 99` against
 // the live '1999' on every run.
 func TestDiffIntegrationYearDefaultCreatedAsDeclared(t *testing.T) {
 	const declaredSQL = "CREATE TABLE diff_year_default (" +
@@ -701,7 +701,7 @@ func TestDiffIntegrationDescIndex(t *testing.T) {
 
 // A table created with an fsp of 0 in its timestamp defaults is stored without
 // it, so it must diff clean against the declaration it was created from.
-// Without timestampFspZeroNormalizer the diff emits `MODIFY ... DEFAULT
+// Without timestampFspZeroCanonicalizer the diff emits `MODIFY ... DEFAULT
 // current_timestamp(0)` on every run.
 func TestDiffIntegrationTimestampFspZeroCreatedAsDeclared(t *testing.T) {
 	const declaredSQL = "CREATE TABLE diff_fsp_zero (" +
@@ -1702,11 +1702,11 @@ func TestDiffIntegrationBooleanKeywordDefaultAcrossFoldingTypes(t *testing.T) {
 // The types that store the keyword as something other than 1/0, with the
 // reading that puts each out of scope of the keyword fold. scaled decimal pads
 // the keyword to its scale, which belongs to numeric canonicalization:
-// numericDefaultNormalizer folds it to the padded value, so the table created
+// numericDefaultCanonicalizer folds it to the padded value, so the table created
 // from the declaration has nothing left to apply. binary is excluded too,
-// because it pads the keyword to the column width; binaryDefaultBytesNormalizer
+// because it pads the keyword to the column width; binaryDefaultBytesCanonicalizer
 // folds it instead, and TestDiffIntegrationDefaultLiteralMatchesLive/BinaryDefaultBytes covers it. year
-// reads the keyword as a year (TRUE stores '2001'); yearDefaultNormalizer folds
+// reads the keyword as a year (TRUE stores '2001'); yearDefaultCanonicalizer folds
 // it, and TestDiffIntegrationYearDefaultCreatedAsDeclared covers it.
 //
 // enum and set are excluded too but are deliberately not fixtures here. They
@@ -1729,7 +1729,7 @@ func TestDiffIntegrationBooleanKeywordDefaultOnExcludedTypes(t *testing.T) {
 
 // A ZEROFILL integer's default is stored padded to the display width, so a
 // table created from those declarations must diff clean against them. Without
-// zerofillDefaultNormalizer the diff emits `MODIFY ... DEFAULT 5` against the
+// zerofillDefaultCanonicalizer the diff emits `MODIFY ... DEFAULT 5` against the
 // live '0000000005' on every run.
 //
 // A width that is unwritten or 0 is stored as the type's unsigned default
@@ -2412,7 +2412,7 @@ func TestDiffIntegrationEnumSetBareUTF8MB4ConvergesThroughRestore(t *testing.T) 
 
 // A TEXT(M) or BLOB(M) column is stored as the smallest type that holds M
 // bytes, so a table created from those declarations must diff clean against
-// them. Without textBlobLengthNormalizer the diff emits `MODIFY COLUMN ...
+// them. Without textBlobLengthCanonicalizer the diff emits `MODIFY COLUMN ...
 // text` (or blob) against the live tinytext: a real type change on a table
 // created exactly as declared.
 func TestDiffIntegrationTextBlobLengthCreatedAsDeclared(t *testing.T) {
@@ -3591,7 +3591,7 @@ func TestDiffIntegrationFloatDefaultChangeUnderOneReport(t *testing.T) {
 // TestDiffIntegrationTemporalDefaultTruncateFractional verifies, under the
 // default sql_mode and under TIME_TRUNCATE_FRACTIONAL, that a temporal
 // DEFAULT a diff emits stores the value MySQL reads for the written literal
-// under the session's own mode, and that temporalDefaultNormalizer reads a
+// under the session's own mode, and that temporalDefaultCanonicalizer reads a
 // fraction past the column's precision only where the two modes agree. MySQL
 // rounds such a fraction by default and truncates it under that mode; the
 // rule cannot see the session of the CREATE, and reading the literal under
@@ -3667,7 +3667,7 @@ func TestDiffIntegrationTemporalDefaultTruncateFractional(t *testing.T) {
 				// differently is left as written, so it compares unequal to
 				// the live value under either mode, the same MODIFY is emitted
 				// again, and applying it changes nothing.
-				require.Len(t, again, 1, "a literal MySQL rounds under one sql_mode and truncates under the other keeps diffing; if this converges now, update temporalDefaultNormalizer's doc")
+				require.Len(t, again, 1, "a literal MySQL rounds under one sql_mode and truncates under the other keeps diffing; if this converges now, update temporalDefaultCanonicalizer's doc")
 				assert.Contains(t, again[0].Statement, "MODIFY COLUMN `c` ")
 				assert.Contains(t, again[0].Statement, "DEFAULT "+c.target[strings.LastIndex(c.target, "DEFAULT ")+len("DEFAULT "):len(c.target)-1], "the literal as written")
 				execStatements(t, db, again)

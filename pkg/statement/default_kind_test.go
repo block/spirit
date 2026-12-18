@@ -13,7 +13,7 @@ import (
 // separates them, and every later decision — whether to quote on emission,
 // whether a keyword can be folded — reads it rather than the characters.
 //
-// The kind is recorded before the normalization rules run, and the keyword fold
+// The kind is recorded before the canonicalization rules run, and the keyword fold
 // rewrites it, so the cases below are written on types the fold leaves alone:
 // json for the string forms and datetime for the keyword, where no rule
 // rewrites what the parser recorded.
@@ -133,13 +133,13 @@ func TestUnknownDefaultKindKeepsHeuristicEmission(t *testing.T) {
 // A hex literal is emitted bare. Quoted, it would be the text x'1a' rather than
 // the byte it spells: MySQL rejects that on a column too narrow for the text,
 // and stores the text itself on a column wide enough for it. The parse runs
-// without the normalization rules, which rewrite a hex default on every type
+// without the canonicalization rules, which rewrite a hex default on every type
 // that stores it as something else (the integer, decimal, float, binary, bit
 // and character types) to the value each stores.
 func TestHexLiteralDefaultIsEmittedBare(t *testing.T) {
-	registered := normalizers
-	normalizers = nil
-	t.Cleanup(func() { normalizers = registered })
+	registered := canonicalizers
+	canonicalizers = nil
+	t.Cleanup(func() { canonicalizers = registered })
 	for _, column := range []string{
 		"`a` int DEFAULT 0x1A",
 		"`a` int DEFAULT x'1a'",

@@ -776,7 +776,7 @@ func (a *AbstractStatement) ColumnCollationChange(column string, current, tableD
 		change.DeclaredAs = spelledAs
 		ct := &CreateTable{TableOptions: tableOptionsFor(defaults)}
 		ct.Columns = Columns{ct.parseColumn(colDef)}
-		binaryAttributeNormalizer{}.Normalize(ct)
+		binaryAttributeCanonicalizer{}.Canonicalize(ct)
 		redeclared := &ct.Columns[0]
 		if !redeclared.CarriesCharset() {
 			change.After = CharsetCollation{}
@@ -802,7 +802,7 @@ func (a *AbstractStatement) ColumnCollationChange(column string, current, tableD
 // StoredEnumSetMembers returns the members MySQL stores for an ENUM or SET
 // column definition in this ALTER TABLE: as written when the column's charset
 // resolves to binary, and with the trailing spaces of each stripped otherwise
-// (see enumSetMemberSpacesNormalizer). The charset resolves the way
+// (see enumSetMemberSpacesCanonicalizer). The charset resolves the way
 // ColumnCollationChange resolves it, with one difference MySQL makes: CONVERT
 // TO CHARACTER SET does not convert a column that declares the binary charset,
 // so its members keep their spaces.

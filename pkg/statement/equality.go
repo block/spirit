@@ -22,7 +22,7 @@ import (
 //
 // Column-level CHECK constraints are intentionally NOT compared here: the
 // parser hoists them into table-level CreateTable.Constraints (see
-// columnCheckNormalizer), so they are diffed by diffConstraints instead. This
+// columnCheckCanonicalizer), so they are diffed by diffConstraints instead. This
 // matches MySQL's SHOW CREATE TABLE, which always reports CHECKs at table
 // level, and keeps a re-diff convergent.
 func columnExtendedAttributesEqual(a, b *Column) bool {
@@ -433,7 +433,7 @@ func reorganizedPartitions(source, target *PartitionOptions) ([]string, []Partit
 // set of values, regardless of which partition holds each one. A
 // multi-column LIST COLUMNS value counts as one value (its whole tuple).
 //
-// A value left as an expression (one partitionBoundConstantNormalizer could
+// A value left as an expression (one partitionBoundConstantCanonicalizer could
 // not fold) disqualifies the run. Its text says nothing about the value
 // MySQL stored: UNIX_TIMESTAMP('2030-01-01 00:00:00') evaluates by the
 // session time zone, so the same text can name a different value when the

@@ -208,7 +208,7 @@ func tpParseSeverity(value, key string) (Severity, error) {
 // that an undeterminable collation can be skipped rather than mistaken for a
 // difference.
 //
-// The members of an enum or set come from the normalized column, which holds
+// The members of an enum or set come from the canonicalized column, which holds
 // them as MySQL stores them (a non-binary member loses its trailing spaces).
 // The AST keeps them as written.
 func tpCanonicalType(col *statement.Column) string {
