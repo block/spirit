@@ -76,16 +76,41 @@ func referencesPrivilegeCheck(ctx context.Context, r Resources, logger *slog.Log
 	if err != nil {
 		return fmt.Errorf("read grants to check foreign key privileges: %w", err)
 	}
-	var missing []string
+	var missing []TableName
 	for _, parent := range parents {
 		if !holdsReferences(grants, parent.schema, parent.table, foldCase) {
-			missing = append(missing, fmt.Sprintf("`%s`.`%s`", parent.schema, parent.table))
+			missing = append(missing, TableName{Schema: parent.schema, Table: parent.table})
 		}
 	}
 	if len(missing) == 0 {
 		return nil
 	}
-	return refuse(fmt.Errorf("insufficient privileges to create table `%s`: its foreign keys need REFERENCES on %s. Grant it to the user, then run the statement again", stmt.Table, strings.Join(missing, ", ")))
+	return refuse(&MissingReferencesError{Table: stmt.Table, Parents: missing})
+}
+
+// TableName names a table by its schema and name.
+type TableName struct {
+	Schema string
+	Table  string
+}
+
+// MissingReferencesError is the refusal of a CREATE TABLE whose foreign keys
+// reference tables the user holds no REFERENCES privilege on. A caller that
+// words the refusal itself finds it with errors.As.
+type MissingReferencesError struct {
+	// Table is the table the statement creates.
+	Table string
+	// Parents are the referenced tables the user lacks REFERENCES on, in the
+	// order the statement names them.
+	Parents []TableName
+}
+
+func (e *MissingReferencesError) Error() string {
+	parents := make([]string, len(e.Parents))
+	for i, parent := range e.Parents {
+		parents[i] = fmt.Sprintf("%q.%q", parent.Schema, parent.Table)
+	}
+	return fmt.Sprintf("insufficient privileges to create table %q: its foreign keys need REFERENCES on %s. Grant it to the user, then run the statement again", e.Table, strings.Join(parents, ", "))
 }
 
 // tableRef names a table by schema and name.
