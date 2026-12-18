@@ -29,16 +29,16 @@ func versionCheck(ctx context.Context, r Resources, logger *slog.Logger) error {
 		if src.DB == nil {
 			return r.sourceError(i, errors.New("database connection is not initialized"))
 		}
-		if !isMySQLSupported(ctx, src.DB) {
-			return r.sourceError(i, errMySQLVersion)
+		if err := requireMySQL8(ctx, src.DB); err != nil {
+			return r.sourceError(i, err)
 		}
 	}
 	for i, target := range r.Targets {
 		if target.DB == nil {
 			return fmt.Errorf("target %d: database connection is not initialized", i)
 		}
-		if !isMySQLSupported(ctx, target.DB) {
-			return fmt.Errorf("target %d: %w", i, errMySQLVersion)
+		if err := requireMySQL8(ctx, target.DB); err != nil {
+			return fmt.Errorf("target %d: %w", i, err)
 		}
 	}
 	return nil
@@ -78,18 +78,25 @@ func preRunVersionCheck(ctx context.Context, r Resources) error {
 	if err := db.PingContext(ctx); err != nil {
 		return err
 	}
-	if !isMySQLSupported(ctx, db) {
+	return requireMySQL8(ctx, db)
+}
+
+// requireMySQL8 returns errMySQLVersion unless the server is MySQL 8.0 or
+// later (including 8.4, 9.x, etc.). When the version cannot be read, it
+// returns that error instead, so a canceled context or a lost connection is
+// not reported as an old server.
+func requireMySQL8(ctx context.Context, db *sql.DB) error {
+	var majorVersion int
+	if err := db.QueryRowContext(ctx, "SELECT SUBSTRING_INDEX(version(), '.', 1)").Scan(&majorVersion); err != nil {
+		return fmt.Errorf("could not read the MySQL version: %w", err)
+	}
+	return supportedMajor(majorVersion)
+}
+
+// supportedMajor returns errMySQLVersion for a major version before 8.
+func supportedMajor(major int) error {
+	if major < 8 {
 		return errMySQLVersion
 	}
 	return nil
-}
-
-// isMySQLSupported returns true if the MySQL version is 8.0 or later.
-// Spirit supports MySQL 8.0+ (including 8.4, 9.x, etc.)
-func isMySQLSupported(ctx context.Context, db *sql.DB) bool {
-	var majorVersion int
-	if err := db.QueryRowContext(ctx, "SELECT SUBSTRING_INDEX(version(), '.', 1)").Scan(&majorVersion); err != nil {
-		return false // can't tell
-	}
-	return majorVersion >= 8
 }
