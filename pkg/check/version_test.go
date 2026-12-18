@@ -23,11 +23,19 @@ func TestVersion(t *testing.T) {
 		Credentials: Credentials{Host: cfg.Addr, Username: cfg.User, Password: cfg.Passwd},
 		phase:       PhasePreRun,
 	}
-	err = versionCheck(t.Context(), r, slog.Default())
-	if requireMySQL8(t.Context(), db) == nil {
-		require.NoError(t, err) // all looks good of course.
-	} else {
-		require.Error(t, err)
+	// The tests run against MySQL 8.0 or later only.
+	require.NoError(t, versionCheck(t.Context(), r, slog.Default()))
+	require.NoError(t, requireMySQL8(t.Context(), db))
+}
+
+// TestSupportedMajor covers the version comparison, which needs no server
+// older than the ones the tests run against.
+func TestSupportedMajor(t *testing.T) {
+	for _, major := range []int{0, 5, 7} {
+		require.ErrorIs(t, supportedMajor(major), errMySQLVersion, "major %d", major)
+	}
+	for _, major := range []int{8, 9, 26} {
+		require.NoError(t, supportedMajor(major), "major %d", major)
 	}
 }
 
@@ -54,9 +62,6 @@ func TestVersionOnConnections(t *testing.T) {
 	db, err := sql.Open("block-mysql", testutils.DSN())
 	require.NoError(t, err)
 	t.Cleanup(func() { utils.CloseAndLog(db) })
-	if requireMySQL8(t.Context(), db) != nil {
-		t.Skip("needs MySQL 8.0 or later")
-	}
 	for _, runtime := range []Runtime{Migration, Move, Sync} {
 		require.Contains(t, Checks(runtime, PhasePreflight), "version", "runtime %d", runtime)
 	}
@@ -84,6 +89,12 @@ func TestVersionOnConnections(t *testing.T) {
 	r.Targets = nil
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
+	err = versionCheck(canceled, r, slog.Default())
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, errMySQLVersion)
+	// The same through the target path, which a move and a sync use.
+	r.Sources = nil
+	r.Targets = []applier.Target{{DB: db}}
 	err = versionCheck(canceled, r, slog.Default())
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotErrorIs(t, err, errMySQLVersion)

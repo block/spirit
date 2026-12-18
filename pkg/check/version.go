@@ -90,7 +90,12 @@ func requireMySQL8(ctx context.Context, db *sql.DB) error {
 	if err := db.QueryRowContext(ctx, "SELECT SUBSTRING_INDEX(version(), '.', 1)").Scan(&majorVersion); err != nil {
 		return fmt.Errorf("could not read the MySQL version: %w", err)
 	}
-	if majorVersion < 8 {
+	return supportedMajor(majorVersion)
+}
+
+// supportedMajor returns errMySQLVersion for a major version before 8.
+func supportedMajor(major int) error {
+	if major < 8 {
 		return errMySQLVersion
 	}
 	return nil
