@@ -140,7 +140,8 @@ func TestNullRejectedColumns(t *testing.T) {
 		{where: "a IS NULL", want: nil},
 		{where: "a <=> 5", want: nil},
 		{where: "a < 5 OR b < 5", want: nil},
-		{where: "NOT (a IS NULL)", want: nil}, // rejects NULL, but is not read
+		{where: "a IS NOT NULL XOR b IS NOT NULL", want: nil}, // true when a is NULL and b is not
+		{where: "NOT (a IS NULL)", want: nil},                 // rejects NULL, but is not read
 		{where: "IFNULL(a, 0) < 5", want: nil},
 	} {
 		t.Run(tc.where, func(t *testing.T) {

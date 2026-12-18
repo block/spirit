@@ -544,6 +544,12 @@ func TestArchiveRefusesUnsafeSource(t *testing.T) {
 			query:   "SELECT * FROM orders FORCE INDEX (note) WHERE note = 'x' OR created_at < '2010-01-01'",
 			wantErr: "does not rule out NULL in note",
 		},
+		{
+			name:    "nullable second column of the index",
+			setup:   "ALTER TABLE orders ADD INDEX created_note (created_at, note)",
+			query:   "SELECT * FROM orders FORCE INDEX (created_note) WHERE created_at < '2010-01-01'",
+			wantErr: "does not rule out NULL in note",
+		},
 		{name: "try_num column", setup: "ALTER TABLE orders ADD COLUMN try_num INT", query: oldOrders, wantErr: "try_num"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -571,6 +577,20 @@ func TestArchiveWalksNullableKeyWhereRejectsNull(t *testing.T) {
 	assert.Equal(t, 4290, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
 	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE note = 'x' AND created_at < '2010-01-01'"))
 	assert.Equal(t, 710, count(t, db, "SELECT COUNT(*) FROM orders WHERE note IS NULL"))
+	assert.Equal(t, 1710, count(t, db, "SELECT COUNT(*) FROM orders"))
+}
+
+// TestArchiveWalksNullableSecondColumn walks an index whose second column is
+// nullable, with a WHERE clause that rejects NULL in it.
+func TestArchiveWalksNullableSecondColumn(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	testutils.RunSQLInDatabase(t, dbName, "ALTER TABLE orders ADD INDEX created_note (created_at, note)")
+	cfg := testConfig(t, dbName, "SELECT * FROM orders FORCE INDEX (created_note) WHERE created_at < '2010-01-01' AND note IS NOT NULL")
+	cfg.TargetChunkTime = time.Millisecond // many chunks
+	require.NoError(t, runArchive(t, cfg))
+
+	assert.Equal(t, 4290, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE created_at < '2010-01-01' AND note IS NOT NULL"))
 	assert.Equal(t, 1710, count(t, db, "SELECT COUNT(*) FROM orders"))
 }
 
