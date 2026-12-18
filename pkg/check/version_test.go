@@ -1,6 +1,7 @@
 package check
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"testing"
@@ -23,7 +24,7 @@ func TestVersion(t *testing.T) {
 		phase:       PhasePreRun,
 	}
 	err = versionCheck(t.Context(), r, slog.Default())
-	if isMySQLSupported(t.Context(), db) {
+	if requireMySQL8(t.Context(), db) == nil {
 		require.NoError(t, err) // all looks good of course.
 	} else {
 		require.Error(t, err)
@@ -53,7 +54,7 @@ func TestVersionOnConnections(t *testing.T) {
 	db, err := sql.Open("block-mysql", testutils.DSN())
 	require.NoError(t, err)
 	t.Cleanup(func() { utils.CloseAndLog(db) })
-	if !isMySQLSupported(t.Context(), db) {
+	if requireMySQL8(t.Context(), db) != nil {
 		t.Skip("needs MySQL 8.0 or later")
 	}
 	for _, runtime := range []Runtime{Migration, Move, Sync} {
@@ -67,14 +68,25 @@ func TestVersionOnConnections(t *testing.T) {
 	}
 	require.NoError(t, versionCheck(t.Context(), r, slog.Default()))
 
-	// A closed pool cannot report a version, which counts as unsupported.
+	// A closed pool cannot report a version. The check returns that error, not
+	// errMySQLVersion: the server's version is unknown, not too old.
 	closed, err := sql.Open("block-mysql", testutils.DSN())
 	require.NoError(t, err)
 	require.NoError(t, closed.Close())
 	r.Targets = []applier.Target{{DB: db}, {DB: closed}}
-	require.EqualError(t, versionCheck(t.Context(), r, slog.Default()), "target 1: MySQL 8.0 or later is required")
+	require.EqualError(t, versionCheck(t.Context(), r, slog.Default()), "target 1: could not read the MySQL version: sql: database is closed")
 	r.Sources = []Endpoint{{DB: closed}}
-	require.EqualError(t, versionCheck(t.Context(), r, slog.Default()), "source 0: MySQL 8.0 or later is required")
+	require.EqualError(t, versionCheck(t.Context(), r, slog.Default()), "source 0: could not read the MySQL version: sql: database is closed")
+
+	// A run canceled during the check keeps context.Canceled in the chain, so
+	// its caller can tell a cancel from a failure.
+	r.Sources = []Endpoint{{DB: db}}
+	r.Targets = nil
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = versionCheck(canceled, r, slog.Default())
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, errMySQLVersion)
 	r.Sources = []Endpoint{{}}
 	require.EqualError(t, versionCheck(t.Context(), r, slog.Default()), "source 0: database connection is not initialized")
 }
