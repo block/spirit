@@ -70,11 +70,15 @@ const (
 	// BindBit is a bit-value literal (0b101 or b'101'). Value is a []byte.
 	BindBit
 	// BindDate is a DATE '...' literal. Value is the quoted text, a string.
+	// The template drops the DATE keyword, so a caller that executes the
+	// statement must bind the value as a date, not as a string: MySQL types
+	// DATE_ADD(?, INTERVAL 1 DAY) by its argument.
 	BindDate
 	// BindTime is a TIME '...' literal. Value is the quoted text, a string.
+	// As with BindDate, bind it as a time, not as a string.
 	BindTime
 	// BindTimestamp is a TIMESTAMP '...' literal. Value is the quoted text,
-	// a string.
+	// a string. As with BindDate, bind it as a datetime, not as a string.
 	BindTimestamp
 	// BindList is a collapsed IN list. Value is nil; Bind.List holds the
 	// list's values. MySQL has no list parameter: a caller that executes
@@ -208,7 +212,10 @@ func syntaxError(err error) error {
 // These stay in the template, following the positions Vitess's normalizer
 // leaves alone, plus the ones where MySQL only accepts a literal:
 //   - NULL, TRUE and FALSE;
-//   - ORDER BY and GROUP BY ordinals (ORDER BY 1);
+//   - ORDER BY and GROUP BY ordinals (ORDER BY 1), also when written in
+//     parentheses or with a unary plus (ORDER BY (+1)), which MySQL reads
+//     as the same position;
+//   - the path of JSON_VALUE;
 //   - window frame bounds (ROWS 1 PRECEDING); a ? written in one is
 //     still an input marker with its own Bind;
 //   - type lengths in CAST, CONVERT and WEIGHT_STRING, and the charset of
@@ -219,7 +226,9 @@ func syntaxError(err error) error {
 //     identifiers.
 //
 // A charset introducer moves from the template to Bind.Charset, because
-// MySQL rejects an introducer before a marker.
+// MySQL rejects an introducer before a marker. The DATE, TIME and TIMESTAMP
+// keywords of a temporal literal move to Bind.Kind in the same way, so a
+// caller that executes the statement must bind each value with its type.
 //
 // Values are not deduplicated: each ? has its own Bind, as MySQL prepared
 // statements require. Multi-row INSERT ... VALUES lists are not collapsed.
@@ -402,19 +411,36 @@ func (nz *parameterizer) Enter(n ast.Node) (ast.Node, bool) {
 				return nz.newMarker(b), true
 			}
 		}
+	case *ast.FrameBound:
+		// Frame bounds define the window, not data (Vitess skips them too),
+		// so their literals stay. A ? in one is still an input marker.
+		nz.inFrame++
+	}
+	nz.keepLiterals(n)
+	return n, false
+}
+
+// keepLiterals registers the literal children of n that must stay in the
+// template, because MySQL's grammar takes only a literal there or reads it
+// as something other than a value.
+func (nz *parameterizer) keepLiterals(n ast.Node) {
+	switch n := n.(type) {
+	case *ast.FuncCallExpr:
 		nz.keepFuncArgs(n)
+	case *ast.JSONValueExpr:
+		// MySQL accepts only a string literal as the path.
+		nz.keep = append(nz.keep, n.Path)
+	case *ast.ByItem:
+		if v := parenthesizedOrdinal(n.Expr); v != nil {
+			nz.keep = append(nz.keep, v)
+		}
 	case *ast.AggregateFuncExpr:
 		// GROUP_CONCAT stores its SEPARATOR, a literal in MySQL's grammar,
 		// as its last argument.
 		if strings.EqualFold(n.F, ast.AggFuncGroupConcat) && len(n.Args) > 0 {
 			nz.keep = append(nz.keep, n.Args[len(n.Args)-1])
 		}
-	case *ast.FrameBound:
-		// Frame bounds define the window, not data (Vitess skips them too),
-		// so their literals stay. A ? in one is still an input marker.
-		nz.inFrame++
 	}
-	return n, false
 }
 
 // refuse returns ErrNotParameterizable for a construct whose literals are
@@ -486,6 +512,31 @@ func (nz *parameterizer) numberInputParams() {
 	slices.SortFunc(params, func(a, b *marker) int { return a.Offset - b.Offset })
 	for i, m := range params {
 		m.bind.Param = i
+	}
+}
+
+// parenthesizedOrdinal returns the integer literal of an ORDER BY or GROUP
+// BY item written as (2), +2 or any nesting of the two, or nil. MySQL reads
+// it as a column position, like the bare 2 that the parser already turns
+// into an ast.PositionExpr, while (?) would sort by a constant.
+func parenthesizedOrdinal(e ast.ExprNode) *ast.ValueExpr {
+	for {
+		switch n := e.(type) {
+		case *ast.ParenthesesExpr:
+			e = n.Expr
+		case *ast.UnaryOperationExpr:
+			if n.Op != opcode.Plus {
+				return nil
+			}
+			e = n.V
+		case *ast.ValueExpr:
+			if n.Kind() == ast.KindInt64 || n.Kind() == ast.KindUint64 {
+				return n
+			}
+			return nil
+		default:
+			return nil
+		}
 	}
 }
 

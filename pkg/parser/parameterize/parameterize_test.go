@@ -18,6 +18,7 @@ import (
 	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/parser/format"
 	"github.com/block/spirit/pkg/parser/mysql"
+	"github.com/block/spirit/pkg/parser/opcode"
 	"github.com/block/spirit/pkg/parser/parameterize"
 )
 
@@ -210,6 +211,18 @@ var cases = []struct {
 		binds:    []string{"INT:3", "INT:4", `STRING:"k"`},
 	},
 	{
+		rule:     "an ordinal in parentheses or after a unary plus stays; a non-integer there does not",
+		in:       "SELECT a, b FROM t GROUP BY ((1)) ORDER BY (+2), +(2), (2.0)",
+		template: "SELECT `a`,`b` FROM `t` GROUP BY ((1)) ORDER BY (+2),+(2),(?)",
+		binds:    []string{"DECIMAL:2.0"},
+	},
+	{
+		rule:     "a ! after a comparison gets a space, which MySQL needs",
+		in:       "UPDATE t SET a = !1 WHERE b <> !c AND d = !2",
+		template: "UPDATE `t` SET `a`= !? WHERE `b`!= !`c` AND `d`= !?",
+		binds:    []string{"INT:1", "INT:2"},
+	},
+	{
 		rule:     "ordinal in a set operation's ORDER BY stays",
 		in:       "SELECT a FROM t UNION ALL SELECT 1 FROM u ORDER BY 1 LIMIT 3",
 		template: "SELECT `a` FROM `t` UNION ALL SELECT ? FROM `u` ORDER BY 1 LIMIT ?",
@@ -340,10 +353,10 @@ var cases = []struct {
 		binds:    []string{"INT:1"},
 	},
 	{
-		rule:     "JSON_VALUE without DEFAULT is parameterized (with DEFAULT it is refused)",
-		in:       "SELECT JSON_VALUE(a, '$.k' RETURNING CHAR(10) NULL ON EMPTY ERROR ON ERROR) FROM t",
-		template: "SELECT JSON_VALUE(`a`, ? RETURNING CHAR(10) NULL ON EMPTY ERROR ON ERROR) FROM `t`",
-		binds:    []string{`STRING:"$.k"`},
+		rule:     "JSON_VALUE's path stays, because MySQL takes only a literal there (with DEFAULT it is refused)",
+		in:       "SELECT JSON_VALUE(a, '$.k' RETURNING CHAR(10) NULL ON EMPTY ERROR ON ERROR) FROM t WHERE b = 'x'",
+		template: "SELECT JSON_VALUE(`a`, '$.k' RETURNING CHAR(10) NULL ON EMPTY ERROR ON ERROR) FROM `t` WHERE `b`=?",
+		binds:    []string{`STRING:"x"`},
 	},
 	{
 		rule:     "a ? in a frame bound is an input marker; the bound's literals stay",
@@ -630,7 +643,11 @@ func (lf *literalFinder) walk(v reflect.Value, parent any, idx, n int) {
 			lf.check(ve, parent, idx, n)
 			return
 		}
-		lf.walk(v.Elem(), v.Interface(), -1, 0)
+		next := v.Interface()
+		if _, ok := parent.(*ast.ByItem); ok && transparentInByItem(next) {
+			next = parent
+		}
+		lf.walk(v.Elem(), next, -1, 0)
 	case reflect.Struct:
 		if v.Type() == frameBoundType {
 			return // frame bounds are kept
@@ -645,6 +662,19 @@ func (lf *literalFinder) walk(v reflect.Value, parent any, idx, n int) {
 			lf.walk(v.Index(j), parent, j, v.Len())
 		}
 	}
+}
+
+// transparentInByItem reports whether n, directly under an ORDER BY or GROUP
+// BY item, leaves an integer literal below it an ordinal: MySQL reads (2)
+// and +2 there as the position 2.
+func transparentInByItem(n any) bool {
+	switch n := n.(type) {
+	case *ast.ParenthesesExpr:
+		return true
+	case *ast.UnaryOperationExpr:
+		return n.Op == opcode.Plus
+	}
+	return false
 }
 
 func (lf *literalFinder) check(v *ast.ValueExpr, parent any, idx, n int) {
@@ -662,6 +692,14 @@ func (lf *literalFinder) check(v *ast.ValueExpr, parent any, idx, n int) {
 	case *ast.AggregateFuncExpr:
 		if strings.EqualFold(p.F, ast.AggFuncGroupConcat) && idx == n-1 {
 			return
+		}
+	case *ast.JSONValueExpr:
+		if p.Path == ast.ExprNode(v) {
+			return
+		}
+	case *ast.ByItem:
+		if v.Kind() == ast.KindInt64 || v.Kind() == ast.KindUint64 {
+			return // an ordinal (see transparentInByItem)
 		}
 	}
 	lf.extractable = append(lf.extractable, fmt.Sprintf("%T[%d]: %v", parent, idx, v.GetValue()))

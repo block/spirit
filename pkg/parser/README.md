@@ -76,7 +76,10 @@ syntax. Forking lets us:
   lines). `RestoreStringEscapeBackslash` now only affects unquoted
   output. `TRIM(NULL FROM x)` restores its explicit `NULL` remstr
   (upstream drops it, which changes the result and, without a direction,
-  restores `TRIM(FROM x)`, which does not parse). ENUM and SET columns restore an explicit charset, binary
+  restores `TRIM(FROM x)`, which does not parse). A `!` written after
+  `<`, `=` or `>` restores with a space before it (`a= !b`): MySQL's
+  lexer reads `=!`, `<!`, `<>!` and similar pairs as one operator and
+  rejects it, and upstream writes no space. ENUM and SET columns restore an explicit charset, binary
   included (`ENUM('a','b') CHARACTER SET BINARY`); upstream writes a
   column charset only for CHAR/VARCHAR/TEXT, so the restored DDL created
   the column in the table's default charset. Every MySQL 8.0/8.4
@@ -123,7 +126,8 @@ a parse error carries no input text, and statements other than SELECT,
 set operations, INSERT/REPLACE, UPDATE, DELETE and CALL are refused, as
 are constructs that take only literals (`INTO OUTFILE`, `JSON_TABLE`,
 `JSON_VALUE ... DEFAULT`). The positions that stay literal (ORDER BY
-ordinals, CAST lengths, frame bounds, ...) follow Vitess's normalizer and are listed on
+ordinals, CAST lengths, frame bounds, the JSON_VALUE path, ...) follow
+Vitess's normalizer and MySQL's grammar, and are listed on
 `parameterize.Stmt`. Vitess and TiDB call this operation normalizing; it
 is unrelated to the CREATE TABLE normalization rules in `pkg/statement`.
 
