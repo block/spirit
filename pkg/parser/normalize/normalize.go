@@ -30,9 +30,13 @@ var (
 	// more than one statement.
 	ErrStatementCount = errors.New("normalize: input must hold exactly one statement")
 	// ErrNotParameterizable is returned for a statement that this package does
-	// not parameterize (see Stmt). The error names the statement's
-	// AST type.
+	// not parameterize (see Stmt). The error names the statement's AST type
+	// or the construct that was refused.
 	ErrNotParameterizable = errors.New("normalize: statement is not parameterizable")
+	// ErrRestore is returned when the rewritten statement cannot be
+	// rendered. The restore error is not wrapped: it can quote the input
+	// (an unknown charset name, for example).
+	ErrRestore = errors.New("normalize: restore failed")
 )
 
 // Kind is the type of a value extracted from a statement.
@@ -172,11 +176,19 @@ func syntaxError(err error) error {
 //
 // Only SELECT (including TABLE and VALUES), UNION/EXCEPT/INTERSECT, INSERT,
 // REPLACE, UPDATE, DELETE and CALL are parameterized. Any other statement
-// returns ErrNotParameterizable and is left unchanged: DDL literals are part
-// of the schema, not data, and other statements carry values outside
-// expressions (account passwords, replication credentials, SET values) that
-// a template could leak. The caller decides what to log for them. Any
-// other error can leave stmt partly rewritten.
+// returns ErrNotParameterizable: DDL literals are part of the schema, not
+// data, and other statements carry values outside expressions (account
+// passwords, replication credentials, SET values) that a template could
+// leak. So do these constructs, which MySQL accepts only with literals and
+// which return ErrNotParameterizable wherever they appear:
+//   - SELECT ... INTO OUTFILE and INTO DUMPFILE (the file name and the
+//     FIELDS and LINES strings);
+//   - JSON_TABLE (its paths and column defaults);
+//   - JSON_VALUE ... DEFAULT <value> ON EMPTY / ON ERROR.
+//
+// A statement refused with ErrNotParameterizable is left unchanged, and the
+// caller decides what to log for it. Any other error can leave stmt partly
+// rewritten.
 //
 // These literals are extracted:
 //   - integer, decimal, float, string, hex and bit literals, including
@@ -195,7 +207,8 @@ func syntaxError(err error) error {
 // leaves alone, plus the ones where MySQL only accepts a literal:
 //   - NULL, TRUE and FALSE;
 //   - ORDER BY and GROUP BY ordinals (ORDER BY 1);
-//   - window frame bounds (ROWS 1 PRECEDING);
+//   - window frame bounds (ROWS 1 PRECEDING); a ? written in one is
+//     still an input marker with its own Bind;
 //   - type lengths in CAST, CONVERT and WEIGHT_STRING, and the charset of
 //     CONVERT ... USING and CHAR ... USING;
 //   - the fractional-seconds precision of NOW(6) and its siblings;
@@ -220,7 +233,12 @@ func Stmt(stmt ast.StmtNode) (*Statement, error) {
 	default:
 		return nil, fmt.Errorf("%w: %T", ErrNotParameterizable, stmt)
 	}
-	nz := &normalizer{}
+	nz := &normalizer{preflight: true}
+	stmt.Accept(nz)
+	if nz.err != nil {
+		return nil, nz.err
+	}
+	nz.preflight = false
 	nz.markers, nz.order = nz.markersBuf[:0], nz.orderBuf[:0]
 	stmt.Accept(nz)
 
@@ -234,8 +252,8 @@ func Stmt(stmt ast.StmtNode) (*Statement, error) {
 	err := nz.err
 	if err == nil {
 		sb.Grow(64)
-		if rerr := stmt.Restore(format.NewRestoreCtx(templateRestoreFlags, &sb)); rerr != nil {
-			err = fmt.Errorf("normalize: restore: %w", rerr)
+		if stmt.Restore(format.NewRestoreCtx(templateRestoreFlags, &sb)) != nil {
+			err = ErrRestore
 		} else if len(nz.order) != len(nz.markers) {
 			err = fmt.Errorf("normalize: restored %d markers, extracted %d", len(nz.order), len(nz.markers))
 		}
@@ -305,7 +323,12 @@ type normalizer struct {
 	// call is the procedure of a CALL statement, whose name may shadow a
 	// built-in function without being one.
 	call *ast.FuncCallExpr
-	err  error
+	// inFrame counts the window frame bounds the walk is inside.
+	inFrame int
+	// preflight is set during the first walk, which only looks for
+	// constructs to refuse and changes nothing.
+	preflight bool
+	err       error
 	// Backing arrays that save two allocations for short statements.
 	markersBuf [4]*marker
 	orderBuf   [4]int
@@ -330,9 +353,13 @@ func (nz *normalizer) Enter(n ast.Node) (ast.Node, bool) {
 	if nz.err != nil {
 		return n, true
 	}
+	if nz.preflight {
+		nz.err = refuse(n)
+		return n, nz.err != nil
+	}
 	switch n := n.(type) {
 	case *ast.ValueExpr:
-		if slices.Contains(nz.keep, ast.ExprNode(n)) {
+		if nz.inFrame > 0 || slices.Contains(nz.keep, ast.ExprNode(n)) {
 			return n, true
 		}
 		if b, ok := literalBind(n); ok {
@@ -368,8 +395,10 @@ func (nz *normalizer) Enter(n ast.Node) (ast.Node, bool) {
 	case *ast.CallStmt:
 		nz.call = n.Procedure
 	case *ast.FuncCallExpr:
-		if b, ok := temporalBind(n); ok {
-			return nz.newMarker(b), true
+		if n != nz.call {
+			if b, ok := temporalBind(n); ok {
+				return nz.newMarker(b), true
+			}
 		}
 		nz.keepFuncArgs(n)
 	case *ast.AggregateFuncExpr:
@@ -379,10 +408,34 @@ func (nz *normalizer) Enter(n ast.Node) (ast.Node, bool) {
 			nz.keep = append(nz.keep, n.Args[len(n.Args)-1])
 		}
 	case *ast.FrameBound:
-		// Frame bounds define the window, not data (Vitess skips them too).
-		return n, true
+		// Frame bounds define the window, not data (Vitess skips them too),
+		// so their literals stay. A ? in one is still an input marker.
+		nz.inFrame++
 	}
 	return n, false
+}
+
+// refuse returns ErrNotParameterizable for a construct whose literals are
+// not expressions (or must stay literals), so a template would either leak
+// them or not parse.
+func refuse(n ast.Node) error {
+	switch n := n.(type) {
+	case *ast.SelectIntoOption:
+		switch n.Tp {
+		case ast.SelectIntoOutfile:
+			return fmt.Errorf("%w: SELECT ... INTO OUTFILE", ErrNotParameterizable)
+		case ast.SelectIntoDumpfile:
+			return fmt.Errorf("%w: SELECT ... INTO DUMPFILE", ErrNotParameterizable)
+		case ast.SelectIntoVars:
+		}
+	case *ast.JSONTableExpr:
+		return fmt.Errorf("%w: JSON_TABLE", ErrNotParameterizable)
+	case *ast.JSONValueExpr:
+		if (n.OnEmpty != nil && n.OnEmpty.Default != nil) || (n.OnError != nil && n.OnError.Default != nil) {
+			return fmt.Errorf("%w: JSON_VALUE ... DEFAULT", ErrNotParameterizable)
+		}
+	}
+	return nil
 }
 
 // keepFuncArgs registers the arguments of a built-in function that are
@@ -407,6 +460,9 @@ func (nz *normalizer) keepFuncArgs(f *ast.FuncCallExpr) {
 
 // Leave implements ast.Visitor.
 func (nz *normalizer) Leave(n ast.Node) (ast.Node, bool) {
+	if _, ok := n.(*ast.FrameBound); ok && !nz.preflight {
+		nz.inFrame--
+	}
 	return n, nz.err == nil
 }
 
@@ -516,8 +572,13 @@ func negatedBind(u *ast.UnaryOperationExpr) (Bind, bool) {
 }
 
 // temporalBind returns the Bind for a DATE, TIME or TIMESTAMP literal, which
-// the parser represents as a call to an internal function.
+// the parser represents as a call to an internal function. A quoted or
+// schema-qualified call with the same name is a user function; FuncCallExpr
+// restores it as a call, so it is left one.
 func temporalBind(f *ast.FuncCallExpr) (Bind, bool) {
+	if f.Tp != ast.FuncCallExprTypeKeyword || f.Schema.L != "" {
+		return Bind{}, false
+	}
 	var kind Kind
 	switch f.FnName.L {
 	case ast.DateLiteral:

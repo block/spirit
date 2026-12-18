@@ -120,7 +120,9 @@ that is safe to log (literals removed, comments dropped) and the extracted
 values, typed and in template order, for a planner that caches plans by
 template. It returns an error rather than a template it cannot vouch for:
 a parse error carries no input text, and statements other than SELECT,
-set operations, INSERT/REPLACE, UPDATE, DELETE and CALL are refused. The
+set operations, INSERT/REPLACE, UPDATE, DELETE and CALL are refused, as
+are constructs that take only literals (`INTO OUTFILE`, `JSON_TABLE`,
+`JSON_VALUE ... DEFAULT`). The
 positions that stay literal (ORDER BY ordinals, CAST lengths, frame
 bounds, ...) follow Vitess's normalizer and are listed on `normalize.Stmt`.
 

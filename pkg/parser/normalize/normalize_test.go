@@ -334,10 +334,34 @@ var normalizeCases = []struct {
 		valueOnly: true,
 	},
 	{
-		rule:     "INTO OUTFILE options are not expressions and stay",
-		in:       "SELECT a FROM t WHERE b = 1 INTO OUTFILE '/tmp/out.txt' FIELDS TERMINATED BY ','",
-		template: "SELECT `a` FROM `t` WHERE `b`=? INTO OUTFILE '/tmp/out.txt' FIELDS TERMINATED BY ','",
+		rule:     "SELECT ... INTO variables is parameterized (INTO OUTFILE is refused)",
+		in:       "SELECT a FROM t WHERE b = 1 INTO @v",
+		template: "SELECT `a` FROM `t` WHERE `b`=? INTO @`v`",
 		binds:    []string{"INT:1"},
+	},
+	{
+		rule:     "JSON_VALUE without DEFAULT is parameterized (with DEFAULT it is refused)",
+		in:       "SELECT JSON_VALUE(a, '$.k' RETURNING CHAR(10) NULL ON EMPTY ERROR ON ERROR) FROM t",
+		template: "SELECT JSON_VALUE(`a`, ? RETURNING CHAR(10) NULL ON EMPTY ERROR ON ERROR) FROM `t`",
+		binds:    []string{`STRING:"$.k"`},
+	},
+	{
+		rule:     "a ? in a frame bound is an input marker; the bound's literals stay",
+		in:       "SELECT SUM(a) OVER (ROWS ? PRECEDING), SUM(b) OVER (ORDER BY d RANGE BETWEEN INTERVAL ? DAY PRECEDING AND INTERVAL 2 DAY FOLLOWING) FROM t WHERE c = ? AND e = 5",
+		template: "SELECT SUM(`a`) OVER (ROWS BETWEEN ? PRECEDING AND CURRENT ROW),SUM(`b`) OVER (ORDER BY `d` RANGE BETWEEN INTERVAL ? DAY PRECEDING AND INTERVAL 2 DAY FOLLOWING) FROM `t` WHERE `c`=? AND `e`=?",
+		binds:    []string{"PARAM:0", "PARAM:1", "PARAM:2", "INT:5"},
+	},
+	{
+		rule:     "a quoted or qualified user function named like the internal DATE-literal function stays a call",
+		in:       "SELECT `'spirit``.(dateliteral`('x'), db1.`'spirit``.(dateliteral`('y') FROM t",
+		template: "SELECT `'spirit``.(dateliteral`(?),`db1`.`'spirit``.(dateliteral`(?) FROM `t`",
+		binds:    []string{`STRING:"x"`, `STRING:"y"`},
+	},
+	{
+		rule:     "a CALL procedure named like the internal DATE-literal function stays the procedure",
+		in:       "CALL `'spirit``.(dateliteral`('x')",
+		template: "CALL `'spirit``.(dateliteral`(?)",
+		binds:    []string{`STRING:"x"`},
 	},
 
 	// DML.
@@ -475,6 +499,15 @@ func TestNormalizeNotParameterizable(t *testing.T) {
 		"BEGIN",
 		"USE db1",
 		"LOAD DATA INFILE '/tmp/f' INTO TABLE t",
+		// Constructs that take only literals, refused wherever they appear.
+		"SELECT a FROM t WHERE b = 1 INTO OUTFILE '/tmp/secret' FIELDS TERMINATED BY ','",
+		"SELECT a FROM t INTO DUMPFILE '/tmp/secret'",
+		"SELECT a FROM t UNION SELECT b FROM u INTO OUTFILE '/tmp/secret'",
+		"INSERT INTO t SELECT * FROM (SELECT a FROM u INTO OUTFILE '/tmp/secret') AS d",
+		"SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (c INT PATH '$')) AS jt",
+		"SELECT * FROM t WHERE a IN (SELECT c FROM JSON_TABLE(t.j, '$[*]' COLUMNS (c INT PATH '$.secret')) AS jt)",
+		"SELECT JSON_VALUE(a, '$.k' DEFAULT 'secret' ON EMPTY) FROM t",
+		"UPDATE t SET b = JSON_VALUE(a, '$.k' DEFAULT 'secret' ON ERROR) WHERE c = 1",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := p.ParseOneStmt(sql, "", "")
@@ -485,6 +518,7 @@ func TestNormalizeNotParameterizable(t *testing.T) {
 			require.ErrorIs(t, err, normalize.ErrNotParameterizable)
 			assert.Nil(t, n)
 			assert.NotContains(t, err.Error(), "secret")
+			assert.NotContains(t, err.Error(), "/tmp")
 			assert.Equal(t, before, restore(t, stmt), "statement was modified")
 		})
 	}
@@ -503,6 +537,12 @@ func TestNormalizeErrorsCarryNoInput(t *testing.T) {
 
 	_, err = normalize.SQL(p, "")
 	require.ErrorIs(t, err, normalize.ErrStatementCount)
+
+	// The parser keeps an unknown charset name, and Restore's error for it
+	// quotes the name.
+	_, err = normalize.SQL(p, "SELECT CHAR(65 USING 'secret') FROM t")
+	require.ErrorIs(t, err, normalize.ErrRestore)
+	assert.Equal(t, "normalize: restore failed", err.Error())
 }
 
 // TestNormalizeMarkerOrder checks that a caller can find each marker's Bind
