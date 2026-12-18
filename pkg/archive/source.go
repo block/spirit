@@ -25,7 +25,7 @@ func checkSource(ctx context.Context, db *sql.DB, src *table.TableInfo, w *walk)
 	if err := checkNoDeleteTriggers(ctx, db, src); err != nil {
 		return err
 	}
-	if err := checkKeyNotNullable(ctx, db, src, w.Key); err != nil {
+	if err := checkKeyNotNullable(ctx, db, src, w); err != nil {
 		return err
 	}
 	return checkKeyTimeZone(ctx, db, src, w.Columns)
@@ -83,21 +83,31 @@ func checkNoDeleteTriggers(ctx context.Context, db *sql.DB, src *table.TableInfo
 	return fmt.Errorf("table %s has DELETE trigger %s, which would run for every archived row", src.TableName, trigger)
 }
 
-// checkKeyNotNullable refuses to walk an index with a nullable column. The
-// chunker's boundaries do not compare NULL, so the rows with a NULL key would
-// be in no chunk, and stay in the source while the archive reports success.
-func checkKeyNotNullable(ctx context.Context, db *sql.DB, src *table.TableInfo, key string) error {
-	var column string
-	err := db.QueryRowContext(ctx, `SELECT column_name FROM information_schema.statistics
-		WHERE table_schema = ? AND table_name = ? AND index_name = ? AND nullable = 'YES' ORDER BY seq_in_index LIMIT 1`,
-		src.SchemaName, src.TableName, key).Scan(&column)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
+// checkKeyNotNullable refuses to walk an index with a nullable column unless
+// the WHERE clause rejects NULL in it. A chunk bound that holds a NULL
+// compares as unknown, so the rows past it would be in no chunk, and stay in
+// the source while the archive reports success. The chunker takes its bounds
+// from rows the WHERE clause matches, so when the clause rejects NULL in
+// every nullable column of the index, no bound holds a NULL. No row with a
+// NULL there matches the clause either, so the walk leaves no row behind.
+func checkKeyNotNullable(ctx context.Context, db *sql.DB, src *table.TableInfo, w *walk) error {
+	columns, err := readIndexColumns(ctx, db, src, w.Key)
 	if err != nil {
-		return fmt.Errorf("could not read the columns of index %s: %w", key, err)
+		return err
 	}
-	return fmt.Errorf("the query uses index %s, whose column %s is nullable: the archive can only walk an index of NOT NULL columns", key, column)
+	stmt, err := ParseQuery(w.Folded)
+	if err != nil {
+		return err
+	}
+	rejected := nullRejectedColumns(stmt.Where)
+	for _, c := range columns {
+		walkable := !c.nullable || rejected[strings.ToLower(c.name)]
+		if !walkable {
+			return fmt.Errorf("the query uses index %s, whose column %s is nullable, and its WHERE clause does not rule out NULL in %s: add a condition such as `%s IS NOT NULL`, or walk an index of NOT NULL columns",
+				w.Key, c.name, c.name, c.name)
+		}
+	}
+	return nil
 }
 
 // utcZones are the time zone names that never change their offset.
@@ -155,20 +165,39 @@ func firstTimestampColumn(ctx context.Context, db *sql.DB, src *table.TableInfo,
 // indexColumns returns the columns of index key of src, then the columns of
 // its primary key: the columns a watermark of a walk of the index holds.
 func indexColumns(ctx context.Context, db *sql.DB, src *table.TableInfo, key string) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT column_name FROM information_schema.statistics
+	columns, err := readIndexColumns(ctx, db, src, key)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(columns)+len(src.KeyColumns))
+	for _, c := range columns {
+		names = append(names, c.name)
+	}
+	return append(names, src.KeyColumns...), nil
+}
+
+// indexColumn is a column of an index.
+type indexColumn struct {
+	name     string
+	nullable bool
+}
+
+// readIndexColumns returns the columns of index key, in index order.
+func readIndexColumns(ctx context.Context, db *sql.DB, src *table.TableInfo, key string) ([]indexColumn, error) {
+	rows, err := db.QueryContext(ctx, `SELECT column_name, nullable = 'YES' FROM information_schema.statistics
 		WHERE table_schema = ? AND table_name = ? AND index_name = ? ORDER BY seq_in_index`,
 		src.SchemaName, src.TableName, key)
 	if err != nil {
 		return nil, fmt.Errorf("could not read the columns of index %s: %w", key, err)
 	}
 	defer utils.CloseAndLog(rows)
-	var columns []string
+	var columns []indexColumn
 	for rows.Next() {
-		var column string
-		if err := rows.Scan(&column); err != nil {
+		var c indexColumn
+		if err := rows.Scan(&c.name, &c.nullable); err != nil {
 			return nil, err
 		}
-		columns = append(columns, column)
+		columns = append(columns, c)
 	}
-	return append(columns, src.KeyColumns...), rows.Err()
+	return columns, rows.Err()
 }

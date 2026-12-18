@@ -13,7 +13,7 @@ Package `archive` implements `spirit archive`: it moves the rows a `SELECT` matc
 | `query.go` | Query parsing and validation |
 | `fold.go` | Folding of time functions such as `NOW()` into literals, in the AST |
 | `resume.go` | The walk a checkpoint saves (folded query and index), and resuming it |
-| `source.go` | Refusing sources the archive cannot move rows out of safely: non-InnoDB, cascading foreign keys, DELETE triggers, nullable walk keys, TIMESTAMP walk keys in a zone that repeats an hour |
+| `source.go` | Refusing sources the archive cannot move rows out of safely: non-InnoDB, cascading foreign keys, DELETE triggers, nullable walk keys the WHERE clause does not reject NULL in, TIMESTAMP walk keys in a zone that repeats an hour |
 | `explain.go` | Choosing the index to walk from `EXPLAIN FORMAT=JSON` |
 
 ## Invariants
