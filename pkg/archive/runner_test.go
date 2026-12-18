@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,17 +156,36 @@ func TestArchiveMovesMatchingRows(t *testing.T) {
 	assert.False(t, hasTable(t, db, "_orders_archive_chkpnt"))
 }
 
-// A query may name its table with the archive's database, as a query written
-// for another tool often does. Any other database is refused.
+// A query may name its table, and its columns, with the archive's database,
+// as a query written for another tool often does. The archive runs the WHERE
+// clause against the source and the staging table without the qualifiers.
 func TestArchiveAcceptsTableInItsDatabase(t *testing.T) {
-	dbName, db := newOrdersDB(t)
-	other := testConfig(t, dbName, "SELECT * FROM other_db.orders WHERE created_at < '2010-01-01'")
-	_, err := NewRunner(other)
-	require.ErrorContains(t, err, `query reads other_db.orders, but the archive's database is "`+dbName+`"`)
+	for _, tc := range []struct{ name, query string }{
+		{name: "table", query: "SELECT * FROM `{db}`.orders WHERE created_at < '2010-01-01'"},
+		{name: "table and column", query: "SELECT * FROM `{db}`.orders WHERE `{db}`.orders.created_at < '2010-01-01'"},
+		{name: "column with table only", query: "SELECT * FROM `{db}`.orders WHERE orders.created_at < '2010-01-01'"},
+		{name: "alias", query: "SELECT * FROM `{db}`.orders AS o WHERE o.created_at < '2010-01-01'"},
+		{name: "column only", query: "SELECT * FROM orders WHERE `{db}`.orders.created_at < '2010-01-01'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbName, db := newOrdersDB(t)
+			require.NoError(t, runArchive(t, testConfig(t, dbName, strings.ReplaceAll(tc.query, "{db}", dbName))))
+			assert.Equal(t, 1000, count(t, db, "SELECT COUNT(*) FROM orders"))
+			assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+		})
+	}
+}
 
-	require.NoError(t, runArchive(t, testConfig(t, dbName, "SELECT * FROM `"+dbName+"`.orders WHERE created_at < '2010-01-01'")))
-	assert.Equal(t, 1000, count(t, db, "SELECT COUNT(*) FROM orders"))
-	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+// Any other database is refused, before the run connects. The database is
+// compared as written, so a qualifier in another case than Config.Database is
+// refused too, even on a server where lower_case_table_names makes MySQL
+// accept it.
+func TestArchiveRefusesTableInOtherDatabase(t *testing.T) {
+	for _, schema := range []string{"other_db", "TEST_DB"} {
+		cfg := testConfig(t, "test_db", "SELECT * FROM "+schema+".orders WHERE created_at < '2010-01-01'")
+		_, err := NewRunner(cfg)
+		require.ErrorContains(t, err, `query reads `+schema+`.orders, but the archive's database is "test_db"`)
+	}
 }
 
 func TestArchiveRefusesExistingDestination(t *testing.T) {
