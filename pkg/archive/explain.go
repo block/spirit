@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/block/mysql"
+	parsermysql "github.com/block/spirit/pkg/parser/mysql"
+	"github.com/block/spirit/pkg/utils"
 )
 
 var (
@@ -19,8 +23,8 @@ var (
 // QueryIndex returns the index MySQL uses for query, and whether that index
 // covers the query.
 func QueryIndex(ctx context.Context, db *sql.DB, query string) (index string, covering bool, err error) {
-	var plan string
-	if err := db.QueryRowContext(ctx, "EXPLAIN FORMAT=JSON "+query).Scan(&plan); err != nil {
+	plan, err := explainJSON(ctx, db, query)
+	if err != nil {
 		return "", false, err
 	}
 	var out explainOutput
@@ -41,6 +45,38 @@ func QueryIndex(ctx context.Context, db *sql.DB, query string) (index string, co
 		return tbl.PossibleKeys[0], tbl.UsingIndex, nil
 	}
 	return "", false, fmt.Errorf("%w: %s, message: %s", ErrNoIndex, query, out.QueryBlock.Message)
+}
+
+// explainJSON returns the EXPLAIN FORMAT=JSON output of query in the
+// version 1 layout. MySQL 8.3 added explain_json_format_version, and 9.x
+// defaults it to 2, a tree with no possible_keys. Older servers do not know
+// the variable and always use version 1. The variable can not be set with a
+// SET_VAR hint, so this sets it on its own connection and resets it before
+// the connection returns to the pool.
+func explainJSON(ctx context.Context, db *sql.DB, query string) (string, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer utils.CloseAndLog(conn)
+	if err := setExplainFormat(ctx, conn, "1"); err != nil {
+		return "", err
+	}
+	defer func() {
+		// Best effort: the EXPLAIN result is already read.
+		_ = setExplainFormat(context.WithoutCancel(ctx), conn, "DEFAULT")
+	}()
+	var plan string
+	err = conn.QueryRowContext(ctx, "EXPLAIN FORMAT=JSON "+query).Scan(&plan)
+	return plan, err
+}
+
+func setExplainFormat(ctx context.Context, conn *sql.Conn, value string) error {
+	_, err := conn.ExecContext(ctx, "SET SESSION explain_json_format_version = "+value)
+	if myErr, ok := errors.AsType[*mysql.MySQLError](err); ok && myErr.Number == parsermysql.ErrUnknownSystemVariable {
+		return nil
+	}
+	return err
 }
 
 type explainOutput struct {
