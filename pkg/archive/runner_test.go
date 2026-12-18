@@ -538,6 +538,12 @@ func TestArchiveRefusesUnsafeSource(t *testing.T) {
 		},
 		{name: "delete trigger", setup: "CREATE TRIGGER orders_ad AFTER DELETE ON orders FOR EACH ROW SET @deleted = OLD.id", query: oldOrders, wantErr: "DELETE trigger orders_ad"},
 		{name: "nullable key", setup: "ALTER TABLE orders ADD INDEX note (note)", query: "SELECT * FROM orders FORCE INDEX (note) WHERE note IS NULL", wantErr: "nullable"},
+		{
+			name:    "nullable key the WHERE clause does not reject NULL in",
+			setup:   "ALTER TABLE orders ADD INDEX note (note)",
+			query:   "SELECT * FROM orders FORCE INDEX (note) WHERE note = 'x' OR created_at < '2010-01-01'",
+			wantErr: "does not rule out NULL in note",
+		},
 		{name: "try_num column", setup: "ALTER TABLE orders ADD COLUMN try_num INT", query: oldOrders, wantErr: "try_num"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -549,6 +555,23 @@ func TestArchiveRefusesUnsafeSource(t *testing.T) {
 			assert.False(t, hasTable(t, db, "_orders_archive_chkpnt"))
 		})
 	}
+}
+
+// TestArchiveWalksNullableKeyWhereRejectsNull walks a nullable index whose
+// rows with a NULL key come first in index order. The WHERE clause rejects
+// NULL in the key, so the chunker's bounds, which it takes from rows the
+// clause matches, hold no NULL, and every matching row is moved.
+func TestArchiveWalksNullableKeyWhereRejectsNull(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	testutils.RunSQLInDatabase(t, dbName, "ALTER TABLE orders ADD INDEX note (note)")
+	cfg := testConfig(t, dbName, "SELECT * FROM orders FORCE INDEX (note) WHERE note = 'x' AND created_at < '2010-01-01'")
+	cfg.TargetChunkTime = time.Millisecond // many chunks
+	require.NoError(t, runArchive(t, cfg))
+
+	assert.Equal(t, 4290, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE note = 'x' AND created_at < '2010-01-01'"))
+	assert.Equal(t, 710, count(t, db, "SELECT COUNT(*) FROM orders WHERE note IS NULL"))
+	assert.Equal(t, 1710, count(t, db, "SELECT COUNT(*) FROM orders"))
 }
 
 // TestArchiveAllowsRestrictingForeignKey checks that a foreign key without a
