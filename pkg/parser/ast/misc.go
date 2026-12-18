@@ -2753,11 +2753,11 @@ func (n *TableOptimizerHint) checkCommentSafe() error {
 func writeHintString(ctx *format.RestoreCtx, str string) {
 	switch {
 	case ctx.Flags.HasStringSingleQuotesFlag():
-		_, _ = ctx.In.WriteString("'" + strings.ReplaceAll(str, "'", "''") + "'")
+		ctx.WritePlain("'" + strings.ReplaceAll(str, "'", "''") + "'")
 	case ctx.Flags.HasStringDoubleQuotesFlag():
-		_, _ = ctx.In.WriteString(`"` + strings.ReplaceAll(str, `"`, `""`) + `"`)
+		ctx.WritePlain(`"` + strings.ReplaceAll(str, `"`, `""`) + `"`)
 	default:
-		_, _ = ctx.In.WriteString(str)
+		ctx.WritePlain(str)
 	}
 }
 
