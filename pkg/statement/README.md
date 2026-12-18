@@ -429,6 +429,9 @@ A `PARTITION BY` carries the `SUBPARTITION BY` clause, partition and subpartitio
 
 `DeclarativeToImperative` pairs current and desired tables by name and refuses a schema that names the same table twice. Names match exactly unless `DiffOptions.LowerCaseTableNames` is nonzero. Set it to the target server's `@@lower_case_table_names`: on a server where it is 1 or 2, `orders` and `Orders` are the same table, and with the option at its default of 0 a case-only rename plans a `CREATE` the server refuses and a `DROP` of the live table. With it set, the two match, the `ALTER` names the table as it exists, and a foreign key reference that differs from the stored one only in case is not re-created. `spirit diff` sets it from `--source-dsn`.
 
+<!-- Kept so that links written before the rename to canonicalization still land on this section. -->
+<a id="normalization"></a>
+
 ## Canonicalization
 
 MySQL rewrites many constructs when it stores a table definition, so the form a human writes rarely matches what `SHOW CREATE TABLE` reports. Left unhandled, this produces **spurious diffs** — a schema file that says `active BOOLEAN` would appear to differ from the live `active tinyint(1)`, and a diff would emit a pointless `MODIFY COLUMN`. To prevent this, `ParseCreateTable` runs a pipeline of **canonicalization rules** over the parsed `CreateTable` before returning it, canonicalizing both sides so `Diff` compares like with like.
