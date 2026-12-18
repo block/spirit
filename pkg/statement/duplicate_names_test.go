@@ -65,7 +65,7 @@ func TestDiffRejectsRepeatedNames(t *testing.T) {
 }
 
 // Indexes and constraints MySQL names itself are not repeats: the index
-// normalizer names unnamed indexes uniquely, and unnamed CHECK constraints
+// canonicalizer names unnamed indexes uniquely, and unnamed CHECK constraints
 // stay unnamed until MySQL numbers them.
 func TestDiffAcceptsUnnamedIndexesAndConstraints(t *testing.T) {
 	source, err := ParseCreateTable("CREATE TABLE t (id int NOT NULL, x int, PRIMARY KEY (id))")
