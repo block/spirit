@@ -37,6 +37,8 @@ const (
 	Move
 	// Sync is a continuous sync of a schema (pkg/datasync).
 	Sync
+	// Archive moves the rows a query matches out of a table (pkg/archive).
+	Archive
 )
 
 // Phase is when in a run a check runs. A check registers for every phase it
@@ -258,7 +260,7 @@ func RunChecks(ctx context.Context, r Resources, logger *slog.Logger, phase Phas
 		return errors.New("check: Resources.Runtime is not set")
 	}
 	if !r.Runtime.valid() {
-		return fmt.Errorf("check: Resources.Runtime %d is not exactly one of Migration, Move or Sync", r.Runtime)
+		return fmt.Errorf("check: Resources.Runtime %d is not exactly one of Migration, Move, Sync or Archive", r.Runtime)
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -333,10 +335,10 @@ func (e Endpoint) schema() string {
 	return e.Config.DBName
 }
 
-// sourceError attributes err to source i. A migration has a single source, so
+// sourceError attributes err to source i. A migration or an archive has a single source, so
 // its errors are returned unchanged; a move names the source.
 func (r Resources) sourceError(i int, err error) error {
-	if r.Runtime == Migration {
+	if r.Runtime == Migration || r.Runtime == Archive {
 		return err
 	}
 	return fmt.Errorf("source %d: %w", i, err)
@@ -349,7 +351,7 @@ func (r Resources) tableError(table string, err error) error {
 
 // valid reports whether rt is exactly one of the runtimes.
 func (rt Runtime) valid() bool {
-	return rt == Migration || rt == Move || rt == Sync
+	return rt == Migration || rt == Move || rt == Sync || rt == Archive
 }
 
 // noun names the runtime's operation in an error message ("run a migration").
@@ -361,6 +363,8 @@ func (rt Runtime) noun() string {
 		return "move"
 	case Sync:
 		return "sync"
+	case Archive:
+		return "archive"
 	}
 	return "spirit operation"
 }
@@ -374,6 +378,8 @@ func (rt Runtime) participle() string {
 		return "moved"
 	case Sync:
 		return "synced"
+	case Archive:
+		return "archived"
 	}
 	return "processed"
 }

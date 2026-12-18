@@ -49,6 +49,18 @@ func TestNewDSNStrictSQLMode(t *testing.T) {
 	require.Equal(t, `"NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION"`, cfg.Params["sql_mode"])
 }
 
+// TestNewDSNServerTimeZone checks that ServerTimeZone gives the session the
+// server's global time_zone instead of UTC.
+func TestNewDSNServerTimeZone(t *testing.T) {
+	config := NewDBConfig()
+	config.ServerTimeZone = true
+	resp, err := newDSN("root:password@tcp(127.0.0.1:3306)/test", config)
+	require.NoError(t, err)
+	cfg, err := mysql.ParseDSN(resp)
+	require.NoError(t, err)
+	require.Equal(t, "@@GLOBAL.time_zone", cfg.Params["time_zone"])
+}
+
 // TestNewDSNMaxAllowedPacket checks that the driver takes its packet limit
 // from the server unless the DSN sets one, and that a connection reads the
 // server's value: the driver's fixed 64 MiB default refused statements the

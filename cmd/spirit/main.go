@@ -2,6 +2,7 @@ package main
 
 import (
 	"github.com/alecthomas/kong"
+	"github.com/block/spirit/pkg/archive"
 	"github.com/block/spirit/pkg/buildinfo"
 	"github.com/block/spirit/pkg/datasync"
 	spiritfmt "github.com/block/spirit/pkg/fmt"
@@ -26,6 +27,7 @@ var cli struct {
 	Lint    lint.LintCmd          `cmd:"" help:"Lint an entire MySQL schema."`
 	Diff    lint.DiffCmd          `cmd:"" help:"Diff two MySQL schemas and lint the changes."`
 	Fmt     spiritfmt.FmtCmd      `cmd:"" help:"Canonicalize CREATE TABLE .sql files by round-tripping through MySQL."`
+	Archive archive.Archive       `cmd:"" help:"Move the rows a query matches out of a table and into a new table."`
 }
 
 func main() {
