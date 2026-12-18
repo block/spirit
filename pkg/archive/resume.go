@@ -82,12 +82,36 @@ func (r *Runner) readCheckpoint(ctx context.Context) (*walk, string, error) {
 		return nil, "", fmt.Errorf("could not read checkpoint: %w", err)
 	}
 	var saved walk
-	if json.Unmarshal([]byte(rec.Statement), &saved) != nil || !r.continues(&saved) {
-		r.logger.Warn("ignoring the checkpoint of an archive with another query or destination", "checkpoint_statement", rec.Statement)
+	if err := json.Unmarshal([]byte(rec.Statement), &saved); err != nil {
+		r.logger.Warn("ignoring a checkpoint this version cannot read", "checkpoint_statement", rec.Statement)
+		return nil, "", nil
+	}
+	if err := r.checkNoUnfinishedArchive(ctx, &saved); err != nil {
+		return nil, "", err
+	}
+	if !r.continues(&saved) {
+		r.logger.Warn("ignoring the checkpoint of an archive with another query", "checkpoint_statement", rec.Statement)
 		return nil, "", nil
 	}
 	r.logger.Info("resuming from checkpoint", "checkpoint_age", rec.Age().Round(time.Second), "query", saved.Folded)
 	return &saved, rec.CopierWatermark, nil
+}
+
+// checkNoUnfinishedArchive refuses to start while saved, the checkpoint's
+// walk, is of an archive to another destination whose staging table exists.
+// That table holds the rows the archive moved so far, and this run would drop
+// the checkpoint that names it on success. A staging table that no longer
+// exists leaves nothing to finish.
+func (r *Runner) checkNoUnfinishedArchive(ctx context.Context, saved *walk) error {
+	if saved.Dest == r.cfg.DestTable {
+		return nil
+	}
+	unfinished, err := tableExists(ctx, r.db, r.cfg.Database, stageName(saved.Dest))
+	if err != nil || !unfinished {
+		return err
+	}
+	return fmt.Errorf("the archive of %q to %s is unfinished: its staging table %s holds rows already moved out of %s. Run that archive to %s to finish it first",
+		saved.Query, saved.Dest, stageName(saved.Dest), r.srcTable, saved.Dest)
 }
 
 // continues reports whether saved is a walk of this archive: the same query to

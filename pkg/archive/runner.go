@@ -239,7 +239,7 @@ func (r *Runner) newMover(ctx context.Context, src *table.TableInfo) (*mover, er
 	if err != nil {
 		return nil, err
 	}
-	if err := checkSource(ctx, r.db, src, w.Key); err != nil {
+	if err := checkSource(ctx, r.db, src, w); err != nil {
 		return nil, err
 	}
 	stage, tryNum, err := r.setUp(ctx, src)

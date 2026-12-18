@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/checkpoint"
+	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/assert"
@@ -266,13 +267,137 @@ func TestArchiveIgnoresCheckpointOfOtherDestination(t *testing.T) {
 	cfg := testConfig(t, dbName, oldOrders)
 	stopAfter(t, db, cfg, 3)
 	restoreStaged(t, dbName)
-	// So that the staging table is not new, which would also void the checkpoint.
-	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE _orders_archive_b_stage LIKE _orders_archive_stage")
+	// So that the staging table is not new, which would also void the
+	// checkpoint, and so that orders_archive has nothing left to finish.
+	testutils.RunSQLInDatabase(t, dbName, "RENAME TABLE _orders_archive_stage TO _orders_archive_b_stage")
+	testutils.RunSQLInDatabase(t, dbName, "DELETE FROM _orders_archive_b_stage")
 
 	cfg.DestTable = "orders_archive_b"
 	require.NoError(t, runArchive(t, cfg))
 	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE created_at < '2010-01-01'"))
 	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive_b"))
+}
+
+// TestArchiveRefusesWhileOtherDestinationUnfinished checks that a run to
+// another destination does not start while an archive of the source has rows
+// in its staging table: it would drop the checkpoint that names them.
+func TestArchiveRefusesWhileOtherDestinationUnfinished(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	cfg := testConfig(t, dbName, oldOrders)
+	staged := stopAfter(t, db, cfg, 3)
+
+	cfg.DestTable = "orders_archive_b"
+	require.ErrorContains(t, runArchive(t, cfg), "the archive of \""+oldOrders+"\" to orders_archive is unfinished")
+	assert.Equal(t, staged, count(t, db, "SELECT COUNT(*) FROM _orders_archive_stage"))
+	assert.False(t, hasTable(t, db, "_orders_archive_b_stage"))
+	assert.True(t, hasTable(t, db, "_orders_archive_chkpnt"))
+}
+
+// TestArchiveWritesCheckpointWhenFailing checks that a run that fails part
+// way records how far it got, for the next run to skip.
+func TestArchiveWritesCheckpointWhenFailing(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE _orders_archive_stage LIKE orders")
+	testutils.RunSQLInDatabase(t, dbName, "ALTER TABLE _orders_archive_stage ADD COLUMN try_num INT NOT NULL")
+	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO _orders_archive_stage (id, created_at, try_num) VALUES (4500, '1999-01-01', 1)")
+	cfg := testConfig(t, dbName, oldOrders)
+	cfg.Threads = 1
+
+	require.ErrorContains(t, runArchive(t, cfg), "checksum mismatch")
+	rec, err := checkpoint.NewTable(db, "_orders_archive_chkpnt", checkpoint.Persistent).ReadLatest(t.Context())
+	require.NoError(t, err)
+	assert.NotEmpty(t, rec.CopierWatermark)
+	assert.Contains(t, rec.Statement, `"dest":"orders_archive"`)
+}
+
+func TestArchiveRefusesNonInnoDBStagingTable(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE _orders_archive_stage LIKE orders")
+	testutils.RunSQLInDatabase(t, dbName, "ALTER TABLE _orders_archive_stage ENGINE=MyISAM, ADD COLUMN try_num INT NOT NULL")
+
+	require.ErrorContains(t, runArchive(t, testConfig(t, dbName, oldOrders)), "InnoDB")
+	assert.Equal(t, 6000, count(t, db, "SELECT COUNT(*) FROM orders"))
+}
+
+// TestArchiveLocksDestination checks that an archive does not start while
+// another holds the lock on its destination, and so on its staging table.
+func TestArchiveLocksDestination(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	dsn, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	dsn.DBName = dbName
+	lock, err := dbconn.NewAdvisoryLock(t.Context(), dsn.FormatDSN(), []*table.TableInfo{table.NewTableInfo(nil, dbName, "orders_archive")}, dbconn.NewDBConfig(), slog.Default())
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, lock.Close()) }()
+
+	require.ErrorIs(t, runArchive(t, testConfig(t, dbName, oldOrders)), dbconn.ErrLockHeld)
+	assert.Equal(t, 6000, count(t, db, "SELECT COUNT(*) FROM orders"))
+}
+
+// TestArchiveFoldsToTypedValues checks that a folded call keeps its type: in a
+// numeric context NOW() + 1 is a number like 20261218121455.
+func TestArchiveFoldsToTypedValues(t *testing.T) {
+	dbName, db := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE tn (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, a INT NOT NULL, KEY ka (a))")
+	testutils.RunSQLInDatabase(t, dbName, `INSERT INTO tn (a)
+		WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1000)
+		SELECT n + 1000 * k.k FROM seq, (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) AS k`)
+	query := "SELECT * FROM tn WHERE a < NOW() + 1"
+	require.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM ("+query+") x"))
+
+	cfg := testConfig(t, dbName, query)
+	cfg.DestTable = "tn_archive"
+	require.NoError(t, runArchive(t, cfg))
+	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM tn_archive"))
+}
+
+// TestArchiveAcceptsTimestampKeyInUTC checks that a TIMESTAMP walk key is
+// accepted in a time zone that never repeats an hour, as the test server's.
+func TestArchiveAcceptsTimestampKeyInUTC(t *testing.T) {
+	dbName, db := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE ev (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, ts TIMESTAMP NOT NULL, KEY ts (ts))")
+	testutils.RunSQLInDatabase(t, dbName, `INSERT INTO ev (ts)
+		WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1000)
+		SELECT FROM_UNIXTIME(1793516400 + n + 1000 * k.k) FROM seq, (SELECT 0 AS k UNION ALL SELECT 1 UNION ALL SELECT 2) AS k`)
+	if !fixedZone(stringValue(t, db, "SELECT @@global.time_zone"), stringValue(t, db, "SELECT @@system_time_zone")) {
+		t.Skip("the test server's time zone can repeat an hour")
+	}
+	cfg := testConfig(t, dbName, "SELECT * FROM ev WHERE ts < '2030-01-01'")
+	cfg.DestTable = "ev_archive"
+	require.NoError(t, runArchive(t, cfg))
+	assert.Equal(t, 3000, count(t, db, "SELECT COUNT(*) FROM ev_archive"))
+}
+
+func stringValue(t *testing.T, db *sql.DB, query string) string {
+	t.Helper()
+	var s string
+	require.NoError(t, db.QueryRowContext(t.Context(), query).Scan(&s))
+	return s
+}
+
+func TestFixedZone(t *testing.T) {
+	for _, tc := range []struct {
+		timeZone, systemTimeZone string
+		fixed                    bool
+	}{
+		{"+00:00", "", true},
+		{"-08:00", "", true},
+		{"UTC", "", true},
+		{"SYSTEM", "UTC", true},
+		{"SYSTEM", "PST", false},
+		{"America/Los_Angeles", "UTC", false},
+		{"Europe/London", "UTC", false},
+	} {
+		assert.Equal(t, tc.fixed, fixedZone(tc.timeZone, tc.systemTimeZone), "%s on a %s server", tc.timeZone, tc.systemTimeZone)
+	}
+}
+
+func TestBackoffStopsWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := time.Now()
+	require.ErrorIs(t, backoff(ctx, chunkRetries), context.Canceled)
+	assert.Less(t, time.Since(start), 100*time.Millisecond)
 }
 
 func TestArchiveIgnoresCheckpointWhenStageWasDropped(t *testing.T) {

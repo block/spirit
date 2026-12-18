@@ -28,6 +28,9 @@ func TestParseQuery(t *testing.T) {
 		{query: "SELECT id FROM t1 WHERE id < 10 GROUP BY id", wantErr: "GROUP BY clause"},
 		{query: "SELECT * FROM t1 WHERE id < 10 HAVING id > 5", wantErr: "HAVING clause"},
 		{query: "SELECT * FROM t1 PARTITION (p0) WHERE id < 10", wantErr: "named partitions"},
+		{query: "SELECT * FROM t1 WHERE id IN (SELECT id FROM t2)", wantErr: "subquery in its WHERE clause"},
+		{query: "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)", wantErr: "subquery in its WHERE clause"},
+		{query: "SELECT * FROM t1 WHERE (SELECT COUNT(*) FROM t2 h WHERE h.note = t1.note) > 0", wantErr: "subquery in its WHERE clause"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			_, err := ParseQuery(tc.query)
@@ -53,7 +56,7 @@ func TestFoldQueryReplacesTimeFunctions(t *testing.T) {
 	folded, err := foldQuery(t.Context(), db, "SELECT * FROM t1 WHERE created_at < NOW() - INTERVAL 1 DAY")
 	require.NoError(t, err)
 	assert.NotContains(t, strings.ToUpper(folded), "NOW()")
-	assert.Regexp(t, `DATE_SUB\('\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', INTERVAL 1 DAY\)`, folded)
+	assert.Regexp(t, `DATE_SUB\(TIMESTAMP\((_UTF8MB4)?'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'\), INTERVAL 1 DAY\)`, folded)
 }
 
 // TestFoldQueryReplacesOnlyCalls checks that folding changes the call, not the
@@ -78,7 +81,9 @@ func TestFoldQueryKeepsQueryWithoutTimeFunctions(t *testing.T) {
 func TestFoldQueryRejectsUnfoldableFunctions(t *testing.T) {
 	db := openTestDB(t)
 	_, err := foldQuery(t.Context(), db, "SELECT * FROM t1 WHERE id < RAND() * 100")
-	assert.ErrorContains(t, err, "rand")
+	require.ErrorContains(t, err, "rand")
+	_, err = foldQuery(t.Context(), db, "SELECT * FROM t1 WHERE note < RANDOM_BYTES(4)")
+	assert.ErrorContains(t, err, "random_bytes")
 }
 
 func TestQueryIndex(t *testing.T) {

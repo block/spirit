@@ -7,30 +7,34 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/spirit/pkg/parser"
 	"github.com/block/spirit/pkg/parser/ast"
 )
 
-// foldableFuncs are evaluated once, before the archive starts, and replaced by
-// their value. Without folding, a cutoff such as NOW() - INTERVAL 90 DAY would
-// move forward while the archive runs, and each chunk would match a different
-// set of rows. The list is from TiDB's function traits.
-var foldableFuncs = []string{
-	ast.Now,
-	ast.RandomBytes,
-	ast.CurrentTimestamp,
-	ast.UTCTime,
-	ast.Curtime,
-	ast.CurrentTime,
-	ast.UTCTimestamp,
-	ast.UnixTimestamp,
-	ast.Curdate,
-	ast.CurrentDate,
-	ast.UTCDate,
+// foldedTypes lists the functions that are evaluated once, before the archive
+// starts, and replaced by their value. Without folding, a cutoff such as
+// NOW() - INTERVAL 90 DAY would move forward while the archive runs, and each
+// chunk would match a different set of rows. Each maps to the function that
+// gives the value its type back, so that it means the same in a numeric
+// context: NOW() + 1 is a number, and '2026-12-18 12:14:54' + 1 is 2027.
+// UNIX_TIMESTAMP's value is a number already.
+var foldedTypes = map[string]string{
+	ast.Now:              "TIMESTAMP",
+	ast.CurrentTimestamp: "TIMESTAMP",
+	ast.UTCTimestamp:     "TIMESTAMP",
+	ast.Curdate:          "DATE",
+	ast.CurrentDate:      "DATE",
+	ast.UTCDate:          "DATE",
+	ast.Curtime:          "TIME",
+	ast.CurrentTime:      "TIME",
+	ast.UTCTime:          "TIME",
+	ast.UnixTimestamp:    "",
 }
 
 // unfoldableFuncs return a different value on every call, so a query that uses
 // them cannot select a stable set of rows.
 var unfoldableFuncs = []string{
+	ast.RandomBytes,
 	ast.Sysdate,
 	ast.FoundRows,
 	ast.Rand,
@@ -83,13 +87,32 @@ func evaluate(ctx context.Context, db *sql.DB, calls []*ast.FuncCallExpr) (map[*
 	}
 	values := make(map[*ast.FuncCallExpr]ast.ExprNode, len(calls))
 	for i, call := range calls {
-		var value any // a NULL result stays NULL
-		if results[i].Valid {
-			value = results[i].String
+		if values[call], err = typedLiteral(call, results[i]); err != nil {
+			return nil, err
 		}
-		values[call] = ast.NewValueExpr(value, "", "")
 	}
 	return values, nil
+}
+
+// typedLiteral returns the value of call as an expression of the call's type:
+// TIMESTAMP('...'), DATE('...'), TIME('...') or a number. A NULL stays NULL.
+func typedLiteral(call *ast.FuncCallExpr, value sql.NullString) (ast.ExprNode, error) {
+	if !value.Valid {
+		return ast.NewValueExpr(nil, "", ""), nil
+	}
+	text := value.String // a number, for UNIX_TIMESTAMP
+	if typeFunc := foldedTypes[strings.ToLower(call.FnName.String())]; typeFunc != "" {
+		quoted, err := restore(ast.NewValueExpr(value.String, "", ""))
+		if err != nil {
+			return nil, err
+		}
+		text = typeFunc + "(" + quoted + ")"
+	}
+	stmt, err := parser.New().ParseOneStmt("SELECT "+text, "", "")
+	if err != nil {
+		return nil, fmt.Errorf("could not parse the value %s of %s: %w", text, call.FnName.O, err)
+	}
+	return stmt.(*ast.SelectStmt).Fields.Fields[0].Expr, nil
 }
 
 func restoreAll(calls []*ast.FuncCallExpr) ([]string, error) {
@@ -122,7 +145,7 @@ func (v *funcCollector) Enter(in ast.Node) (ast.Node, bool) {
 		v.err = fmt.Errorf("query calls %s, which returns a different value on every call", name)
 		return in, true
 	}
-	if slices.Contains(foldableFuncs, name) && !readsColumn(call) {
+	if _, ok := foldedTypes[name]; ok && !readsColumn(call) {
 		v.calls = append(v.calls, call)
 		return in, true
 	}

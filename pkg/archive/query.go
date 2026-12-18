@@ -32,6 +32,9 @@ func ParseQuery(query string) (*ast.SelectStmt, error) {
 	if clause := limitingClause(stmt); clause != "" {
 		return nil, fmt.Errorf("query %q has a %s clause: the archive moves every row the WHERE clause matches", query, clause)
 	}
+	if hasSubquery(stmt.Where) {
+		return nil, fmt.Errorf("query %q has a subquery in its WHERE clause: the archive runs the clause against the staging table too, where a subquery would match other rows", query)
+	}
 	if _, err := queryTable(stmt); err != nil {
 		return nil, err
 	}
@@ -89,6 +92,27 @@ func whereClause(ctx context.Context, db *sql.DB, query string) (string, error) 
 	}
 	stmt.Where.Accept(unqualifier{})
 	return restore(stmt.Where)
+}
+
+// hasSubquery reports whether node holds a subquery. The archive runs the
+// WHERE clause without the query's table name or alias (see whereClause), so
+// a correlated subquery would lose its correlation.
+func hasSubquery(node ast.Node) bool {
+	v := &subqueryFinder{}
+	node.Accept(v)
+	return v.found
+}
+
+type subqueryFinder struct{ found bool }
+
+func (v *subqueryFinder) Enter(in ast.Node) (ast.Node, bool) {
+	_, isSubquery := in.(*ast.SubqueryExpr)
+	v.found = v.found || isSubquery
+	return in, v.found
+}
+
+func (v *subqueryFinder) Leave(in ast.Node) (ast.Node, bool) {
+	return in, true
 }
 
 // unqualifier removes the table and schema from column names. The query reads
