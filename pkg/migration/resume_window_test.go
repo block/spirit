@@ -97,10 +97,22 @@ func TestLimitToCheckpointMaxAge(t *testing.T) {
 			want:   contract.ResumeWindow{State: contract.ResumeWindowOpen, ResumeBy: created.Add(week)},
 		},
 		{
-			name:   "an unknown retention deadline stays unknown",
-			window: contract.ResumeWindow{State: contract.ResumeWindowOpen},
+			name:   "a window with no deadline gets none from the max age",
+			window: contract.ResumeWindow{State: contract.ResumeWindowNoDeadline},
 			now:    now,
-			want:   contract.ResumeWindow{State: contract.ResumeWindowOpen},
+			want:   contract.ResumeWindow{State: contract.ResumeWindowNoDeadline},
+		},
+		{
+			name:   "a window at risk gets no deadline from the max age",
+			window: contract.ResumeWindow{State: contract.ResumeWindowAtRisk},
+			now:    now,
+			want:   contract.ResumeWindow{State: contract.ResumeWindowAtRisk},
+		},
+		{
+			name:   "past the max age a window with no deadline is closed",
+			window: contract.ResumeWindow{State: contract.ResumeWindowNoDeadline},
+			now:    created.Add(week),
+			want:   contract.ResumeWindow{State: contract.ResumeWindowClosed},
 		},
 		{
 			name:   "past the max age the window is closed",

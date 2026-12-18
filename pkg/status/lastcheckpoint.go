@@ -28,35 +28,39 @@ import (
 //
 // Contains sync/atomic values, so it must not be copied after first use.
 type LastCheckpoint struct {
-	nanos        atomic.Int64
-	position     atomic.Pointer[string]
-	resumeWindow atomic.Pointer[contract.ResumeWindow]
+	nanos    atomic.Int64
+	position atomic.Pointer[string]
+	// progress holds a checkpoint's time and resume window in one value, so
+	// Progress never pairs them across two checkpoints.
+	progress atomic.Pointer[CheckpointProgress]
 }
 
 // Record marks a checkpoint as having just been persisted at position, which is
 // the opaque resume coordinate the change feed reported: a binlog file:offset,
 // a GTID set, or whatever an alternative source encodes.
+// Its resume window is unknown.
 func (c *LastCheckpoint) Record(position string) {
+	c.RecordWithResumeWindow(time.Now(), position, contract.ResumeWindow{})
+}
+
+// RecordWithResumeWindow marks a checkpoint as persisted at position at the
+// time at, with how long a run stopped after it could wait and still resume
+// from it.
+func (c *LastCheckpoint) RecordWithResumeWindow(at time.Time, position string, window contract.ResumeWindow) {
+	c.progress.Store(&CheckpointProgress{At: at, Resume: window})
 	c.position.Store(&position)
 	// Stored last so a reader that sees a fresh age never pairs it with the
 	// position from an older checkpoint.
-	c.nanos.Store(time.Now().UnixNano())
+	c.nanos.Store(at.UnixNano())
 }
 
-// RecordResumeWindow stores how long a run stopped after the last checkpoint
-// could wait and still resume from it. Runners that do not call it report an
-// unknown window.
-func (c *LastCheckpoint) RecordResumeWindow(window contract.ResumeWindow) {
-	c.resumeWindow.Store(&window)
-}
-
-// ResumeWindow returns what RecordResumeWindow last stored, or an unknown
-// window.
-func (c *LastCheckpoint) ResumeWindow() contract.ResumeWindow {
-	if w := c.resumeWindow.Load(); w != nil {
-		return *w
+// Progress reports the last checkpoint's time and resume window, both from the
+// same checkpoint, or the zero value before the first one.
+func (c *LastCheckpoint) Progress() CheckpointProgress {
+	if p := c.progress.Load(); p != nil {
+		return *p
 	}
-	return contract.ResumeWindow{}
+	return CheckpointProgress{}
 }
 
 // At returns when the last checkpoint was written, or the zero time if none has

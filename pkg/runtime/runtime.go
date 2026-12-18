@@ -226,10 +226,7 @@ func (s *Snapshot) Progress() status.Progress {
 		Copy:         copyProgress,
 		Checksum:     checksumProgress,
 		Tables:       s.Tables,
-		Checkpoint: status.CheckpointProgress{
-			At:     s.Checkpoint.At(),
-			Resume: s.Checkpoint.ResumeWindow(),
-		},
+		Checkpoint:   s.Checkpoint.Progress(),
 	}
 }
 

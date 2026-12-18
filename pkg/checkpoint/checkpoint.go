@@ -232,7 +232,7 @@ func (t *Table) Write(ctx context.Context, rec Record) error {
 	}
 	if !t.withoutPositionAt.Load() {
 		err := t.replace(ctx, rec, true)
-		if !IsIncompatible(err) {
+		if !isBadField(err) {
 			return err
 		}
 		t.withoutPositionAt.Store(true)
@@ -304,7 +304,7 @@ func (t *Table) replace(ctx context.Context, rec Record, withPositionAt bool) er
 // it reads with a zero PositionAt.
 func (t *Table) ReadLatest(ctx context.Context) (Record, error) {
 	rec, err := t.readLatest(ctx, true)
-	if IsIncompatible(err) {
+	if isBadField(err) {
 		return t.readLatest(ctx, false)
 	}
 	return rec, err
@@ -365,6 +365,14 @@ func (t *Table) Exists(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// isBadField reports whether err is MySQL's ER_BAD_FIELD_ERROR, which a table
+// without the position_at column returns. A missing table is not one: it is
+// not a table from an older version, and the caller reports it as it is.
+func isBadField(err error) bool {
+	myErr, ok := errors.AsType[*mysql.MySQLError](err)
+	return ok && myErr.Number == parsermysql.ErrBadField
 }
 
 // formatOptionalTime stores a time in a TEXT column as RFC3339, and the zero

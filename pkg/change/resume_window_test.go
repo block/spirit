@@ -87,9 +87,9 @@ func TestReadResumeWindow(t *testing.T) {
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 
-	settings, err := readBinlogRetentionSettings(t.Context(), db)
+	retention, err := ReadBinlogRetention(t.Context(), db)
 	require.NoError(t, err)
-	retention, source, expires := settings.retention()
+	require.True(t, retention.known)
 
 	positionAt := time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC)
 	binlogPosition, err := (&binlogClient{feedCore: feedCore{db: db}}).CurrentPosition(t.Context())
@@ -104,35 +104,88 @@ func TestReadResumeWindow(t *testing.T) {
 	}
 
 	for _, position := range positions {
-		window, err := ReadResumeWindow(t.Context(), db, position, positionAt)
+		window, err := ReadResumeWindow(t.Context(), db, position, positionAt, retention)
 		require.NoError(t, err)
-		assert.Equal(t, position, window.Position)
-		assert.Equal(t, positionAt, window.PositionAt)
-		assert.Equal(t, source, window.RetentionSource)
-		if expires {
-			assert.Equal(t, contract.ResumeWindowOpen, window.State)
-			assert.Equal(t, retention, window.Retention)
-			assert.Equal(t, positionAt.Add(retention), window.ResumeBy)
-		} else {
-			assert.Equal(t, contract.ResumeWindowNoExpiry, window.State)
-			assert.True(t, window.ResumeBy.IsZero())
-		}
+		assert.Equal(t, presentWindow(contract.ResumeWindow{Position: position, PositionAt: positionAt}, retention), window)
+		assert.NotEqual(t, contract.ResumeWindowClosed, window.State, position)
 
-		unknownTime, err := ReadResumeWindow(t.Context(), db, position, time.Time{})
+		// A retention that could not be read keeps the position present.
+		unknownRetention, err := ReadResumeWindow(t.Context(), db, position, positionAt, BinlogRetention{})
 		require.NoError(t, err)
-		assert.True(t, unknownTime.ResumeBy.IsZero(), "no deadline without the position's time")
+		assert.Equal(t, contract.ResumeWindowNoDeadline, unknownRetention.State)
+		assert.True(t, unknownRetention.ResumeBy.IsZero())
 	}
 
 	// A binlog file the server does not list, and a GTID set with transactions
 	// the server never executed, both start the copy over on resume.
 	for _, gone := range []string{"binlog.999999:4", "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"} {
-		window, err := ReadResumeWindow(t.Context(), db, gone, positionAt)
+		window, err := ReadResumeWindow(t.Context(), db, gone, positionAt, retention)
 		require.NoError(t, err)
 		assert.Equal(t, contract.ResumeWindowClosed, window.State, gone)
 		assert.True(t, window.ResumeBy.IsZero())
+
+		// A closed window stays closed when the retention is unknown.
+		window, err = ReadResumeWindow(t.Context(), db, gone, positionAt, BinlogRetention{})
+		require.NoError(t, err)
+		assert.Equal(t, contract.ResumeWindowClosed, window.State, gone)
 	}
 
-	window, err := ReadResumeWindow(t.Context(), db, "", positionAt)
+	window, err := ReadResumeWindow(t.Context(), db, "", positionAt, retention)
 	require.NoError(t, err)
 	assert.Equal(t, contract.ResumeWindowUnknown, window.State)
+}
+
+// TestPresentWindow pins the window of a position the source still has: a
+// deadline only when the retention and the position's time are both known and
+// the source purges on a schedule.
+func TestPresentWindow(t *testing.T) {
+	positionAt := time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	scheduled := BinlogRetention{known: true, duration: 3 * day, source: "binlog_expire_logs_seconds", expires: true}
+	tests := []struct {
+		name       string
+		retention  BinlogRetention
+		positionAt time.Time
+		want       contract.ResumeWindow
+	}{
+		{
+			name:       "scheduled purge",
+			retention:  scheduled,
+			positionAt: positionAt,
+			want: contract.ResumeWindow{State: contract.ResumeWindowOpen, PositionAt: positionAt,
+				ResumeBy: positionAt.Add(3 * day), Retention: 3 * day, RetentionSource: "binlog_expire_logs_seconds"},
+		},
+		{
+			name:       "unknown position time",
+			retention:  scheduled,
+			positionAt: time.Time{},
+			want: contract.ResumeWindow{State: contract.ResumeWindowNoDeadline,
+				Retention: 3 * day, RetentionSource: "binlog_expire_logs_seconds"},
+		},
+		{
+			name:       "unknown retention",
+			retention:  BinlogRetention{},
+			positionAt: positionAt,
+			want:       contract.ResumeWindow{State: contract.ResumeWindowNoDeadline, PositionAt: positionAt},
+		},
+		{
+			name:       "never purges",
+			retention:  BinlogRetention{known: true, source: "binlog_expire_logs_auto_purge"},
+			positionAt: positionAt,
+			want: contract.ResumeWindow{State: contract.ResumeWindowNoExpiry, PositionAt: positionAt,
+				RetentionSource: "binlog_expire_logs_auto_purge"},
+		},
+		{
+			name:       "RDS retention unset purges as soon as it can",
+			retention:  BinlogRetention{known: true, source: rdsRetentionSetting, expires: true},
+			positionAt: positionAt,
+			want: contract.ResumeWindow{State: contract.ResumeWindowAtRisk, PositionAt: positionAt,
+				RetentionSource: rdsRetentionSetting},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, presentWindow(contract.ResumeWindow{PositionAt: tt.positionAt}, tt.retention))
+		})
+	}
 }

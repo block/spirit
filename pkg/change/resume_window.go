@@ -16,6 +16,37 @@ import (
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 )
 
+// BinlogRetention is how long a server keeps binary logs before it purges them
+// on its own. The zero value is an unknown retention: ReadResumeWindow then
+// reports a present position with no deadline.
+type BinlogRetention struct {
+	known bool
+	// duration is the retention when the server purges on a schedule.
+	duration time.Duration
+	// source names the setting duration was read from.
+	source string
+	// expires is false when the server never purges binary logs on its own.
+	expires bool
+}
+
+// ReadBinlogRetention reads db's server's binlog retention. On Amazon RDS and
+// Aurora, which manage purging themselves, that retention is the
+// 'binlog retention hours' setting, and reading it needs EXECUTE on
+// mysql.rds_show_configuration. An error says the retention could not be read;
+// the caller may pass the zero BinlogRetention on to ReadResumeWindow.
+//
+// The retention rarely changes, so a caller that reads many windows, such as a
+// run that reads one after each checkpoint, can read it once and pass it to
+// each.
+func ReadBinlogRetention(ctx context.Context, db *sql.DB) (BinlogRetention, error) {
+	settings, err := readBinlogRetentionSettings(ctx, db)
+	if err != nil {
+		return BinlogRetention{}, err
+	}
+	duration, source, expires := settings.retention()
+	return BinlogRetention{known: true, duration: duration, source: source, expires: expires}, nil
+}
+
 // ReadResumeWindow reports whether position can still be resumed from on db's
 // server, and until when. position is a value Source.Position returned: a
 // binlog file:offset or a GTID set. positionAt is the source's commit time of
@@ -26,11 +57,9 @@ import (
 // The checks are the ones a resume makes: a binlog file:offset is present
 // while its file is listed by SHOW BINARY LOGS, and a GTID set while it covers
 // @@GLOBAL.gtid_purged and is contained in @@GLOBAL.gtid_executed. The deadline
-// is positionAt plus the server's binlog retention. On Amazon RDS and Aurora,
-// which manage purging themselves, that retention is the
-// 'binlog retention hours' setting, and reading it needs EXECUTE on
-// mysql.rds_show_configuration.
-func ReadResumeWindow(ctx context.Context, db *sql.DB, position string, positionAt time.Time) (contract.ResumeWindow, error) {
+// is positionAt plus retention, which ReadBinlogRetention reads. An error says
+// whether the position is present could not be read.
+func ReadResumeWindow(ctx context.Context, db *sql.DB, position string, positionAt time.Time, retention BinlogRetention) (contract.ResumeWindow, error) {
 	window := contract.ResumeWindow{Position: position, PositionAt: positionAt}
 	if position == "" {
 		return window, nil
@@ -43,22 +72,31 @@ func ReadResumeWindow(ctx context.Context, db *sql.DB, position string, position
 		window.State = contract.ResumeWindowClosed
 		return window, nil
 	}
-	settings, err := readBinlogRetentionSettings(ctx, db)
-	if err != nil {
-		return contract.ResumeWindow{}, err
+	return presentWindow(window, retention), nil
+}
+
+// presentWindow fills in window, for a position that is present on the
+// source, from the source's retention.
+func presentWindow(window contract.ResumeWindow, retention BinlogRetention) contract.ResumeWindow {
+	if !retention.known {
+		window.State = contract.ResumeWindowNoDeadline
+		return window
 	}
-	retention, source, expires := settings.retention()
-	window.RetentionSource = source
-	if !expires {
+	window.RetentionSource = retention.source
+	switch {
+	case !retention.expires:
 		window.State = contract.ResumeWindowNoExpiry
-		return window, nil
+	case retention.duration <= 0:
+		window.State = contract.ResumeWindowAtRisk
+	case window.PositionAt.IsZero():
+		window.State = contract.ResumeWindowNoDeadline
+		window.Retention = retention.duration
+	default:
+		window.State = contract.ResumeWindowOpen
+		window.Retention = retention.duration
+		window.ResumeBy = window.PositionAt.Add(retention.duration)
 	}
-	window.State = contract.ResumeWindowOpen
-	window.Retention = retention
-	if !positionAt.IsZero() {
-		window.ResumeBy = positionAt.Add(retention)
-	}
-	return window, nil
+	return window
 }
 
 // positionIsPresent reports whether a resume from position would find it on

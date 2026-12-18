@@ -74,3 +74,25 @@ func TestTableWithoutPositionAtStaysUsable(t *testing.T) {
 		require.True(t, got.PositionAt.IsZero())
 	}
 }
+
+// TestWriteToMissingTableKeepsPositionAt writes to a checkpoint table that does
+// not exist yet. The write fails as a missing table, and once the table is
+// created, later writes on the same handle still store the commit time.
+func TestWriteToMissingTableKeepsPositionAt(t *testing.T) {
+	db, schema := setup(t)
+	const name = "_ckpt_test_position_at_missing"
+	t.Cleanup(func() { _ = dbconn.Exec(t.Context(), db, "DROP TABLE IF EXISTS %n.%n", schema, name) })
+	require.NoError(t, dbconn.Exec(t.Context(), db, "DROP TABLE IF EXISTS %n", name))
+
+	tbl := checkpoint.NewTable(db, name, checkpoint.Transient)
+	positionAt := time.Date(2026, 12, 18, 9, 30, 15, 0, time.UTC)
+	rec := checkpoint.Record{Position: "binlog.000007:1234", PositionAt: positionAt}
+	err := tbl.Write(t.Context(), rec)
+	require.True(t, checkpoint.IsIncompatible(err), "a write to a missing table fails as one: %v", err)
+
+	require.NoError(t, tbl.Create(t.Context()))
+	require.NoError(t, tbl.Write(t.Context(), rec))
+	got, err := tbl.ReadLatest(t.Context())
+	require.NoError(t, err)
+	require.True(t, positionAt.Equal(got.PositionAt), "got %s", got.PositionAt)
+}

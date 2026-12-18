@@ -127,6 +127,11 @@ type Runner struct {
 	// DumpCheckpoint carries this one forward while the position is unchanged.
 	resumedPosition   string
 	resumedPositionAt time.Time
+	// retention is the source's binlog retention, read on the first
+	// checkpoint (see binlogRetention) and guarded by retentionMu.
+	retentionMu   sync.Mutex
+	retentionRead bool
+	retention     change.BinlogRetention
 
 	// Attached logger
 	logger *slog.Logger
@@ -1892,8 +1897,11 @@ func (r *Runner) DumpCheckpoint(ctx context.Context) error {
 		// checkpoint table, which is fatal.
 		return fmt.Errorf("%w: %w", status.ErrCouldNotWriteCheckpoint, err)
 	}
-	r.lastCheckpoint.Record(binlogPosition)
-	r.recordResumeWindow(ctx, binlogPosition, positionAt)
+	// The window is stored with the checkpoint, so Progress never pairs one
+	// checkpoint's time with another's window.
+	writtenAt := time.Now()
+	window := r.readResumeWindow(ctx, binlogPosition, positionAt, writtenAt)
+	r.lastCheckpoint.RecordWithResumeWindow(writtenAt, binlogPosition, window)
 	return nil
 }
 
