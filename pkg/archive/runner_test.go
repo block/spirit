@@ -2,6 +2,7 @@ package archive
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
@@ -80,13 +81,55 @@ func hasTable(t *testing.T, db *sql.DB, name string) bool {
 	return count(t, db, fmt.Sprintf("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '%s'", name)) == 1
 }
 
-// walkStatement returns the checkpoint Statement of a run of query that
-// folded it to folded and walked index key.
-func walkStatement(t *testing.T, query, folded, key string) string {
+// createdAtWalk is the walk of oldOrders to orders_archive.
+var createdAtWalk = walk{Query: oldOrders, Dest: "orders_archive", Folded: oldOrders, Key: "created_at", Columns: []string{"created_at", "id"}}
+
+// walkStatement returns the checkpoint Statement of w.
+func walkStatement(t *testing.T, w walk) string {
 	t.Helper()
-	statement, err := (&walk{Query: query, Folded: folded, Key: key}).checkpointStatement()
+	statement, err := w.checkpointStatement()
 	require.NoError(t, err)
 	return statement
+}
+
+// openMover returns a runner of cfg, connected, and its mover, ready to walk.
+func openMover(t *testing.T, cfg Config) (*Runner, *mover) {
+	t.Helper()
+	r, err := NewRunner(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, r.Close()) })
+	require.NoError(t, r.connect())
+	src := table.NewTableInfo(r.db, cfg.Database, "orders")
+	require.NoError(t, src.SetInfo(t.Context()))
+	m, err := r.newMover(t.Context(), src)
+	require.NoError(t, err)
+	r.mover.Store(m)
+	return r, m
+}
+
+// stopAfter moves the first n chunks of an archive of cfg with one thread,
+// and writes its checkpoint: what a run that fails part-way leaves behind.
+// It returns how many rows are in the staging table.
+func stopAfter(t *testing.T, db *sql.DB, cfg Config, n int) int {
+	t.Helper()
+	cfg.Threads = 1
+	r, m := openMover(t, cfg)
+	for range n {
+		chunk, err := m.chunker.Next()
+		require.NoError(t, err)
+		require.NoError(t, m.moveChunk(t.Context(), chunk))
+	}
+	require.NoError(t, r.DumpCheckpoint(t.Context()))
+	staged := count(t, db, "SELECT COUNT(*) FROM _"+cfg.DestTable+"_stage")
+	require.Positive(t, staged)
+	return staged
+}
+
+// restoreStaged copies the staged rows back to orders, as an operator
+// restoring them would.
+func restoreStaged(t *testing.T, dbName string) {
+	t.Helper()
+	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO orders SELECT id, created_at, note FROM _orders_archive_stage")
 }
 
 func writeCheckpoint(t *testing.T, db *sql.DB, rec checkpoint.Record) {
@@ -180,23 +223,7 @@ func TestArchiveFailsWhenRowIsAlreadyStaged(t *testing.T) {
 func TestArchiveResumesFromCheckpoint(t *testing.T) {
 	dbName, db := newOrdersDB(t)
 	cfg := testConfig(t, dbName, oldOrders)
-	cfg.Threads = 1
-	first, err := NewRunner(cfg)
-	require.NoError(t, err)
-	require.NoError(t, first.connect())
-	src := table.NewTableInfo(first.db, dbName, "orders")
-	require.NoError(t, src.SetInfo(t.Context()))
-	m, err := first.newMover(t.Context(), src)
-	require.NoError(t, err)
-	first.mover.Store(m)
-	for range 3 {
-		chunk, err := m.chunker.Next()
-		require.NoError(t, err)
-		require.NoError(t, m.moveChunk(t.Context(), chunk))
-	}
-	require.NoError(t, first.DumpCheckpoint(t.Context()))
-	require.Positive(t, count(t, db, "SELECT COUNT(*) FROM _orders_archive_stage"))
-	require.NoError(t, first.Close())
+	stopAfter(t, db, cfg, 3)
 
 	var logs bytes.Buffer
 	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
@@ -207,12 +234,100 @@ func TestArchiveResumesFromCheckpoint(t *testing.T) {
 	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE created_at < '2010-01-01'"))
 }
 
+// TestArchiveResumeSkipsRangesBelowWatermark checks that a resumed run does
+// not walk the ranges below the checkpoint: a matching row put there after
+// the checkpoint stays in the source.
+func TestArchiveResumeSkipsRangesBelowWatermark(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	cfg := testConfig(t, dbName, oldOrders)
+	stopAfter(t, db, cfg, 3)
+	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO orders (id, created_at) VALUES (100000, '2000-06-01')")
+
+	require.NoError(t, runArchive(t, cfg))
+	assert.Equal(t, 1, count(t, db, "SELECT COUNT(*) FROM orders WHERE id = 100000"))
+}
+
+// TestArchiveIgnoresCheckpointOfOtherQuery and the tests after it restore
+// the staged rows to the source, so a run that used the checkpoint would
+// skip them and leave them there.
 func TestArchiveIgnoresCheckpointOfOtherQuery(t *testing.T) {
 	dbName, db := newOrdersDB(t)
-	writeCheckpoint(t, db, checkpoint.Record{Statement: "SELECT * FROM orders WHERE id < 5", CopierWatermark: "unused"})
+	stopAfter(t, db, testConfig(t, dbName, "SELECT * FROM orders WHERE created_at < '2010-01-01' AND id > 0"), 3)
+	restoreStaged(t, dbName)
+	testutils.RunSQLInDatabase(t, dbName, "DELETE FROM _orders_archive_stage")
 
 	require.NoError(t, runArchive(t, testConfig(t, dbName, oldOrders)))
+	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE created_at < '2010-01-01'"))
 	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+}
+
+func TestArchiveIgnoresCheckpointOfOtherDestination(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	cfg := testConfig(t, dbName, oldOrders)
+	stopAfter(t, db, cfg, 3)
+	restoreStaged(t, dbName)
+	// So that the staging table is not new, which would also void the checkpoint.
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE _orders_archive_b_stage LIKE _orders_archive_stage")
+
+	cfg.DestTable = "orders_archive_b"
+	require.NoError(t, runArchive(t, cfg))
+	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE created_at < '2010-01-01'"))
+	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive_b"))
+}
+
+func TestArchiveIgnoresCheckpointWhenStageWasDropped(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	cfg := testConfig(t, dbName, oldOrders)
+	stopAfter(t, db, cfg, 3)
+	restoreStaged(t, dbName)
+	testutils.RunSQLInDatabase(t, dbName, "DROP TABLE _orders_archive_stage")
+
+	require.NoError(t, runArchive(t, cfg))
+	assert.Equal(t, 0, count(t, db, "SELECT COUNT(*) FROM orders WHERE created_at < '2010-01-01'"))
+	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+}
+
+// TestArchiveStartsOverWhenKeyColumnsChanged covers an index that keeps its
+// name but gets other columns between runs.
+func TestArchiveStartsOverWhenKeyColumnsChanged(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	cfg := testConfig(t, dbName, oldOrders)
+	stopAfter(t, db, cfg, 3)
+	testutils.RunSQLInDatabase(t, dbName, "ALTER TABLE orders DROP INDEX created_at, ADD INDEX created_at (created_at, id)")
+
+	var logs bytes.Buffer
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	require.NoError(t, runArchive(t, cfg))
+	assert.Contains(t, logs.String(), "walks another index than the checkpoint")
+	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+}
+
+func TestMoverRunFailsWhenCanceled(t *testing.T) {
+	dbName, _ := newOrdersDB(t)
+	_, m := openMover(t, testConfig(t, dbName, oldOrders))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, m.run(ctx), context.Canceled)
+}
+
+func TestRetryable(t *testing.T) {
+	deadlock := &mysql.MySQLError{Number: 1213}
+	assert.True(t, retryable(deadlock))
+	assert.True(t, retryable(fmt.Errorf("could not copy chunk: %w", mysql.ErrInvalidConn)))
+	assert.False(t, retryable(fmt.Errorf("%w: %w", errCommit, mysql.ErrInvalidConn)), "a failed COMMIT may have been applied")
+	assert.False(t, retryable(fmt.Errorf("checksum mismatch")))
+}
+
+// TestArchiveSessionTimeZones checks that the query runs in the server's time
+// zone, as in a default session, and the checkpoint in UTC.
+func TestArchiveSessionTimeZones(t *testing.T) {
+	dbName, _ := newOrdersDB(t)
+	r, err := NewRunner(testConfig(t, dbName, oldOrders))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, r.Close()) })
+	require.NoError(t, r.connect())
+	assert.Equal(t, 1, count(t, r.db, "SELECT @@session.time_zone = @@global.time_zone"))
+	assert.Equal(t, 1, count(t, r.chkpntDB, "SELECT @@session.time_zone = '+00:00'"))
 }
 
 func TestArchiveStartsOverFromUnusableWatermark(t *testing.T) {
@@ -220,11 +335,15 @@ func TestArchiveStartsOverFromUnusableWatermark(t *testing.T) {
 		"not JSON": "not a watermark",
 		// The chunker opens before it reads the chunk, so the walk from the
 		// start needs a new chunker.
-		"bad chunk": `{"ChunkJSON":"not a chunk","RowsCopied":0}`,
+		"bad chunk":      `{"ChunkJSON":"not a chunk","RowsCopied":0}`,
+		"missing column": `{"ChunkJSON":"{\"Key\":[\"gone\"],\"ChunkSize\":1000,\"LowerBound\":{\"Value\":[\"1\"],\"Inclusive\":true},\"UpperBound\":{\"Value\":[\"2\"],\"Inclusive\":false}}","RowsCopied":5}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			dbName, db := newOrdersDB(t)
-			writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, oldOrders, oldOrders, "created_at"), CopierWatermark: watermark})
+			// The staging table the run that wrote the checkpoint left.
+			testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE _orders_archive_stage LIKE orders")
+			testutils.RunSQLInDatabase(t, dbName, "ALTER TABLE _orders_archive_stage ADD COLUMN try_num INT NOT NULL")
+			writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, createdAtWalk), CopierWatermark: watermark})
 
 			var logs bytes.Buffer
 			cfg := testConfig(t, dbName, oldOrders)
@@ -242,7 +361,9 @@ func TestArchiveStartsOverFromUnusableWatermark(t *testing.T) {
 func TestArchiveResumeKeepsCheckpointCutoff(t *testing.T) {
 	dbName, db := newOrdersDB(t)
 	query := "SELECT * FROM orders WHERE created_at < NOW() - INTERVAL 1 YEAR" // matches all 6000 rows today
-	writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, query, oldOrders, "created_at")})
+	saved := createdAtWalk
+	saved.Query = query
+	writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, saved)})
 
 	require.NoError(t, runArchive(t, testConfig(t, dbName, query)))
 	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
@@ -251,13 +372,15 @@ func TestArchiveResumeKeepsCheckpointCutoff(t *testing.T) {
 
 func TestArchiveStartsOverWhenIndexChanged(t *testing.T) {
 	dbName, db := newOrdersDB(t)
-	writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, oldOrders, oldOrders, "PRIMARY"), CopierWatermark: "a PRIMARY watermark"})
+	saved := createdAtWalk
+	saved.Key, saved.Columns = "PRIMARY", []string{"id"}
+	writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, saved), CopierWatermark: "a PRIMARY watermark"})
 
 	var logs bytes.Buffer
 	cfg := testConfig(t, dbName, oldOrders)
 	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	require.NoError(t, runArchive(t, cfg))
-	assert.Contains(t, logs.String(), "another index than the checkpoint")
+	assert.Contains(t, logs.String(), "walks another index than the checkpoint")
 	assert.NotContains(t, logs.String(), "could not resume")
 	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
 }
@@ -288,7 +411,9 @@ func TestArchiveRefusesUnsafeSource(t *testing.T) {
 			query:   oldOrders,
 			wantErr: "ON DELETE CASCADE",
 		},
+		{name: "delete trigger", setup: "CREATE TRIGGER orders_ad AFTER DELETE ON orders FOR EACH ROW SET @deleted = OLD.id", query: oldOrders, wantErr: "DELETE trigger orders_ad"},
 		{name: "nullable key", setup: "ALTER TABLE orders ADD INDEX note (note)", query: "SELECT * FROM orders FORCE INDEX (note) WHERE note IS NULL", wantErr: "nullable"},
+		{name: "try_num column", setup: "ALTER TABLE orders ADD COLUMN try_num INT", query: oldOrders, wantErr: "try_num"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dbName, db := newOrdersDB(t)

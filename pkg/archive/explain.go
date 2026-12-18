@@ -38,13 +38,22 @@ func QueryIndex(ctx context.Context, db *sql.DB, query string) (index string, co
 	if tbl == nil {
 		return "", false, fmt.Errorf("%w: %s, message: %s", errNoTable, query, out.QueryBlock.Message)
 	}
-	if tbl.Key != "" {
-		return tbl.Key, tbl.UsingIndex, nil
+	index, err = tbl.planKey(query, out.QueryBlock.Message)
+	return index, tbl.UsingIndex, err
+}
+
+// planKey returns the one index the plan reads the table by: the key MySQL
+// chose, or the first it could have used when it chose a table scan.
+func (tbl *explainTable) planKey(query, message string) (string, error) {
+	switch {
+	case tbl.AccessType == "index_merge":
+		return "", fmt.Errorf("MySQL plans query %s as an index merge (%s), but the archive walks one index: add FORCE INDEX to the query", query, tbl.Key)
+	case tbl.Key != "":
+		return tbl.Key, nil
+	case len(tbl.PossibleKeys) > 0:
+		return tbl.PossibleKeys[0], nil
 	}
-	if len(tbl.PossibleKeys) > 0 {
-		return tbl.PossibleKeys[0], tbl.UsingIndex, nil
-	}
-	return "", false, fmt.Errorf("%w: %s, message: %s", ErrNoIndex, query, out.QueryBlock.Message)
+	return "", fmt.Errorf("%w: %s, message: %s", ErrNoIndex, query, message)
 }
 
 // explainJSON returns the EXPLAIN FORMAT=JSON output of query in the
@@ -90,6 +99,7 @@ type explainOutput struct {
 }
 
 type explainTable struct {
+	AccessType   string   `json:"access_type"`
 	PossibleKeys []string `json:"possible_keys"`
 	Key          string   `json:"key"`
 	UsingIndex   bool     `json:"using_index"`

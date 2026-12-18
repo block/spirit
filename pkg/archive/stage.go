@@ -23,6 +23,9 @@ type stageTable struct {
 	database string
 	name     string
 	dest     string
+	// created is set when prepare created the table, rather than continuing
+	// one an earlier run left.
+	created bool
 }
 
 // prepare creates the staging table like the source, unless an earlier run
@@ -34,12 +37,8 @@ func (s *stageTable) prepare(ctx context.Context, src *table.TableInfo) (*table.
 	if slices.Contains(src.Columns, tryNumColumn) {
 		return nil, 0, fmt.Errorf("table %s has a column named %s, which the archive needs for itself", src.TableName, tryNumColumn)
 	}
-	if err := dbconn.Exec(ctx, s.db, "CREATE TABLE IF NOT EXISTS %n.%n LIKE %n.%n", s.database, s.name, s.database, src.TableName); err != nil {
-		return nil, 0, err
-	}
-	stage := table.NewTableInfo(s.db, s.database, s.name)
-	// A staging table left by an earlier run need not be like the source.
-	if err := checkEngine(ctx, s.db, stage); err != nil {
+	stage, err := s.createOrContinue(ctx, src)
+	if err != nil {
 		return nil, 0, err
 	}
 	if err := s.addTryNum(ctx); err != nil {
@@ -54,6 +53,21 @@ func (s *stageTable) prepare(ctx context.Context, src *table.TableInfo) (*table.
 		return nil, 0, err
 	}
 	return stage, tryNum, stage.SetInfo(ctx)
+}
+
+// createOrContinue creates the staging table like the source, unless an
+// earlier run left one, which must be InnoDB like the source.
+func (s *stageTable) createOrContinue(ctx context.Context, src *table.TableInfo) (*table.TableInfo, error) {
+	exists, err := tableExists(ctx, s.db, s.database, s.name)
+	if err != nil {
+		return nil, err
+	}
+	s.created = !exists
+	if err := dbconn.Exec(ctx, s.db, "CREATE TABLE IF NOT EXISTS %n.%n LIKE %n.%n", s.database, s.name, s.database, src.TableName); err != nil {
+		return nil, err
+	}
+	stage := table.NewTableInfo(s.db, s.database, s.name)
+	return stage, checkEngine(ctx, s.db, stage)
 }
 
 // checkDestAbsent refuses to start when the destination exists: the rename at

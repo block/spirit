@@ -20,6 +20,11 @@ import (
 // chunkRetries is how many times a chunk is tried before the archive fails.
 const chunkRetries = 5
 
+// errCommit marks a failed COMMIT. The server may have applied it before the
+// error, so the chunk is not tried again in this try: the next try finds the
+// chunk either still in the source, or moved.
+var errCommit = errors.New("could not commit chunk")
+
 // tryNumColumn is added to the staging table. Each run of an archive is a new
 // try, and stamps the rows it stages with its try number. A resumed try walks
 // again the key ranges above its checkpoint, where an earlier try may already
@@ -153,7 +158,11 @@ func (m *mover) run(ctx context.Context) error {
 		}
 		g.Go(func() error { return m.moveChunk(gctx, chunk) })
 	}
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	// The loop also stops when ctx is canceled, with chunks left to move.
+	return ctx.Err()
 }
 
 // moveChunk moves one chunk. It retries a transaction that failed on a lock
@@ -172,7 +181,9 @@ func (m *mover) moveChunk(ctx context.Context, chunk *table.Chunk) error {
 			return fmt.Errorf("could not move chunk %s (attempt %d): %w", chunk.String(), i, err)
 		}
 		m.logger.Warn("could not move chunk, retrying", "chunk", chunk.String(), "attempt", i, "error", err)
-		time.Sleep(time.Duration(i*rand.IntN(10)) * time.Millisecond)
+		if err := backoff(ctx, i); err != nil {
+			return err
+		}
 	}
 	m.rowsMoved.Add(uint64(rows))
 	m.chunker.Feedback(chunk, time.Since(start), uint64(rows))
@@ -180,7 +191,23 @@ func (m *mover) moveChunk(ctx context.Context, chunk *table.Chunk) error {
 }
 
 func retryable(err error) bool {
+	if errors.Is(err, errCommit) {
+		return false
+	}
 	return dbconn.IsLockContentionError(err) || dbconn.IsConnectionLossError(err)
+}
+
+// backoff waits before the attempt after attempt: 100ms, then 400ms, 900ms
+// and 1.6s, each plus up to 100ms of jitter so that two chunks that
+// deadlocked retry apart.
+func backoff(ctx context.Context, attempt int) error {
+	wait := time.Duration(attempt*attempt*100+rand.IntN(100)) * time.Millisecond
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(wait):
+		return nil
+	}
 }
 
 // moveChunkOnce copies a chunk to the staging table, checks the copy, and
@@ -209,18 +236,30 @@ func (m *mover) moveChunkOnce(ctx context.Context, chunk *table.Chunk) (int64, e
 	if err := m.verifyChunk(ctx, tx, chunk); err != nil {
 		return 0, err
 	}
-	res, err = tx.ExecContext(ctx, "DELETE FROM "+m.src.QuotedTableName+" WHERE "+chunk.String())
+	if err := m.deleteChunk(ctx, tx, chunk, copied); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("%w: %w", errCommit, err)
+	}
+	return copied, nil
+}
+
+// deleteChunk deletes the chunk from the source, and checks that it deleted
+// as many rows as were copied.
+func (m *mover) deleteChunk(ctx context.Context, tx *sql.Tx, chunk *table.Chunk, copied int64) error {
+	res, err := tx.ExecContext(ctx, "DELETE FROM "+m.src.QuotedTableName+" WHERE "+chunk.String())
 	if err != nil {
-		return 0, fmt.Errorf("could not delete chunk from source: %w", err)
+		return fmt.Errorf("could not delete chunk from source: %w", err)
 	}
 	deleted, err := res.RowsAffected()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if deleted != copied {
-		return 0, fmt.Errorf("chunk %s: copied %d rows but would delete %d", chunk.String(), copied, deleted)
+		return fmt.Errorf("chunk %s: copied %d rows but would delete %d", chunk.String(), copied, deleted)
 	}
-	return copied, tx.Commit()
+	return nil
 }
 
 // verifyChunk checks that the rows this try staged for the chunk match the

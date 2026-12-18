@@ -423,6 +423,11 @@ func newDSN(dsn string, config *DBConfig) (string, error) {
 	}
 	cfg.Params["sql_mode"] = sessionSQLMode(config)
 	cfg.Params["time_zone"] = `"+00:00"`
+	if config.ServerTimeZone {
+		// The driver sends each param as SET name=value, so this copies
+		// the global value into the session.
+		cfg.Params["time_zone"] = "@@GLOBAL.time_zone"
+	}
 	cfg.Params["innodb_lock_wait_timeout"] = strconv.Itoa(config.InnodbLockWaitTimeout)
 	cfg.Params["lock_wait_timeout"] = strconv.Itoa(config.LockWaitTimeout)
 	cfg.Params["range_optimizer_max_mem_size"] = strconv.FormatInt(config.RangeOptimizerMaxMemSize, 10)

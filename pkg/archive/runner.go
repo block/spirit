@@ -66,6 +66,7 @@ type Runner struct {
 	dsn        string
 	db         *sql.DB
 	replica    *sql.DB
+	chkpntDB   *sql.DB // in UTC, unlike db
 	chkpnt     *checkpoint.Table
 	walk       *walk // set before mover
 	logger     *slog.Logger
@@ -198,24 +199,32 @@ func (r *Runner) run(ctx context.Context) error {
 	return nil
 }
 
-// connect opens the connection pools, and binds the checkpoint and staging
-// tables to the main one.
+// connect opens the connection pools. The main pool keeps the server's time
+// zone, so that NOW() and the literals in the query mean what they mean in a
+// default session, for the folding and for every chunk statement alike. The
+// checkpoint and the replica each get a pool of their own, in UTC as spirit
+// expects.
 func (r *Runner) connect() error {
 	cfg := dbconn.NewDBConfig()
-	cfg.MaxOpenConnections = r.cfg.Threads + 1 // +1 for the checkpoint writes
 	cfg.LockWaitTimeout = int(r.cfg.LockWaitTimeout.Seconds())
+	cfg.MaxOpenConnections = 2
 	var err error
-	if r.db, err = r.cfg.DBConnFunc(r.dsn, cfg); err != nil {
+	if r.chkpntDB, err = r.cfg.DBConnFunc(r.dsn, cfg); err != nil {
 		return fmt.Errorf("could not connect to %s: %w", r.cfg.Host, err)
 	}
-	r.chkpnt = checkpoint.NewTable(r.db, r.chkpntName, checkpoint.Persistent)
+	r.chkpnt = checkpoint.NewTable(r.chkpntDB, r.chkpntName, checkpoint.Persistent)
+	if r.cfg.ReplicaDSN != "" {
+		if r.replica, err = r.cfg.DBConnFunc(r.cfg.ReplicaDSN, cfg); err != nil {
+			return fmt.Errorf("could not connect to replica: %w", err)
+		}
+	}
+	main := *cfg
+	main.MaxOpenConnections = r.cfg.Threads + 1 // +1 for the setup and progress queries
+	main.ServerTimeZone = true
+	if r.db, err = r.cfg.DBConnFunc(r.dsn, &main); err != nil {
+		return fmt.Errorf("could not connect to %s: %w", r.cfg.Host, err)
+	}
 	r.stage.db = r.db
-	if r.cfg.ReplicaDSN == "" {
-		return nil
-	}
-	if r.replica, err = r.cfg.DBConnFunc(r.cfg.ReplicaDSN, cfg); err != nil {
-		return fmt.Errorf("could not connect to replica: %w", err)
-	}
 	return nil
 }
 
@@ -226,7 +235,7 @@ func (r *Runner) newMover(ctx context.Context, src *table.TableInfo) (*mover, er
 	if err := check.RunChecks(ctx, r.checkResources(src), r.logger, check.PhasePreflight); err != nil {
 		return nil, err
 	}
-	w, watermark, err := r.resumeWalk(ctx)
+	w, watermark, err := r.resumeWalk(ctx, src)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +251,7 @@ func (r *Runner) newMover(ctx context.Context, src *table.TableInfo) (*mover, er
 		return nil, err
 	}
 	m, err := newMover(ctx, moverConfig{
-		db: r.db, src: src, stage: stage, tryNum: tryNum, key: w.Key, where: w.where, watermark: watermark,
+		db: r.db, src: src, stage: stage, tryNum: tryNum, key: w.Key, where: w.where, watermark: r.usableWatermark(watermark),
 		threads: r.cfg.Threads, targetChunkTime: r.cfg.TargetChunkTime, throttler: thr, logger: r.logger,
 	})
 	if err != nil {
@@ -353,7 +362,7 @@ func (r *Runner) Abort(cause error) {
 // Close closes the runner's connections.
 func (r *Runner) Close() error {
 	var errs []error
-	for _, db := range []*sql.DB{r.db, r.replica} {
+	for _, db := range []*sql.DB{r.db, r.chkpntDB, r.replica} {
 		if db != nil {
 			errs = append(errs, db.Close())
 		}

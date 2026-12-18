@@ -102,3 +102,21 @@ func TestQueryIndex(t *testing.T) {
 	_, _, err = QueryIndex(t.Context(), tt.DB, "SELECT * FROM archive_query_index WHERE note = 'a'")
 	assert.ErrorIs(t, err, ErrNoIndex)
 }
+
+// TestQueryIndexRefusesIndexMerge checks that a query MySQL plans as an index
+// merge is refused with its own error, rather than walking a key named like
+// "union(a,b)".
+func TestQueryIndexRefusesIndexMerge(t *testing.T) {
+	tt := testutils.NewTestTable(t, "archive_index_merge", `CREATE TABLE archive_index_merge (
+		id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		a INT NOT NULL,
+		b INT NOT NULL,
+		KEY a (a),
+		KEY b (b)
+	)`)
+	tt.SeedRows(t, "INSERT INTO archive_index_merge (a, b) SELECT FLOOR(RAND() * 100000), FLOOR(RAND() * 100000)", 10000)
+	testutils.RunSQL(t, "ANALYZE TABLE archive_index_merge")
+
+	_, _, err := QueryIndex(t.Context(), tt.DB, "SELECT * FROM archive_index_merge WHERE a = 1 OR b = 1")
+	require.ErrorContains(t, err, "index merge")
+}
