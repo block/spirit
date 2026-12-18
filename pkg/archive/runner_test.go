@@ -10,6 +10,7 @@ import (
 
 	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/checkpoint"
+	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -77,6 +78,15 @@ func count(t *testing.T, db *sql.DB, query string) int {
 func hasTable(t *testing.T, db *sql.DB, name string) bool {
 	t.Helper()
 	return count(t, db, fmt.Sprintf("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '%s'", name)) == 1
+}
+
+// walkStatement returns the checkpoint Statement of a run of query that
+// folded it to folded and walked index key.
+func walkStatement(t *testing.T, query, folded, key string) string {
+	t.Helper()
+	statement, err := (&walk{Query: query, Folded: folded, Key: key}).checkpointStatement()
+	require.NoError(t, err)
+	return statement
 }
 
 func writeCheckpoint(t *testing.T, db *sql.DB, rec checkpoint.Record) {
@@ -174,8 +184,8 @@ func TestArchiveResumesFromCheckpoint(t *testing.T) {
 	first, err := NewRunner(cfg)
 	require.NoError(t, err)
 	require.NoError(t, first.connect())
-	src, err := first.sourceTable(t.Context())
-	require.NoError(t, err)
+	src := table.NewTableInfo(first.db, dbName, "orders")
+	require.NoError(t, src.SetInfo(t.Context()))
 	m, err := first.newMover(t.Context(), src)
 	require.NoError(t, err)
 	first.mover.Store(m)
@@ -206,11 +216,115 @@ func TestArchiveIgnoresCheckpointOfOtherQuery(t *testing.T) {
 }
 
 func TestArchiveStartsOverFromUnusableWatermark(t *testing.T) {
-	dbName, db := newOrdersDB(t)
-	writeCheckpoint(t, db, checkpoint.Record{Statement: oldOrders, CopierWatermark: "not a watermark"})
+	for name, watermark := range map[string]string{
+		"not JSON": "not a watermark",
+		// The chunker opens before it reads the chunk, so the walk from the
+		// start needs a new chunker.
+		"bad chunk": `{"ChunkJSON":"not a chunk","RowsCopied":0}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dbName, db := newOrdersDB(t)
+			writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, oldOrders, oldOrders, "created_at"), CopierWatermark: watermark})
 
-	require.NoError(t, runArchive(t, testConfig(t, dbName, oldOrders)))
+			var logs bytes.Buffer
+			cfg := testConfig(t, dbName, oldOrders)
+			cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			require.NoError(t, runArchive(t, cfg))
+			assert.Contains(t, logs.String(), "could not resume from checkpoint")
+			assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+		})
+	}
+}
+
+// TestArchiveResumeKeepsCheckpointCutoff checks that a resumed run moves the
+// rows the checkpoint's folded query matched, not the rows the configured
+// query matches now.
+func TestArchiveResumeKeepsCheckpointCutoff(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	query := "SELECT * FROM orders WHERE created_at < NOW() - INTERVAL 1 YEAR" // matches all 6000 rows today
+	writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, query, oldOrders, "created_at")})
+
+	require.NoError(t, runArchive(t, testConfig(t, dbName, query)))
 	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+	assert.Equal(t, 1000, count(t, db, "SELECT COUNT(*) FROM orders"))
+}
+
+func TestArchiveStartsOverWhenIndexChanged(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	writeCheckpoint(t, db, checkpoint.Record{Statement: walkStatement(t, oldOrders, oldOrders, "PRIMARY"), CopierWatermark: "a PRIMARY watermark"})
+
+	var logs bytes.Buffer
+	cfg := testConfig(t, dbName, oldOrders)
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	require.NoError(t, runArchive(t, cfg))
+	assert.Contains(t, logs.String(), "another index than the checkpoint")
+	assert.NotContains(t, logs.String(), "could not resume")
+	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+}
+
+func TestArchiveAcceptsQualifiedColumns(t *testing.T) {
+	for _, query := range []string{
+		"SELECT * FROM orders WHERE orders.created_at < '2010-01-01'",
+		"SELECT * FROM orders AS o WHERE o.created_at < '2010-01-01'",
+	} {
+		t.Run(query, func(t *testing.T) {
+			dbName, db := newOrdersDB(t)
+			require.NoError(t, runArchive(t, testConfig(t, dbName, query)))
+			assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+		})
+	}
+}
+
+// TestArchiveRefusesUnsafeSource covers the sources whose rows the archive
+// could lose or leave behind. A refused run creates no table.
+func TestArchiveRefusesUnsafeSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, setup, query, wantErr string
+	}{
+		{name: "MyISAM", setup: "ALTER TABLE orders ENGINE=MyISAM", query: oldOrders, wantErr: "InnoDB"},
+		{
+			name:    "cascading foreign key",
+			setup:   "CREATE TABLE order_items (id INT NOT NULL PRIMARY KEY, order_id INT NOT NULL, FOREIGN KEY (order_id) REFERENCES orders (id) ON DELETE CASCADE)",
+			query:   oldOrders,
+			wantErr: "ON DELETE CASCADE",
+		},
+		{name: "nullable key", setup: "ALTER TABLE orders ADD INDEX note (note)", query: "SELECT * FROM orders FORCE INDEX (note) WHERE note IS NULL", wantErr: "nullable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbName, db := newOrdersDB(t)
+			testutils.RunSQLInDatabase(t, dbName, tc.setup)
+			require.ErrorContains(t, runArchive(t, testConfig(t, dbName, tc.query)), tc.wantErr)
+			assert.Equal(t, 6000, count(t, db, "SELECT COUNT(*) FROM orders"))
+			assert.False(t, hasTable(t, db, "_orders_archive_stage"))
+			assert.False(t, hasTable(t, db, "_orders_archive_chkpnt"))
+		})
+	}
+}
+
+// TestArchiveAllowsRestrictingForeignKey checks that a foreign key without a
+// cascade is allowed: a delete it blocks fails the run, with the rows in the
+// source.
+func TestArchiveAllowsRestrictingForeignKey(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE order_items (id INT NOT NULL PRIMARY KEY, order_id INT NOT NULL, FOREIGN KEY (order_id) REFERENCES orders (id))")
+	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO order_items VALUES (1, 4000)")
+
+	require.ErrorContains(t, runArchive(t, testConfig(t, dbName, oldOrders)), "foreign key constraint fails")
+	assert.Equal(t, 1, count(t, db, "SELECT COUNT(*) FROM orders WHERE id = 4000"))
+	assert.Equal(t, 6000, count(t, db, "SELECT COUNT(*) FROM orders")+count(t, db, "SELECT COUNT(*) FROM _orders_archive_stage"))
+}
+
+// TestArchiveMovesJSONDecimals checks the checksum of a JSON document that
+// holds a DECIMAL, which a round trip through text would turn into a DOUBLE.
+func TestArchiveMovesJSONDecimals(t *testing.T) {
+	dbName, db := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE docs (id INT NOT NULL PRIMARY KEY, created_at DATETIME NOT NULL, doc JSON, KEY created_at (created_at))")
+	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO docs VALUES (1, '2001-01-01', JSON_OBJECT('a', CAST(169.09 AS DECIMAL(12,6)))), (2, '2021-01-01', NULL)")
+
+	cfg := testConfig(t, dbName, "SELECT * FROM docs WHERE created_at < '2010-01-01'")
+	cfg.DestTable = "docs_archive"
+	require.NoError(t, runArchive(t, cfg))
+	assert.Equal(t, 1, count(t, db, "SELECT COUNT(*) FROM docs_archive WHERE doc = JSON_OBJECT('a', CAST(169.09 AS DECIMAL(12,6)))"))
 }
 
 func TestArchiveReplacesIncompatibleCheckpointTable(t *testing.T) {
@@ -233,7 +347,11 @@ func TestNewRunnerValidatesConfig(t *testing.T) {
 		"no threads":            func(c *Config) { c.Threads = 0 },
 		"no destination":        func(c *Config) { c.DestTable = "" },
 		"source as destination": func(c *Config) { c.DestTable = "T1" },
-		"invalid query":         func(c *Config) { c.Query = "SELECT * FROM t1" },
+		"source as staging table": func(c *Config) {
+			c.Query, c.DestTable = "SELECT * FROM _t1_stage WHERE id < 10", "t1"
+		},
+		"checkpoint as destination": func(c *Config) { c.DestTable = "_t1_archive_chkpnt" },
+		"invalid query":             func(c *Config) { c.Query = "SELECT * FROM t1" },
 		"long table name": func(c *Config) {
 			c.Query = "SELECT * FROM a_table_name_long_enough_to_overflow_the_checkpoint WHERE id < 10"
 		},

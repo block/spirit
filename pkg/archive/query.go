@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/block/spirit/pkg/parser"
@@ -14,44 +13,8 @@ import (
 	"github.com/block/spirit/pkg/parser/mysql"
 )
 
-// foldableFuncs are evaluated once, before the archive starts, and replaced by
-// their value. Without folding, a cutoff such as NOW() - INTERVAL 90 DAY would
-// move forward while the archive runs, and each chunk would match a different
-// set of rows. The list is from TiDB's function traits.
-var foldableFuncs = []string{
-	ast.Now,
-	ast.RandomBytes,
-	ast.CurrentTimestamp,
-	ast.UTCTime,
-	ast.Curtime,
-	ast.CurrentTime,
-	ast.UTCTimestamp,
-	ast.UnixTimestamp,
-	ast.Curdate,
-	ast.CurrentDate,
-	ast.UTCDate,
-}
-
-// unfoldableFuncs return a different value on every call, so a query that uses
-// them cannot select a stable set of rows.
-var unfoldableFuncs = []string{
-	ast.Sysdate,
-	ast.FoundRows,
-	ast.Rand,
-	ast.UUID,
-	ast.Sleep,
-	ast.RowFunc,
-	ast.Values,
-	ast.SetVar,
-	ast.GetVar,
-	ast.GetParam,
-	ast.Benchmark,
-	ast.DayName,
-	ast.AnyValue,
-}
-
 // ParseQuery parses query, which must be a SELECT from exactly one table with
-// a WHERE clause.
+// a WHERE clause, and nothing else that limits the rows it selects.
 func ParseQuery(query string) (*ast.SelectStmt, error) {
 	p := parser.New()
 	p.SetSQLMode(mysql.ModeStrictAllTables)
@@ -66,10 +29,28 @@ func ParseQuery(query string) (*ast.SelectStmt, error) {
 	if stmt.Where == nil {
 		return nil, fmt.Errorf("query %q has no WHERE clause", query)
 	}
+	if clause := limitingClause(stmt); clause != "" {
+		return nil, fmt.Errorf("query %q has a %s clause: the archive moves every row the WHERE clause matches", query, clause)
+	}
 	if _, err := queryTable(stmt); err != nil {
 		return nil, err
 	}
 	return stmt, nil
+}
+
+// limitingClause returns the first clause of stmt, other than WHERE, that
+// limits the rows it selects. The archive walks the table with the WHERE
+// clause alone, so it would move rows these clauses leave out.
+func limitingClause(stmt *ast.SelectStmt) string {
+	switch {
+	case stmt.Limit != nil:
+		return "LIMIT"
+	case stmt.GroupBy != nil:
+		return "GROUP BY"
+	case stmt.Having != nil:
+		return "HAVING"
+	}
+	return ""
 }
 
 // queryTable returns the table the SELECT reads from, refusing joins,
@@ -89,39 +70,15 @@ func queryTable(stmt *ast.SelectStmt) (string, error) {
 	if name.Schema.O != "" {
 		return "", fmt.Errorf("query must name the table without a schema, found %s.%s", name.Schema.O, name.Name.O)
 	}
+	if len(name.PartitionNames) > 0 {
+		return "", errors.New("query must not select from named partitions: the archive moves every row the WHERE clause matches")
+	}
 	return name.Name.O, nil
 }
 
-// foldQuery returns query with every foldable function call replaced by its
-// current value, and refuses a query that calls an unfoldable function.
-func foldQuery(ctx context.Context, db *sql.DB, query string) (string, error) {
-	stmt, err := ParseQuery(query)
-	if err != nil {
-		return "", err
-	}
-	v := &funcCollector{foldable: make(map[string]struct{})}
-	stmt.Accept(v)
-	if v.err != nil {
-		return "", v.err
-	}
-	if len(v.foldable) == 0 {
-		return query, nil
-	}
-	folded, err := restore(stmt)
-	if err != nil {
-		return "", err
-	}
-	for call := range v.foldable {
-		var value string
-		if err := db.QueryRowContext(ctx, "SELECT "+call).Scan(&value); err != nil {
-			return "", fmt.Errorf("could not evaluate %s: %w", call, err)
-		}
-		folded = strings.ReplaceAll(folded, call, "'"+value+"'")
-	}
-	return folded, nil
-}
-
-// whereClause checks that MySQL accepts query, and returns its WHERE clause.
+// whereClause checks that MySQL accepts query, and returns its WHERE clause
+// with unqualified column names. The archive runs the clause against the
+// source and the staging table, without the query's table name or alias.
 func whereClause(ctx context.Context, db *sql.DB, query string) (string, error) {
 	stmt, err := ParseQuery(query)
 	if err != nil {
@@ -130,38 +87,22 @@ func whereClause(ctx context.Context, db *sql.DB, query string) (string, error) 
 	if _, err := db.ExecContext(ctx, "EXPLAIN "+query); err != nil {
 		return "", fmt.Errorf("could not EXPLAIN query: %w", err)
 	}
+	stmt.Where.Accept(unqualifier{})
 	return restore(stmt.Where)
 }
 
-// funcCollector records the foldable function calls in a statement, and the
-// first unfoldable one as an error.
-type funcCollector struct {
-	foldable map[string]struct{}
-	err      error
-}
+// unqualifier removes the table and schema from column names. The query reads
+// one table, so a qualified name can only refer to that table.
+type unqualifier struct{}
 
-func (v *funcCollector) Enter(in ast.Node) (ast.Node, bool) {
-	call, ok := in.(*ast.FuncCallExpr)
-	if !ok {
-		return in, false
-	}
-	name := strings.ToLower(call.FnName.String())
-	if slices.Contains(unfoldableFuncs, name) {
-		v.err = fmt.Errorf("query calls %s, which returns a different value on every call", name)
-		return in, true
-	}
-	if slices.Contains(foldableFuncs, name) {
-		text, err := restore(call)
-		if err != nil {
-			v.err = err
-			return in, true
-		}
-		v.foldable[text] = struct{}{}
+func (unqualifier) Enter(in ast.Node) (ast.Node, bool) {
+	if col, ok := in.(*ast.ColumnName); ok {
+		col.Schema, col.Table = ast.CIStr{}, ast.CIStr{}
 	}
 	return in, false
 }
 
-func (v *funcCollector) Leave(in ast.Node) (ast.Node, bool) {
+func (unqualifier) Leave(in ast.Node) (ast.Node, bool) {
 	return in, true
 }
 

@@ -10,14 +10,18 @@ Package `archive` implements `spirit archive`: it moves the rows a `SELECT` matc
 | `runner.go` | `Runner`: connects, takes the advisory lock, runs the checks, walks the source, and publishes the result. Implements `status.Task` so `status.WatchTask` writes the periodic status and checkpoint |
 | `mover.go` | `mover`: the per-chunk transaction (copy with `try_num`, checksum, delete, commit) |
 | `stage.go` | `stageTable`: the `_<dest>_stage` table's lifecycle — create or continue, `try_num` numbering, column checks, and the final rename |
-| `query.go` | Query parsing and validation, and folding of time functions such as `NOW()` |
+| `query.go` | Query parsing and validation |
+| `fold.go` | Folding of time functions such as `NOW()` into literals, in the AST |
+| `resume.go` | The walk a checkpoint saves (folded query and index), and resuming it |
+| `source.go` | Refusing sources the archive cannot move rows out of safely: non-InnoDB, cascading foreign keys, nullable walk keys |
 | `explain.go` | Choosing the index to walk from `EXPLAIN FORMAT=JSON` |
 
 ## Invariants
 
 - A row is in exactly one of the source and the staging table at every commit: each chunk copies, verifies and deletes in one transaction, and fails if the delete count differs from the copy count.
 - The checksum compares the source chunk with the staging rows of the current try only (`try_num`). The staging table can hold rows an earlier try moved from a key range this try walks again.
-- The checkpoint (`pkg/checkpoint`, `_<table>_archive_chkpnt`) is an optimization. Ignoring it is always safe: the walk then finds the already-moved ranges empty.
+- The checkpoint (`pkg/checkpoint`, `_<table>_archive_chkpnt`) is an optimization. Ignoring it is always safe: the walk then finds the already-moved ranges empty. Its `Statement` holds the walk as JSON (configured query, folded query, index); a watermark is only used with the folded query and index it was taken with.
+- The checksum uses the staging table's expression on both tables. `INSERT ... SELECT` copies values as stored, so the source side must not re-parse JSON through text.
 - The destination is created only by the final `RENAME`, so it is complete or absent.
 
 ## Origin

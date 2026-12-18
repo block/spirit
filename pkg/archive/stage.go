@@ -37,6 +37,11 @@ func (s *stageTable) prepare(ctx context.Context, src *table.TableInfo) (*table.
 	if err := dbconn.Exec(ctx, s.db, "CREATE TABLE IF NOT EXISTS %n.%n LIKE %n.%n", s.database, s.name, s.database, src.TableName); err != nil {
 		return nil, 0, err
 	}
+	stage := table.NewTableInfo(s.db, s.database, s.name)
+	// A staging table left by an earlier run need not be like the source.
+	if err := checkEngine(ctx, s.db, stage); err != nil {
+		return nil, 0, err
+	}
 	if err := s.addTryNum(ctx); err != nil {
 		return nil, 0, err
 	}
@@ -48,7 +53,6 @@ func (s *stageTable) prepare(ctx context.Context, src *table.TableInfo) (*table.
 		sqlescape.EscapeIdentifier(tryNumColumn), sqlescape.EscapeIdentifier(s.database), sqlescape.EscapeIdentifier(s.name))).Scan(&tryNum); err != nil {
 		return nil, 0, err
 	}
-	stage := table.NewTableInfo(s.db, s.database, s.name)
 	return stage, tryNum, stage.SetInfo(ctx)
 }
 
@@ -81,7 +85,8 @@ func (s *stageTable) addTryNum(ctx context.Context) error {
 // checkColumns checks that the staging table has the source's columns, plus
 // try_num. A staging table left by an earlier run could predate a schema
 // change of the source, and a column it lacks would be deleted from the
-// source without being copied.
+// source without being copied. Such a table holds the only copy of the rows
+// that run moved, so the error asks to change it, never to drop it.
 func (s *stageTable) checkColumns(ctx context.Context, src string) error {
 	srcCols, err := columnDefinitions(ctx, s.db, s.database, src)
 	if err != nil {
@@ -93,8 +98,8 @@ func (s *stageTable) checkColumns(ctx context.Context, src string) error {
 	}
 	stageCols = slices.DeleteFunc(stageCols, isTryNum)
 	if !slices.Equal(srcCols, stageCols) {
-		return fmt.Errorf("staging table %s has columns %v, but %s has %v; drop the staging table or restore its rows to %s",
-			s.name, stageCols, src, srcCols, src)
+		return fmt.Errorf("staging table %s has columns %v, but %s has %v. It holds the only copy of rows an earlier run moved out of %s, so do not drop it: alter it to match %s, then run the archive again",
+			s.name, stageCols, src, srcCols, src, src)
 	}
 	return nil
 }

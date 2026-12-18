@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/throttler"
@@ -41,11 +42,10 @@ type mover struct {
 	throttler throttler.Throttler
 	logger    *slog.Logger
 
-	// columns is the column list copied from source to stage. srcChecksum and
-	// stageChecksum are the CONCAT() arguments of each side's checksum.
-	columns       string
-	srcChecksum   string
-	stageChecksum string
+	// columns is the column list copied from source to stage. checksum is the
+	// CONCAT() argument list of the checksum of either table.
+	columns  string
+	checksum string
 
 	rowsMoved atomic.Uint64
 	// rowsTotal is how many rows matched the WHERE clause when the run
@@ -69,40 +69,38 @@ type moverConfig struct {
 
 // newMover returns a mover positioned at cfg.watermark.
 func newMover(ctx context.Context, cfg moverConfig) (*mover, error) {
-	chunker, err := table.NewChunker(cfg.src, table.ChunkerConfig{
-		Logger:          cfg.logger,
-		Key:             cfg.key,
-		Where:           cfg.where,
-		TargetChunkTime: cfg.targetChunkTime,
-	})
-	if err != nil {
-		return nil, err
-	}
 	// The mapping leaves out try_num, which the source does not have.
 	mapping := table.NewColumnMapping(cfg.src, cfg.stage, nil)
-	srcChecksum, stageChecksum, err := mapping.ChecksumExprs()
+	// INSERT ... SELECT copies each value as stored, and the staging table's
+	// columns are defined like the source's, so the staging table's checksum
+	// expression serves for both. The source's expression would re-parse JSON
+	// through text, as a copy through the client does, and could differ.
+	_, checksum, err := mapping.ChecksumExprs()
 	if err != nil {
 		return nil, err
 	}
 	columns, _ := mapping.Columns()
 	m := &mover{
-		db:            cfg.db,
-		src:           cfg.src,
-		stage:         cfg.stage,
-		tryNum:        cfg.tryNum,
-		chunker:       chunker,
-		key:           cfg.key,
-		threads:       cfg.threads,
-		throttler:     cfg.throttler,
-		logger:        cfg.logger,
-		columns:       columns,
-		srcChecksum:   srcChecksum,
-		stageChecksum: stageChecksum,
+		db:        cfg.db,
+		src:       cfg.src,
+		stage:     cfg.stage,
+		tryNum:    cfg.tryNum,
+		key:       cfg.key,
+		threads:   cfg.threads,
+		throttler: cfg.throttler,
+		logger:    cfg.logger,
+		columns:   columns,
+		checksum:  checksum,
 	}
 	if err := m.countRows(ctx, cfg.where); err != nil {
 		return nil, err
 	}
-	return m, m.open(cfg.watermark)
+	return m, m.open(table.ChunkerConfig{
+		Logger:          cfg.logger,
+		Key:             cfg.key,
+		Where:           cfg.where,
+		TargetChunkTime: cfg.targetChunkTime,
+	}, cfg.watermark)
 }
 
 // countRows counts the matching rows for progress reporting, but only when an
@@ -116,19 +114,27 @@ func (m *mover) countRows(ctx context.Context, where string) error {
 	return m.db.QueryRowContext(ctx, count).Scan(&m.rowsTotal)
 }
 
-// open starts the walk at watermark, or at the start of the key range when
-// watermark is empty. A watermark the chunker cannot resume from is skipped
-// with a warning: the walk then starts over, and finds the ranges an earlier
-// run moved already empty.
-func (m *mover) open(watermark string) error {
-	if watermark == "" {
-		return m.chunker.Open()
-	}
-	if err := m.chunker.OpenAtWatermark(watermark); err != nil {
+// open creates the chunker and starts the walk at watermark, or at the start
+// of the key range when watermark is empty. A watermark the chunker cannot
+// resume from is skipped with a warning: the walk then starts over, and finds
+// the ranges an earlier run moved already empty.
+func (m *mover) open(cfg table.ChunkerConfig, watermark string) error {
+	var err error
+	if watermark != "" {
+		if m.chunker, err = table.NewChunker(m.src, cfg); err != nil {
+			return err
+		}
+		if err = m.chunker.OpenAtWatermark(watermark); err == nil {
+			return nil
+		}
 		m.logger.Warn("could not resume from checkpoint, starting from the beginning", "error", err)
-		return m.chunker.Open()
 	}
-	return nil
+	// A chunker that failed to open at a watermark may be open already, so
+	// the walk from the start gets a new one.
+	if m.chunker, err = table.NewChunker(m.src, cfg); err != nil {
+		return err
+	}
+	return m.chunker.Open()
 }
 
 // run moves every chunk. It returns the first error, after the chunks in
@@ -150,25 +156,31 @@ func (m *mover) run(ctx context.Context) error {
 	return g.Wait()
 }
 
-// moveChunk moves one chunk, retrying failed transactions with backoff.
+// moveChunk moves one chunk. It retries a transaction that failed on a lock
+// or a lost connection, with backoff. Any other failure, such as a checksum
+// mismatch, would fail again, so it fails the chunk at once.
 func (m *mover) moveChunk(ctx context.Context, chunk *table.Chunk) error {
 	m.throttler.BlockWait(ctx)
 	start := time.Now()
 	var rows int64
 	var err error
-	for i := range chunkRetries {
+	for i := 1; ; i++ {
 		if rows, err = m.moveChunkOnce(ctx, chunk); err == nil {
 			break
 		}
-		m.logger.Warn("could not move chunk", "chunk", chunk.String(), "attempt", i+1, "error", err)
+		if i == chunkRetries || !retryable(err) {
+			return fmt.Errorf("could not move chunk %s (attempt %d): %w", chunk.String(), i, err)
+		}
+		m.logger.Warn("could not move chunk, retrying", "chunk", chunk.String(), "attempt", i, "error", err)
 		time.Sleep(time.Duration(i*rand.IntN(10)) * time.Millisecond)
-	}
-	if err != nil {
-		return fmt.Errorf("could not move chunk %s after %d attempts: %w", chunk.String(), chunkRetries, err)
 	}
 	m.rowsMoved.Add(uint64(rows))
 	m.chunker.Feedback(chunk, time.Since(start), uint64(rows))
 	return nil
+}
+
+func retryable(err error) bool {
+	return dbconn.IsLockContentionError(err) || dbconn.IsConnectionLossError(err)
 }
 
 // moveChunkOnce copies a chunk to the staging table, checks the copy, and
@@ -216,12 +228,12 @@ func (m *mover) moveChunkOnce(ctx context.Context, chunk *table.Chunk) (int64, e
 func (m *mover) verifyChunk(ctx context.Context, tx *sql.Tx, chunk *table.Chunk) error {
 	var srcSum, stageSum, srcCount, stageCount int64
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT BIT_XOR(CRC32(CONCAT(%s))), COUNT(*) FROM %s WHERE %s",
-		m.srcChecksum, m.src.QuotedTableName, chunk.String(),
+		m.checksum, m.src.QuotedTableName, chunk.String(),
 	)).Scan(&srcSum, &srcCount); err != nil {
 		return err
 	}
 	if err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT BIT_XOR(CRC32(CONCAT(%s))), COUNT(*) FROM %s WHERE %s AND %s = %d",
-		m.stageChecksum, m.stage.QuotedTableName, chunk.String(), sqlescape.EscapeIdentifier(tryNumColumn), m.tryNum,
+		m.checksum, m.stage.QuotedTableName, chunk.String(), sqlescape.EscapeIdentifier(tryNumColumn), m.tryNum,
 	)).Scan(&stageSum, &stageCount); err != nil {
 		return err
 	}

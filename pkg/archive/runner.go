@@ -67,6 +67,7 @@ type Runner struct {
 	db         *sql.DB
 	replica    *sql.DB
 	chkpnt     *checkpoint.Table
+	walk       *walk // set before mover
 	logger     *slog.Logger
 	cancel     context.CancelCauseFunc
 	state      atomic.Int32 // a status.State
@@ -116,15 +117,28 @@ func (cfg Config) validate() (string, error) {
 	if cfg.DestTable == "" {
 		return "", errors.New("a destination table is required")
 	}
-	if strings.EqualFold(cfg.DestTable, srcTable) {
-		return "", errors.New("the destination table must not be the source table")
+	return srcTable, checkTableNames(srcTable, cfg.DestTable)
+}
+
+// checkTableNames checks the names of the tables the archive of srcTable to
+// destTable uses.
+func checkTableNames(srcTable, destTable string) error {
+	if strings.EqualFold(destTable, srcTable) {
+		return errors.New("the destination table must not be the source table")
 	}
-	for _, name := range []string{checkpointName(srcTable), stageName(cfg.DestTable)} {
-		if len(name) > maxTableNameLength {
-			return "", fmt.Errorf("table name %s is longer than %d characters", name, maxTableNameLength)
+	// The staging table is created, and the destination renamed to, while the
+	// source and its checkpoint table exist.
+	for _, name := range []string{destTable, stageName(destTable)} {
+		if strings.EqualFold(name, srcTable) || strings.EqualFold(name, checkpointName(srcTable)) {
+			return fmt.Errorf("destination table %s needs table %s, which is the source or its checkpoint table", destTable, name)
 		}
 	}
-	return srcTable, nil
+	for _, name := range []string{checkpointName(srcTable), stageName(destTable)} {
+		if len(name) > maxTableNameLength {
+			return fmt.Errorf("table name %s is longer than %d characters", name, maxTableNameLength)
+		}
+	}
+	return nil
 }
 
 // Run archives the rows. It blocks until every matching row is moved, or the
@@ -139,17 +153,21 @@ func (r *Runner) run(ctx context.Context) error {
 	if err := r.connect(); err != nil {
 		return err
 	}
-	src, err := r.sourceTable(ctx)
-	if err != nil {
-		return err
-	}
 	// Spirit takes the same lock to alter a table, so an archive and a schema
-	// change never run on one table at once, and neither do two archives.
-	lock, err := dbconn.NewAdvisoryLock(ctx, r.dsn, []*table.TableInfo{src}, dbconn.NewDBConfig(), r.logger)
+	// change never run on one table at once. Locking the destination too keeps
+	// two archives from sharing its staging table.
+	src := table.NewTableInfo(r.db, r.cfg.Database, r.srcTable)
+	dest := table.NewTableInfo(r.db, r.cfg.Database, r.cfg.DestTable)
+	lock, err := dbconn.NewAdvisoryLock(ctx, r.dsn, []*table.TableInfo{src, dest}, dbconn.NewDBConfig(), r.logger)
 	if err != nil {
 		return err
 	}
 	defer utils.CloseAndLog(lock)
+	// Read the columns under the lock: a schema change that finished before
+	// it could otherwise add a column the copy and the checksum leave out.
+	if err := src.SetInfo(ctx); err != nil {
+		return err
+	}
 	m, err := r.newMover(ctx, src)
 	if err != nil {
 		return err
@@ -180,11 +198,6 @@ func (r *Runner) run(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runner) sourceTable(ctx context.Context) (*table.TableInfo, error) {
-	src := table.NewTableInfo(r.db, r.cfg.Database, r.srcTable)
-	return src, src.SetInfo(ctx)
-}
-
 // connect opens the connection pools, and binds the checkpoint and staging
 // tables to the main one.
 func (r *Runner) connect() error {
@@ -213,18 +226,14 @@ func (r *Runner) newMover(ctx context.Context, src *table.TableInfo) (*mover, er
 	if err := check.RunChecks(ctx, r.checkResources(src), r.logger, check.PhasePreflight); err != nil {
 		return nil, err
 	}
-	where, key, err := r.planQuery(ctx)
+	w, watermark, err := r.resumeWalk(ctx)
 	if err != nil {
 		return nil, err
 	}
-	stage, tryNum, err := r.stage.prepare(ctx, src)
-	if err != nil {
+	if err := checkSource(ctx, r.db, src, w.Key); err != nil {
 		return nil, err
 	}
-	if err := check.RunChecks(ctx, r.checkResources(src), r.logger, check.PhasePostSetup); err != nil {
-		return nil, err
-	}
-	watermark, err := r.resumeWatermark(ctx)
+	stage, tryNum, err := r.setUp(ctx, src)
 	if err != nil {
 		return nil, err
 	}
@@ -233,28 +242,28 @@ func (r *Runner) newMover(ctx context.Context, src *table.TableInfo) (*mover, er
 		return nil, err
 	}
 	m, err := newMover(ctx, moverConfig{
-		db: r.db, src: src, stage: stage, tryNum: tryNum, key: key, where: where, watermark: watermark,
+		db: r.db, src: src, stage: stage, tryNum: tryNum, key: w.Key, where: w.where, watermark: watermark,
 		threads: r.cfg.Threads, targetChunkTime: r.cfg.TargetChunkTime, throttler: thr, logger: r.logger,
 	})
 	if err != nil {
 		utils.CloseAndLog(thr)
 		return nil, err
 	}
+	r.walk = w
 	return m, nil
 }
 
-// planQuery folds the query's time functions, and returns its WHERE clause
-// and the index the archive walks.
-func (r *Runner) planQuery(ctx context.Context) (where, key string, err error) {
-	folded, err := foldQuery(ctx, r.db, r.cfg.Query)
+// setUp prepares the staging table, runs the post-setup checks, and creates
+// the checkpoint table. It returns the staging table and this run's try number.
+func (r *Runner) setUp(ctx context.Context, src *table.TableInfo) (*table.TableInfo, int, error) {
+	stage, tryNum, err := r.stage.prepare(ctx, src)
 	if err != nil {
-		return "", "", err
+		return nil, 0, err
 	}
-	if where, err = whereClause(ctx, r.db, folded); err != nil {
-		return "", "", err
+	if err := check.RunChecks(ctx, r.checkResources(src), r.logger, check.PhasePostSetup); err != nil {
+		return nil, 0, err
 	}
-	key, _, err = QueryIndex(ctx, r.db, folded)
-	return where, key, err
+	return stage, tryNum, r.chkpnt.Create(ctx)
 }
 
 func (r *Runner) checkResources(src *table.TableInfo) check.Resources {
@@ -268,29 +277,6 @@ func (r *Runner) checkResources(src *table.TableInfo) check.Resources {
 		res.Replicas = []*sql.DB{r.replica}
 	}
 	return res
-}
-
-// resumeWatermark returns the watermark of an earlier run of the same query,
-// or "" to start from the beginning.
-func (r *Runner) resumeWatermark(ctx context.Context) (string, error) {
-	rec, err := r.chkpnt.ReadLatest(ctx)
-	switch {
-	case errors.Is(err, checkpoint.ErrNotFound):
-		return "", r.chkpnt.Create(ctx)
-	case checkpoint.IsIncompatible(err):
-		// Missing, or written by another version: start over in a new table.
-		if err := r.chkpnt.Drop(ctx); err != nil {
-			return "", err
-		}
-		return "", r.chkpnt.Create(ctx)
-	case err != nil:
-		return "", fmt.Errorf("could not read checkpoint: %w", err)
-	case rec.Statement != r.cfg.Query:
-		r.logger.Warn("ignoring the checkpoint of an archive with another query", "checkpoint_query", rec.Statement)
-		return "", nil
-	}
-	r.logger.Info("resuming from checkpoint", "checkpoint_age", rec.Age().Round(time.Second))
-	return rec.CopierWatermark, nil
 }
 
 // newThrottler returns a replication throttler when a replica is configured.
@@ -345,7 +331,11 @@ func (r *Runner) DumpCheckpoint(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return r.chkpnt.Write(ctx, checkpoint.Record{CopierWatermark: watermark, Statement: r.cfg.Query})
+	statement, err := r.walk.checkpointStatement()
+	if err != nil {
+		return err
+	}
+	return r.chkpnt.Write(ctx, checkpoint.Record{CopierWatermark: watermark, Statement: statement})
 }
 
 // Cancel stops the run.

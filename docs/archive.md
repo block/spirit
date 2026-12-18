@@ -20,28 +20,30 @@ It walks the source table in the order of the index MySQL chooses for the query,
 3. Deletes the chunk from the source, and checks that it deleted as many rows as it copied.
 4. Commits.
 
-A row is therefore always in exactly one of the two tables. A chunk that fails is retried up to 5 times, and then the archive stops.
+A row is therefore always in exactly one of the two tables. A chunk that fails on a lock wait timeout, a deadlock or a lost connection is retried up to 5 times. Any other failure, such as a checksum mismatch, stops the archive at once.
 
-Time functions in the query, such as `NOW()` and `CURDATE()`, are evaluated once when the run starts, so every chunk uses the same cutoff. A query that calls a function with a new value on every call, such as `RAND()` or `UUID()`, is refused.
+Time functions in the query, such as `NOW()` and `CURDATE()`, are evaluated once when the run starts, so every chunk uses the same cutoff. A call that reads a column, such as `UNIX_TIMESTAMP(created_at)`, stays in the query. A query that calls a function with a new value on every call, such as `RAND()` or `UUID()`, is refused.
 
 ## Requirements
 
-- `--query` is a `SELECT` from one table in `--database`, with a `WHERE` clause. Joins, subqueries in `FROM` and schema-qualified table names are refused.
-- An index must serve the `WHERE` clause. A query that would scan the whole table is refused.
+- `--query` is a `SELECT` from one table in `--database`, with a `WHERE` clause. Joins, subqueries in `FROM` and schema-qualified table names are refused, and so are `LIMIT`, `GROUP BY`, `HAVING` and `PARTITION (...)`, because the archive moves every row the `WHERE` clause matches.
+- An index must serve the `WHERE` clause. A query that would scan the whole table is refused. The index's columns must be `NOT NULL`: the walk cannot reach rows with a `NULL` key.
+- The source and staging tables must be InnoDB, so that each chunk's copy and delete commit or roll back together.
+- No foreign key may reference the source with `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`: deleting archived rows would change the other table. A foreign key that restricts the delete stops the archive with the rows in the source.
 - `--dest-table` must not exist. The archive refuses to start if it does, because the rename at the end would fail after the rows had left the source.
 - The source table must not have a column named `try_num`.
 
 ## Resuming
 
-A run that stops leaves its rows in the staging table. The next run to the same `--dest-table` continues with that table, as a new try: its `try_num` is one more than the largest in the table. A staging table whose columns no longer match the source's (for example after a schema change) is refused.
+A run that stops leaves its rows in the staging table. The next run to the same `--dest-table` continues with that table, as a new try: its `try_num` is one more than the largest in the table. A staging table whose columns no longer match the source's (for example after a schema change) is refused. Do not drop it: it holds the only copy of the rows earlier tries moved. Alter it to match the source, then run the archive again.
 
-The archive also records how far it got in `_<table>_archive_chkpnt` every 50 seconds, and when it fails. Running the same query again skips the key ranges below that point. A checkpoint written by a different query is ignored. The checkpoint only saves time: without it, the archive walks the ranges an earlier try moved and finds them empty. Those ranges are also why each try has a number: the staging table can hold rows an earlier try moved from a range this try walks again, and the checksum counts only this try's rows.
+The archive also records how far it got in `_<table>_archive_chkpnt` every 50 seconds, and when it fails. Running the same query again skips the key ranges below that point, and keeps the cutoff of the run that wrote the checkpoint: `NOW()` keeps the value it had then. If the query now uses another index, the walk starts from the beginning. A checkpoint written by a different query is ignored. The checkpoint only saves time: without it, the archive walks the ranges an earlier try moved and finds them empty. Those ranges are also why each try has a number: the staging table can hold rows an earlier try moved from a range this try walks again, and the checksum counts only this try's rows.
 
 The checkpoint table is dropped when the archive succeeds.
 
 ## Concurrency and throttling
 
-The archive takes the same advisory lock on the source table as `spirit migrate`, so an archive and a schema change never run on the same table at once, and neither do two archives.
+The archive takes the same advisory lock on the source table as `spirit migrate`, so an archive and a schema change never run on the same table at once. It also locks `--dest-table`, so two archives never share a staging table.
 
 With `--replica-dsn`, chunks wait while the replica's lag exceeds `--replica-max-lag`, and the replica must be healthy (IO and SQL threads running) before the archive starts.
 

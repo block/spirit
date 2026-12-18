@@ -24,6 +24,10 @@ func TestParseQuery(t *testing.T) {
 		{query: "SELECT * FROM (SELECT * FROM t1) AS s WHERE id < 10", wantErr: "not a subquery"},
 		{query: "SELECT * FROM other.t1 WHERE id < 10", wantErr: "without a schema"},
 		{query: "SELECT * FROM", wantErr: "could not parse"},
+		{query: "SELECT * FROM t1 WHERE id < 10 LIMIT 5", wantErr: "LIMIT clause"},
+		{query: "SELECT id FROM t1 WHERE id < 10 GROUP BY id", wantErr: "GROUP BY clause"},
+		{query: "SELECT * FROM t1 WHERE id < 10 HAVING id > 5", wantErr: "HAVING clause"},
+		{query: "SELECT * FROM t1 PARTITION (p0) WHERE id < 10", wantErr: "named partitions"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			_, err := ParseQuery(tc.query)
@@ -50,6 +54,17 @@ func TestFoldQueryReplacesTimeFunctions(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, strings.ToUpper(folded), "NOW()")
 	assert.Regexp(t, `DATE_SUB\('\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', INTERVAL 1 DAY\)`, folded)
+}
+
+// TestFoldQueryReplacesOnlyCalls checks that folding changes the call, not the
+// same text in a literal, and leaves calls that read a column.
+func TestFoldQueryReplacesOnlyCalls(t *testing.T) {
+	db := openTestDB(t)
+	folded, err := foldQuery(t.Context(), db, "SELECT * FROM t1 WHERE note = 'NOW()' AND UNIX_TIMESTAMP(created_at) < UNIX_TIMESTAMP() - 60")
+	require.NoError(t, err)
+	assert.Contains(t, folded, "'NOW()'")
+	assert.Contains(t, folded, "UNIX_TIMESTAMP(`created_at`)")
+	assert.NotContains(t, folded, "UNIX_TIMESTAMP()")
 }
 
 func TestFoldQueryKeepsQueryWithoutTimeFunctions(t *testing.T) {
