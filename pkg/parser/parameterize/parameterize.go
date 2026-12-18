@@ -1,8 +1,10 @@
 // Copyright 2026 Block, Inc.
 
-// Package normalize replaces the literals of a parsed SQL statement with ?
-// markers. See Stmt for the rules.
-package normalize
+// Package parameterize replaces the literals of a parsed SQL statement with ?
+// markers, which Vitess and TiDB call normalizing a query. See Stmt for the
+// rules. It is unrelated to the normalization rules in pkg/statement, which
+// canonicalize a CREATE TABLE to the form MySQL stores.
+package parameterize
 
 import (
 	"errors"
@@ -25,18 +27,18 @@ var (
 	// ErrSyntax is returned when the input does not parse. The
 	// parser's own error is not wrapped: it quotes the text near the error,
 	// which may contain a literal.
-	ErrSyntax = errors.New("normalize: syntax error")
+	ErrSyntax = errors.New("parameterize: syntax error")
 	// ErrStatementCount is returned when the input holds zero or
 	// more than one statement.
-	ErrStatementCount = errors.New("normalize: input must hold exactly one statement")
+	ErrStatementCount = errors.New("parameterize: input must hold exactly one statement")
 	// ErrNotParameterizable is returned for a statement that this package does
 	// not parameterize (see Stmt). The error names the statement's AST type
 	// or the construct that was refused.
-	ErrNotParameterizable = errors.New("normalize: statement is not parameterizable")
+	ErrNotParameterizable = errors.New("parameterize: statement is not parameterizable")
 	// ErrRestore is returned when the rewritten statement cannot be
 	// rendered. The restore error is not wrapped: it can quote the input
 	// (an unknown charset name, for example).
-	ErrRestore = errors.New("normalize: restore failed")
+	ErrRestore = errors.New("parameterize: restore failed")
 )
 
 // Kind is the type of a value extracted from a statement.
@@ -104,8 +106,8 @@ func (k Kind) String() string {
 	return "Kind(" + strconv.Itoa(int(k)) + ")"
 }
 
-// Bind is one value of a normalized statement: either a literal that
-// normalization replaced with a ? marker, or a marker that was already there.
+// Bind is one value of a parameterized statement: either a literal that
+// was replaced with a ? marker, or a marker that was already there.
 type Bind struct {
 	Kind Kind
 	// Value is the literal's value. Its dynamic type depends on Kind.
@@ -144,7 +146,7 @@ type Statement struct {
 }
 
 // SQL parses sql with p, which must hold exactly one statement, and
-// normalizes it with Stmt.
+// parameterizes it with Stmt.
 //
 // A parse error returns ErrSyntax, which carries the line and column of the
 // error but no input text.
@@ -233,7 +235,7 @@ func Stmt(stmt ast.StmtNode) (*Statement, error) {
 	default:
 		return nil, fmt.Errorf("%w: %T", ErrNotParameterizable, stmt)
 	}
-	nz := &normalizer{preflight: true}
+	nz := &parameterizer{preflight: true}
 	stmt.Accept(nz)
 	if nz.err != nil {
 		return nil, nz.err
@@ -255,7 +257,7 @@ func Stmt(stmt ast.StmtNode) (*Statement, error) {
 		if stmt.Restore(format.NewRestoreCtx(templateRestoreFlags, &sb)) != nil {
 			err = ErrRestore
 		} else if len(nz.order) != len(nz.markers) {
-			err = fmt.Errorf("normalize: restored %d markers, extracted %d", len(nz.order), len(nz.markers))
+			err = fmt.Errorf("parameterize: restored %d markers, extracted %d", len(nz.order), len(nz.markers))
 		}
 	}
 	// Replace each restore-tracking marker with its *ast.ParamMarkerExpr,
@@ -286,7 +288,7 @@ const templateRestoreFlags = format.DefaultRestoreFlags | format.RestoreStringWi
 // order Restore writes it in; unwrapper then swaps the embedded marker in.
 type marker struct {
 	ast.ParamMarkerExpr
-	nz         *normalizer
+	nz         *parameterizer
 	walkIdx    int
 	restoreIdx int
 	bind       Bind
@@ -313,8 +315,8 @@ type unwrapper struct{}
 func (unwrapper) Enter(n ast.Node) (ast.Node, bool) { return n, false }
 func (unwrapper) Leave(n ast.Node) (ast.Node, bool) { return n, true }
 
-// normalizer is the ast.Visitor that replaces literals with markers.
-type normalizer struct {
+// parameterizer is the ast.Visitor that replaces literals with markers.
+type parameterizer struct {
 	markers []*marker // in walk order
 	order   []int     // walk indexes, in restore order
 	// keep holds literals that must stay in the template, registered by
@@ -349,7 +351,7 @@ var fspFuncs = map[string]bool{
 }
 
 // Enter implements ast.Visitor.
-func (nz *normalizer) Enter(n ast.Node) (ast.Node, bool) {
+func (nz *parameterizer) Enter(n ast.Node) (ast.Node, bool) {
 	if nz.err != nil {
 		return n, true
 	}
@@ -366,7 +368,7 @@ func (nz *normalizer) Enter(n ast.Node) (ast.Node, bool) {
 			return nz.newMarker(b), true
 		}
 		if !keptLiteral(n) {
-			nz.err = fmt.Errorf("normalize: unsupported literal kind %d", n.Kind())
+			nz.err = fmt.Errorf("parameterize: unsupported literal kind %d", n.Kind())
 		}
 		return n, true
 	case *ast.ParamMarkerExpr:
@@ -441,7 +443,7 @@ func refuse(n ast.Node) error {
 // keepFuncArgs registers the arguments of a built-in function that are
 // syntax rather than values: MySQL's grammar takes a literal or a keyword
 // there, not an expression.
-func (nz *normalizer) keepFuncArgs(f *ast.FuncCallExpr) {
+func (nz *parameterizer) keepFuncArgs(f *ast.FuncCallExpr) {
 	if f == nz.call || f.Schema.L != "" || f.Tp != ast.FuncCallExprTypeKeyword || len(f.Args) == 0 {
 		return
 	}
@@ -459,14 +461,14 @@ func (nz *normalizer) keepFuncArgs(f *ast.FuncCallExpr) {
 }
 
 // Leave implements ast.Visitor.
-func (nz *normalizer) Leave(n ast.Node) (ast.Node, bool) {
+func (nz *parameterizer) Leave(n ast.Node) (ast.Node, bool) {
 	if _, ok := n.(*ast.FrameBound); ok && !nz.preflight {
 		nz.inFrame--
 	}
 	return n, nz.err == nil
 }
 
-func (nz *normalizer) newMarker(b Bind) *marker {
+func (nz *parameterizer) newMarker(b Bind) *marker {
 	m := &marker{nz: nz, walkIdx: len(nz.markers), bind: b}
 	nz.markers = append(nz.markers, m)
 	return m
@@ -474,7 +476,7 @@ func (nz *normalizer) newMarker(b Bind) *marker {
 
 // numberInputParams sets Bind.Param of the input's markers to their index in
 // text order, which is the order a client binds them in.
-func (nz *normalizer) numberInputParams() {
+func (nz *parameterizer) numberInputParams() {
 	var params []*marker
 	for _, m := range nz.markers {
 		if m.bind.Kind == BindParam {

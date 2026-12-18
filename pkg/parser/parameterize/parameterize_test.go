@@ -1,6 +1,6 @@
 // Copyright 2026 Block, Inc.
 
-package normalize_test
+package parameterize_test
 
 import (
 	"errors"
@@ -18,13 +18,13 @@ import (
 	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/parser/format"
 	"github.com/block/spirit/pkg/parser/mysql"
-	"github.com/block/spirit/pkg/parser/normalize"
+	"github.com/block/spirit/pkg/parser/parameterize"
 )
 
-// normalizeCases is the rule table. Each case states the rule it pins down.
+// cases is the rule table. Each case states the rule it pins down.
 // binds uses fmtBind's notation: KIND:value, with charset and collation
 // appended, and LIST[...] for a collapsed IN list.
-var normalizeCases = []struct {
+var cases = []struct {
 	rule     string
 	in       string
 	template string
@@ -403,11 +403,11 @@ var normalizeCases = []struct {
 	},
 }
 
-func TestNormalize(t *testing.T) {
+func TestParameterize(t *testing.T) {
 	p := parser.New()
-	for _, tc := range normalizeCases {
+	for _, tc := range cases {
 		t.Run(tc.rule, func(t *testing.T) {
-			n, err := normalize.SQL(p, tc.in)
+			n, err := parameterize.SQL(p, tc.in)
 			require.NoError(t, err)
 			assert.Equal(t, tc.template, n.Template)
 			got := make([]string, len(n.Binds))
@@ -424,36 +424,36 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
-// TestNormalizeRoundTrip checks that every template parses, restores to
-// itself, and normalizes to itself with every bind an input marker.
-func TestNormalizeRoundTrip(t *testing.T) {
+// TestParameterizeRoundTrip checks that every template parses, restores to
+// itself, and parameterizes to itself with every bind an input marker.
+func TestParameterizeRoundTrip(t *testing.T) {
 	p := parser.New()
-	for _, tc := range normalizeCases {
+	for _, tc := range cases {
 		t.Run(tc.rule, func(t *testing.T) {
-			n, err := normalize.SQL(p, tc.in)
+			n, err := parameterize.SQL(p, tc.in)
 			require.NoError(t, err)
 
 			stmt, err := p.ParseOneStmt(n.Template, "", "")
 			require.NoError(t, err, "template does not parse: %s", n.Template)
 			assert.Equal(t, n.Template, restore(t, stmt))
 
-			again, err := normalize.SQL(p, n.Template)
+			again, err := parameterize.SQL(p, n.Template)
 			require.NoError(t, err)
 			assert.Equal(t, n.Template, again.Template)
 			require.Len(t, again.Binds, len(n.Binds))
 			for i, b := range again.Binds {
-				assert.Equal(t, normalize.Bind{Kind: normalize.BindParam, Param: i}, b)
+				assert.Equal(t, parameterize.Bind{Kind: parameterize.BindParam, Param: i}, b)
 			}
 		})
 	}
 }
 
-// TestNormalizeValuesRestoreOriginal puts every bind's value back in place of
+// TestParameterizeValuesRestoreOriginal puts every bind's value back in place of
 // its marker and checks that the result means the original statement: it
 // restores identically. This pins the order of Binds to the template.
-func TestNormalizeValuesRestoreOriginal(t *testing.T) {
+func TestParameterizeValuesRestoreOriginal(t *testing.T) {
 	p := parser.New()
-	for _, tc := range normalizeCases {
+	for _, tc := range cases {
 		if strings.Contains(tc.in, "?") || tc.valueOnly {
 			continue // input markers have no value to put back
 		}
@@ -462,7 +462,7 @@ func TestNormalizeValuesRestoreOriginal(t *testing.T) {
 			require.NoError(t, err)
 			want := restore(t, orig)
 
-			n, err := normalize.SQL(p, tc.in)
+			n, err := parameterize.SQL(p, tc.in)
 			require.NoError(t, err)
 			parts := strings.Split(n.Template, "?")
 			require.Len(t, parts, len(n.Binds)+1, "template has a ? that is not a marker")
@@ -480,7 +480,7 @@ func TestNormalizeValuesRestoreOriginal(t *testing.T) {
 	}
 }
 
-func TestNormalizeNotParameterizable(t *testing.T) {
+func TestParameterizeNotParameterizable(t *testing.T) {
 	p := parser.New()
 	for _, sql := range []string{
 		"CREATE TABLE t (a INT DEFAULT 5, b VARCHAR(10) COMMENT 'x')",
@@ -514,8 +514,8 @@ func TestNormalizeNotParameterizable(t *testing.T) {
 			require.NoError(t, err)
 			before := restore(t, stmt)
 
-			n, err := normalize.Stmt(stmt)
-			require.ErrorIs(t, err, normalize.ErrNotParameterizable)
+			n, err := parameterize.Stmt(stmt)
+			require.ErrorIs(t, err, parameterize.ErrNotParameterizable)
 			assert.Nil(t, n)
 			assert.NotContains(t, err.Error(), "secret")
 			assert.NotContains(t, err.Error(), "/tmp")
@@ -524,53 +524,53 @@ func TestNormalizeNotParameterizable(t *testing.T) {
 	}
 }
 
-func TestNormalizeErrorsCarryNoInput(t *testing.T) {
+func TestParameterizeErrorsCarryNoInput(t *testing.T) {
 	p := parser.New()
 
-	_, err := normalize.SQL(p, "SELECT * FROM t WHERE ssn = '123-45-6789' AND AND")
-	require.ErrorIs(t, err, normalize.ErrSyntax)
-	assert.Equal(t, "normalize: syntax error at line 1 column 49", err.Error())
+	_, err := parameterize.SQL(p, "SELECT * FROM t WHERE ssn = '123-45-6789' AND AND")
+	require.ErrorIs(t, err, parameterize.ErrSyntax)
+	assert.Equal(t, "parameterize: syntax error at line 1 column 49", err.Error())
 
-	_, err = normalize.SQL(p, "SELECT 'secret'; SELECT 2")
-	require.ErrorIs(t, err, normalize.ErrStatementCount)
+	_, err = parameterize.SQL(p, "SELECT 'secret'; SELECT 2")
+	require.ErrorIs(t, err, parameterize.ErrStatementCount)
 	assert.NotContains(t, err.Error(), "secret")
 
-	_, err = normalize.SQL(p, "")
-	require.ErrorIs(t, err, normalize.ErrStatementCount)
+	_, err = parameterize.SQL(p, "")
+	require.ErrorIs(t, err, parameterize.ErrStatementCount)
 
 	// The parser keeps an unknown charset name, and Restore's error for it
 	// quotes the name.
-	_, err = normalize.SQL(p, "SELECT CHAR(65 USING 'secret') FROM t")
-	require.ErrorIs(t, err, normalize.ErrRestore)
-	assert.Equal(t, "normalize: restore failed", err.Error())
+	_, err = parameterize.SQL(p, "SELECT CHAR(65 USING 'secret') FROM t")
+	require.ErrorIs(t, err, parameterize.ErrRestore)
+	assert.Equal(t, "parameterize: restore failed", err.Error())
 }
 
-// TestNormalizeMarkerOrder checks that a caller can find each marker's Bind
+// TestParameterizeMarkerOrder checks that a caller can find each marker's Bind
 // through ParamMarkerExpr.Order.
-func TestNormalizeMarkerOrder(t *testing.T) {
+func TestParameterizeMarkerOrder(t *testing.T) {
 	p := parser.New()
 	const sql = "SELECT * FROM t WHERE a = ? AND b IN (1, 2) LIMIT 10 OFFSET 5"
-	n, err := normalize.SQL(p, sql)
+	n, err := parameterize.SQL(p, sql)
 	require.NoError(t, err)
 	sel := n.Stmt.(*ast.SelectStmt)
 
 	count := sel.Limit.Count.(*ast.ParamMarkerExpr)
-	assert.Equal(t, normalize.Bind{Kind: normalize.BindInt, Value: int64(10)}, n.Binds[count.Order])
+	assert.Equal(t, parameterize.Bind{Kind: parameterize.BindInt, Value: int64(10)}, n.Binds[count.Order])
 	offset := sel.Limit.Offset.(*ast.ParamMarkerExpr)
-	assert.Equal(t, normalize.Bind{Kind: normalize.BindInt, Value: int64(5)}, n.Binds[offset.Order])
+	assert.Equal(t, parameterize.Bind{Kind: parameterize.BindInt, Value: int64(5)}, n.Binds[offset.Order])
 
 	and := sel.Where.(*ast.BinaryOperationExpr)
 	input := and.L.(*ast.BinaryOperationExpr).R.(*ast.ParamMarkerExpr)
-	assert.Equal(t, normalize.Bind{Kind: normalize.BindParam, Param: 0}, n.Binds[input.Order])
+	assert.Equal(t, parameterize.Bind{Kind: parameterize.BindParam, Param: 0}, n.Binds[input.Order])
 	assert.Equal(t, strings.Index(sql, "?"), input.Offset, "an input marker keeps its offset")
 	list := and.R.(*ast.PatternInExpr).List[0].(*ast.ParamMarkerExpr)
-	assert.Equal(t, normalize.BindList, n.Binds[list.Order].Kind)
+	assert.Equal(t, parameterize.BindList, n.Binds[list.Order].Kind)
 }
 
 func TestKindString(t *testing.T) {
-	assert.Equal(t, "TIMESTAMP", normalize.BindTimestamp.String())
-	assert.Equal(t, "Kind(0)", normalize.Kind(0).String())
-	assert.Equal(t, "Kind(200)", normalize.Kind(200).String())
+	assert.Equal(t, "TIMESTAMP", parameterize.BindTimestamp.String())
+	assert.Equal(t, "Kind(0)", parameterize.Kind(0).String())
+	assert.Equal(t, "Kind(200)", parameterize.Kind(200).String())
 }
 
 // checkAST checks that every marker in the rewritten statement is a plain
@@ -578,7 +578,7 @@ func TestKindString(t *testing.T) {
 // the statement restores to the template. A restore-tracking wrapper left in
 // the AST is invisible to a visitor (its Accept hands over the embedded
 // marker) but fails the restore.
-func checkAST(t *testing.T, n *normalize.Statement) {
+func checkAST(t *testing.T, n *parameterize.Statement) {
 	t.Helper()
 	c := &markerCollector{}
 	n.Stmt.Accept(c)
@@ -687,24 +687,24 @@ func restore(t *testing.T, n ast.Node) string {
 	return sb.String()
 }
 
-func fmtBind(b normalize.Bind) string {
+func fmtBind(b parameterize.Bind) string {
 	var s string
 	switch b.Kind {
-	case normalize.BindParam:
+	case parameterize.BindParam:
 		return "PARAM:" + strconv.Itoa(b.Param)
-	case normalize.BindList:
+	case parameterize.BindList:
 		parts := make([]string, len(b.List))
 		for i, e := range b.List {
 			parts[i] = fmtBind(e)
 		}
 		return "LIST[" + strings.Join(parts, ", ") + "]"
-	case normalize.BindString, normalize.BindDate, normalize.BindTime, normalize.BindTimestamp:
+	case parameterize.BindString, parameterize.BindDate, parameterize.BindTime, parameterize.BindTimestamp:
 		s = fmt.Sprintf("%s:%q", b.Kind, b.Value.(string))
-	case normalize.BindHex, normalize.BindBit:
+	case parameterize.BindHex, parameterize.BindBit:
 		s = fmt.Sprintf("%s:%x", b.Kind, b.Value.([]byte))
-	case normalize.BindFloat:
+	case parameterize.BindFloat:
 		s = b.Kind.String() + ":" + strconv.FormatFloat(b.Value.(float64), 'g', -1, 64)
-	case normalize.BindInt, normalize.BindUint, normalize.BindDecimal:
+	case parameterize.BindInt, parameterize.BindUint, parameterize.BindDecimal:
 		s = fmt.Sprintf("%s:%v", b.Kind, b.Value)
 	}
 	if b.Charset != "" {
@@ -717,40 +717,40 @@ func fmtBind(b normalize.Bind) string {
 }
 
 // sqlLiteral renders a bind as the SQL literal it came from.
-func sqlLiteral(b normalize.Bind) string {
+func sqlLiteral(b parameterize.Bind) string {
 	var s string
 	switch b.Kind {
-	case normalize.BindInt:
+	case parameterize.BindInt:
 		s = strconv.FormatInt(b.Value.(int64), 10)
-	case normalize.BindUint:
+	case parameterize.BindUint:
 		s = strconv.FormatUint(b.Value.(uint64), 10)
-	case normalize.BindDecimal:
+	case parameterize.BindDecimal:
 		s = b.Value.(string)
-	case normalize.BindFloat:
+	case parameterize.BindFloat:
 		f := b.Value.(float64)
 		if math.IsInf(f, 0) || math.IsNaN(f) {
 			panic("not a literal")
 		}
 		s = strconv.FormatFloat(f, 'e', -1, 64)
-	case normalize.BindString:
+	case parameterize.BindString:
 		s = quote(b.Value.(string))
-	case normalize.BindHex:
+	case parameterize.BindHex:
 		s = fmt.Sprintf("x'%x'", b.Value.([]byte))
-	case normalize.BindBit:
+	case parameterize.BindBit:
 		s = ast.BinaryLiteral(b.Value.([]byte)).ToBitLiteralString(true)
-	case normalize.BindDate:
+	case parameterize.BindDate:
 		s = "DATE " + quote(b.Value.(string))
-	case normalize.BindTime:
+	case parameterize.BindTime:
 		s = "TIME " + quote(b.Value.(string))
-	case normalize.BindTimestamp:
+	case parameterize.BindTimestamp:
 		s = "TIMESTAMP " + quote(b.Value.(string))
-	case normalize.BindList:
+	case parameterize.BindList:
 		parts := make([]string, len(b.List))
 		for i, e := range b.List {
 			parts[i] = sqlLiteral(e)
 		}
 		return strings.Join(parts, ",")
-	case normalize.BindParam:
+	case parameterize.BindParam:
 		panic(errors.New("no literal for " + b.Kind.String()))
 	}
 	if b.Charset != "" {
