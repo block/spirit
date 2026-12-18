@@ -114,11 +114,17 @@ func (cfg Config) validate() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	srcTable, _ := queryTable(stmt) // ParseQuery checked it
+	name, _ := queryTable(stmt) // ParseQuery checked it
+	// The archive reads, stages and writes tables in cfg.Database only. The
+	// schema is compared as written, as MySQL does when
+	// lower_case_table_names is 0.
+	if name.Schema.O != "" && name.Schema.O != cfg.Database {
+		return "", fmt.Errorf("query reads %s.%s, but the archive's database is %q: it can only archive a table in its own database", name.Schema.O, name.Name.O, cfg.Database)
+	}
 	if cfg.DestTable == "" {
 		return "", errors.New("a destination table is required")
 	}
-	return srcTable, checkTableNames(srcTable, cfg.DestTable)
+	return name.Name.O, checkTableNames(name.Name.O, cfg.DestTable)
 }
 
 // checkTableNames checks the names of the tables the archive of srcTable to

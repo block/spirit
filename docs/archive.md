@@ -26,7 +26,7 @@ Time functions in the query, such as `NOW()` and `CURDATE()`, are evaluated once
 
 ## Requirements
 
-- `--query` is a `SELECT` from one table in `--database`, with a `WHERE` clause. Joins, subqueries in `FROM` or in `WHERE`, and schema-qualified table names are refused, and so are `LIMIT`, `GROUP BY`, `HAVING` and `PARTITION (...)`, because the archive moves every row the `WHERE` clause matches.
+- `--query` is a `SELECT` from one table in `--database`, with a `WHERE` clause. The table may be written as `<database>.<table>` when `<database>` is `--database`; any other database is refused. Joins and subqueries in `FROM` or in `WHERE` are refused, and so are `LIMIT`, `GROUP BY`, `HAVING` and `PARTITION (...)`, because the archive moves every row the `WHERE` clause matches.
 - An index must serve the `WHERE` clause. A query that would scan the whole table is refused, and so is one MySQL plans as an index merge (add `FORCE INDEX`). The index's columns must be `NOT NULL`: the walk cannot reach rows with a `NULL` key. An index with a `TIMESTAMP` column is refused unless the server's `time_zone` is UTC or a fixed offset: in the hour a clock repeats, two instants read the same, and the walk would skip rows.
 - The source and staging tables must be InnoDB, so that each chunk's copy and delete commit or roll back together.
 - No foreign key may reference the source with `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT`: deleting archived rows would change the other table. A foreign key that restricts the delete stops the archive with the rows in the source.

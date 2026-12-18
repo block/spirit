@@ -155,6 +155,19 @@ func TestArchiveMovesMatchingRows(t *testing.T) {
 	assert.False(t, hasTable(t, db, "_orders_archive_chkpnt"))
 }
 
+// A query may name its table with the archive's database, as a query written
+// for another tool often does. Any other database is refused.
+func TestArchiveAcceptsTableInItsDatabase(t *testing.T) {
+	dbName, db := newOrdersDB(t)
+	other := testConfig(t, dbName, "SELECT * FROM other_db.orders WHERE created_at < '2010-01-01'")
+	_, err := NewRunner(other)
+	require.ErrorContains(t, err, `query reads other_db.orders, but the archive's database is "`+dbName+`"`)
+
+	require.NoError(t, runArchive(t, testConfig(t, dbName, "SELECT * FROM `"+dbName+"`.orders WHERE created_at < '2010-01-01'")))
+	assert.Equal(t, 1000, count(t, db, "SELECT COUNT(*) FROM orders"))
+	assert.Equal(t, 5000, count(t, db, "SELECT COUNT(*) FROM orders_archive"))
+}
+
 func TestArchiveRefusesExistingDestination(t *testing.T) {
 	dbName, db := newOrdersDB(t)
 	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE orders_archive LIKE orders")

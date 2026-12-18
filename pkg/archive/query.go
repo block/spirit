@@ -57,26 +57,24 @@ func limitingClause(stmt *ast.SelectStmt) string {
 }
 
 // queryTable returns the table the SELECT reads from, refusing joins,
-// subqueries and tables in another schema than the connection's.
-func queryTable(stmt *ast.SelectStmt) (string, error) {
+// subqueries and named partitions. The name keeps its schema, if the query
+// gives one: Config.validate checks it names the archive's database.
+func queryTable(stmt *ast.SelectStmt) (*ast.TableName, error) {
 	if stmt.From == nil || stmt.From.TableRefs.Right != nil {
-		return "", errors.New("query must select from exactly one table")
+		return nil, errors.New("query must select from exactly one table")
 	}
 	src, ok := stmt.From.TableRefs.Left.(*ast.TableSource)
 	if !ok {
-		return "", errors.New("query must select from exactly one table")
+		return nil, errors.New("query must select from exactly one table")
 	}
 	name, ok := src.Source.(*ast.TableName)
 	if !ok {
-		return "", errors.New("query must select from a table, not a subquery")
-	}
-	if name.Schema.O != "" {
-		return "", fmt.Errorf("query must name the table without a schema, found %s.%s", name.Schema.O, name.Name.O)
+		return nil, errors.New("query must select from a table, not a subquery")
 	}
 	if len(name.PartitionNames) > 0 {
-		return "", errors.New("query must not select from named partitions: the archive moves every row the WHERE clause matches")
+		return nil, errors.New("query must not select from named partitions: the archive moves every row the WHERE clause matches")
 	}
-	return name.Name.O, nil
+	return name, nil
 }
 
 // whereClause checks that MySQL accepts query, and returns its WHERE clause

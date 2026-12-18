@@ -22,7 +22,7 @@ func TestParseQuery(t *testing.T) {
 		{query: "SELECT * FROM t1 JOIN t2 USING (id) WHERE id < 10", wantErr: "exactly one table"},
 		{query: "SELECT * FROM t1, t2 WHERE t1.id < 10", wantErr: "exactly one table"},
 		{query: "SELECT * FROM (SELECT * FROM t1) AS s WHERE id < 10", wantErr: "not a subquery"},
-		{query: "SELECT * FROM other.t1 WHERE id < 10", wantErr: "without a schema"},
+		{query: "SELECT * FROM other.t1 WHERE id < 10"}, // Config.validate checks the schema
 		{query: "SELECT * FROM", wantErr: "could not parse"},
 		{query: "SELECT * FROM t1 WHERE id < 10 LIMIT 5", wantErr: "LIMIT clause"},
 		{query: "SELECT id FROM t1 WHERE id < 10 GROUP BY id", wantErr: "GROUP BY clause"},
