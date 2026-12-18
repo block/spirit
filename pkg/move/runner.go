@@ -1990,7 +1990,7 @@ func (r *Runner) fatalError(reason contract.FatalReason) bool {
 			}
 			return r.checkpointTbl().Drop(ctx)
 		},
-		Cancel: r.lifecycle.Cancel,
+		Lifecycle: &r.lifecycle,
 	})
 }
 

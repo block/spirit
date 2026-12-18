@@ -295,9 +295,11 @@ func (t *Tracker) Do(state State, fn func() error) (err error) {
 }
 
 // DoContext is Do for a phase that runs under ctx: when ctx was cancelled with
-// a fatal-abort cause, the context.Canceled error fn returns is replaced by
-// that cause (see AbortCause), so the phase is recorded as failed rather than
-// cancelled and the caller receives the cause.
+// a fatal-abort cause, the error fn returns carries that cause (see
+// AbortCause), so the phase is recorded as failed rather than cancelled and
+// the caller receives the cause. A phase that fails before the cancellation
+// lands returns its own error, and is recorded as failed anyway; Run's error
+// gets the cause from runtime.Lifecycle, which the fatal handler marks first.
 func (t *Tracker) DoContext(ctx context.Context, state State, fn func() error) error {
 	return t.Do(state, func() error {
 		return AbortCause(ctx, fn())
@@ -429,6 +431,10 @@ func (t *Tracker) restartInterval(state State) {
 
 func workflowPhaseOutcome(err error) WorkflowPhaseOutcome {
 	switch {
+	case errors.Is(err, ErrFatalAbort):
+		// A fatal abort is a failure, even when the cause is joined to a
+		// cancellation or deadline error (see WithFatalCause).
+		return WorkflowPhaseOutcomeFailed
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return WorkflowPhaseOutcomeCancelled
 	case err != nil:
