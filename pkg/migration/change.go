@@ -160,6 +160,8 @@ func (c *tableChange) alterNewTable(ctx context.Context) error {
 		}
 		if err != nil {
 			if alter != c.stmt.TrimAlter() {
+				// Say which statement failed, since it is not the one the user
+				// wrote and the error can name a constraint they have never seen.
 				return fmt.Errorf("%w (applied to the new table as: ALTER TABLE %s %s)",
 					err, c.newTable.TableName, alter)
 			}

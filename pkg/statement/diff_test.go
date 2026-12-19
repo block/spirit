@@ -872,6 +872,18 @@ func TestDiff(t *testing.T) {
 			expected: "ALTER TABLE `t1` MODIFY COLUMN `id` varchar(36) NOT NULL DEFAULT (uuid())",
 		},
 		{
+			name:     "AddColumnDefaultValueFunction_UUID",
+			source:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, name VARCHAR(100))",
+			target:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, uuid CHAR(36) NOT NULL DEFAULT (UUID()), name VARCHAR(100))",
+			expected: "ALTER TABLE `t1` ADD COLUMN `uuid` char(36) NOT NULL DEFAULT (uuid()) AFTER `id`",
+		},
+		{
+			name:     "AddColumnDefaultValueFunction_UUIDUniqueIndex",
+			source:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, name VARCHAR(100))",
+			target:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, uuid CHAR(36) NOT NULL DEFAULT (UUID()), name VARCHAR(100), UNIQUE KEY uuid (uuid))",
+			expected: "ALTER TABLE `t1` ADD COLUMN `uuid` char(36) NOT NULL DEFAULT (uuid()) AFTER `id`, ADD UNIQUE INDEX `uuid` (`uuid`)",
+		},
+		{
 			name: "MultipleChangesComplex",
 			source: `CREATE TABLE products (
 			id INT PRIMARY KEY,
