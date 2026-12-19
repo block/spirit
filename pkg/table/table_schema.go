@@ -3,12 +3,15 @@ package table
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/utils"
-	"golang.org/x/sync/errgroup"
 )
 
 // TableSchema represents a table's name and its raw CREATE TABLE DDL statement.
@@ -130,10 +133,16 @@ func ListBaseTables(ctx context.Context, db *sql.DB) ([]string, error) {
 //
 // The SHOW CREATE TABLE reads run up to SchemaLoadConcurrency at a time, each
 // on its own connection from db's pool, and the tables come back in the order
-// ListBaseTables returned them. This function never changes the pool's
-// settings: a caller that wants fewer connections caps the pool, and a pool
-// capped below SchemaLoadConcurrency makes the extra reads wait for a free
-// connection. The listing and the reads can each run on a different pooled
+// ListBaseTables returned them. Reading starts at once on one connection, and
+// each further connection joins only once it is open, so no read ever waits
+// for a connection to be dialled: a nearby server whose reads are quick can
+// finish on the first connection before the others open, and a distant one,
+// where every read costs a round trip, gains a reader as each connection
+// opens. This function never changes the pool's settings: a caller that wants
+// fewer connections caps the pool, and a pool capped below
+// SchemaLoadConcurrency, or a server that refuses a further connection, leaves
+// the load fewer readers rather than failing it. The listing and the reads can
+// each run on a different pooled
 // connection, so every connection in the pool must have the same default
 // database and session settings: set them in the DSN rather than with USE or
 // SET SESSION on one connection, or a load can list one schema and read
@@ -189,7 +198,9 @@ func LoadSchemaKeepingTablesFromDB(ctx context.Context, db *sql.DB, keep []strin
 // once. A caller that wants every read to overlap sizes its pool to it.
 // Reading a wide schema one table at a time costs one network round trip per
 // table, which dominates when the server is far from the caller; a small bound
-// overlaps those round trips without opening many connections.
+// overlaps those round trips without opening many connections. Against a
+// nearby server the reads are quicker than opening a connection, so the load
+// may finish before it uses more than one.
 const SchemaLoadConcurrency = 8
 
 // loadSchema is LoadSchemaKeepingTablesFromDB with an explicit bound on
@@ -233,9 +244,9 @@ func loadSchema(ctx context.Context, db *sql.DB, concurrency int, keep []string,
 		toLoad = append(toLoad, name)
 	}
 
-	loadOne := func(ctx context.Context, name string) (TableSchema, error) {
+	loadOne := func(ctx context.Context, q rowQuerier, name string) (TableSchema, error) {
 		var tbl, createStmt string
-		err := db.QueryRowContext(ctx, fmt.Sprintf("SHOW CREATE TABLE %s", sqlescape.EscapeIdentifier(name))).Scan(&tbl, &createStmt)
+		err := q.QueryRowContext(ctx, fmt.Sprintf("SHOW CREATE TABLE %s", sqlescape.EscapeIdentifier(name))).Scan(&tbl, &createStmt)
 		if err != nil {
 			return TableSchema{}, fmt.Errorf("failed to get CREATE TABLE for %s: %w", name, err)
 		}
@@ -251,7 +262,7 @@ func loadSchema(ctx context.Context, db *sql.DB, concurrency int, keep []string,
 	var tables []TableSchema
 	if concurrency <= 1 {
 		for _, name := range toLoad {
-			ts, err := loadOne(ctx, name)
+			ts, err := loadOne(ctx, db, name)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -260,37 +271,148 @@ func loadSchema(ctx context.Context, db *sql.DB, concurrency int, keep []string,
 		return tables, excluded, nil
 	}
 
-	// Each read writes only its own slot, so the result keeps listing order
-	// without any locking.
-	results := make([]TableSchema, len(toLoad))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(concurrency)
-	for i, name := range toLoad {
-		// Once a read has failed or the caller has cancelled, the tables not
-		// yet queued are not started.
-		if gctx.Err() != nil {
-			break
-		}
-		g.Go(func() error {
-			ts, err := loadOne(gctx, name)
-			if err != nil {
-				return err
-			}
-			results[i] = ts
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
+	results, err := readTables(ctx, db, toLoad, concurrency, loadOne)
+	if err != nil {
 		return nil, nil, err
-	}
-	// A cancellation that stops the queueing before any read fails leaves
-	// Wait with nothing to report, and the unread slots are empty. Returning
-	// them would hand back a schema missing tables as if it were complete.
-	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("load table schemas: %w", err)
 	}
 	if len(results) > 0 {
 		tables = results
 	}
 	return tables, excluded, nil
+}
+
+// rowQuerier is what a table read runs on: the pool itself, or one connection
+// held from it.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// readTables reads every table in names with read, up to concurrency at a time,
+// and returns the results in the order of names. It never makes a read wait
+// for a connection to open. The first reader starts at once on a connection
+// the pool can hand over without dialling when it holds an idle one, such as
+// the one the listing just used; every further reader first waits for a
+// connection of its own and only then takes a table, so its dial runs
+// alongside the reads already under way instead of in front of a table.
+//
+// A further reader that cannot get a connection, because the pool is capped,
+// the server refuses one, or every table was taken before its connection
+// opened, takes no table, and the readers that have one read its share. Only
+// the first connection is required, and the load returns as soon as the
+// readers holding a connection are done: one still opening is not waited for,
+// and hands its connection back if it opens later. A reader whose connection
+// goes bad before a read reaches the server, which the pool would have retried
+// on a fresh connection, moves to the pool and lets it do so. The first read
+// to fail stops the others and its error is returned; so does a cancelled ctx,
+// even when no read failed, so the result never has an unread slot.
+func readTables(ctx context.Context, db *sql.DB, names []string, concurrency int, read func(context.Context, rowQuerier, string) (TableSchema, error)) ([]TableSchema, error) {
+	if len(names) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("load table schemas: %w", err)
+		}
+		return nil, nil
+	}
+	readCtx, stopReading := context.WithCancel(ctx)
+	defer stopReading()
+	// Waiting for a further connection stops once every table is taken: a
+	// connection still opening then has nothing left to read.
+	connCtx, stopConnecting := context.WithCancel(readCtx)
+	defer stopConnecting()
+
+	// Each read writes only its own slot, so the result keeps listing order
+	// without any locking.
+	results := make([]TableSchema, len(names))
+	var next atomic.Int64
+	var failOnce sync.Once
+	var readErr error
+	// readOn reads tables on conn until none is left, and reports whether conn
+	// is still open for the caller to hand back to the pool.
+	readOn := func(conn *sql.Conn) bool {
+		var q rowQuerier = conn
+		open := true
+		for readCtx.Err() == nil {
+			i := int(next.Add(1) - 1)
+			if i >= len(names) {
+				break
+			}
+			if i == len(names)-1 {
+				stopConnecting()
+			}
+			ts, err := read(readCtx, q, names[i])
+			if open && errors.Is(err, driver.ErrBadConn) {
+				// database/sql has already closed conn. The pool retries a
+				// bad connection on a fresh one, so this table and the rest
+				// of this reader's share go through the pool.
+				open = false
+				q = db
+				ts, err = read(readCtx, q, names[i])
+			}
+			if err != nil {
+				failOnce.Do(func() {
+					readErr = err
+					stopReading()
+				})
+				break
+			}
+			results[i] = ts
+		}
+		return open
+	}
+
+	first, err := db.Conn(readCtx)
+	if err != nil {
+		return nil, fmt.Errorf("get a connection to read table definitions: %w", err)
+	}
+	// A further reader joins only while the first is still reading or the
+	// load is still collecting readers; once the load stops collecting them,
+	// a connection that opens late is handed straight back.
+	var joinMu sync.Mutex
+	collecting := true
+	var readers sync.WaitGroup
+	join := func() bool {
+		joinMu.Lock()
+		defer joinMu.Unlock()
+		if collecting {
+			readers.Add(1)
+		}
+		return collecting
+	}
+	for range min(concurrency, len(names)) - 1 {
+		go func() {
+			conn, err := db.Conn(connCtx)
+			if err != nil {
+				// Not an error for the load: the readers that have a
+				// connection read the tables this one would have.
+				return
+			}
+			if !join() {
+				utils.CloseAndLog(conn)
+				return
+			}
+			defer readers.Done()
+			if readOn(conn) {
+				utils.CloseAndLog(conn)
+			}
+		}()
+	}
+	if readOn(first) {
+		// Returning the first connection to the pool lets a reader still
+		// waiting on a capped pool take it, find every table taken, and stop.
+		utils.CloseAndLog(first)
+	}
+	joinMu.Lock()
+	collecting = false
+	joinMu.Unlock()
+	readers.Wait()
+
+	if readErr != nil {
+		return nil, readErr
+	}
+	// A cancellation that stops the readers before any read fails leaves
+	// nothing to report, and the unread slots are empty. Returning them would
+	// hand back a schema missing tables as if it were complete.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("load table schemas: %w", err)
+	}
+	return results, nil
 }
