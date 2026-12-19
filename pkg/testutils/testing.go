@@ -31,12 +31,26 @@ var dbCounter atomic.Uint64
 // would be a cycle.
 const driverName = "block-mysql"
 
+// DSN returns MYSQL_DSN, or the local default, with interpolateParams=true.
+// Spirit's own pools always interpolate (dbconn's newDSN sets it): the driver
+// writes ? arguments into the statement text on the client, and nothing is
+// prepared on the server. Test pools must send arguments the same way. The
+// two paths accept different statements: MySQL 9.7+ refuses a server-side
+// prepare of a ? outside DML with error 6413, so a query that works in
+// production could fail in a test, or the reverse. A test that needs the
+// prepared path parses this DSN and clears InterpolateParams itself.
 func DSN() string {
 	dsn := os.Getenv("MYSQL_DSN")
 	if dsn == "" {
-		return "spirit:spirit@tcp(127.0.0.1:3306)/test"
+		dsn = "spirit:spirit@tcp(127.0.0.1:3306)/test"
 	}
-	return dsn
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		// Leave a malformed MYSQL_DSN as given, for sql.Open to report.
+		return dsn
+	}
+	cfg.InterpolateParams = true
+	return cfg.FormatDSN()
 }
 
 // DSNForDatabase returns a DSN for a specific database name

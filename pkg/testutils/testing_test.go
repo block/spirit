@@ -97,3 +97,45 @@ func TestSanitizeIdentifier(t *testing.T) {
 	assert.Equal(t, "a_b_c", SanitizeIdentifier("a b.c"))
 	assert.Equal(t, "_", SanitizeIdentifier("é"))
 }
+
+// TestDSNInterpolatesParams pins block/spirit#1614: test pools send ?
+// arguments the way spirit's own pools do, interpolated on the client, so a
+// query never passes or fails in a test for a reason production never sees.
+func TestDSNInterpolatesParams(t *testing.T) {
+	t.Run("unset MYSQL_DSN", func(t *testing.T) {
+		t.Setenv("MYSQL_DSN", "")
+		assert.Equal(t, "spirit:spirit@tcp(127.0.0.1:3306)/test?interpolateParams=true", DSN())
+	})
+	t.Run("parameters kept, explicit false overridden", func(t *testing.T) {
+		// dbconn overrides interpolateParams=false in a user DSN, so the
+		// test pools do too.
+		t.Setenv("MYSQL_DSN", "u:p@tcp(127.0.0.1:3306)/test?interpolateParams=false&lock_wait_timeout=5")
+		assert.Equal(t, "u:p@tcp(127.0.0.1:3306)/test?interpolateParams=true&lock_wait_timeout=5", DSN())
+	})
+	t.Run("malformed MYSQL_DSN returned as given", func(t *testing.T) {
+		t.Setenv("MYSQL_DSN", "not a dsn")
+		assert.Equal(t, "not a dsn", DSN())
+	})
+}
+
+// TestDSNPoolDoesNotPrepare checks the server side of the same contract: a
+// query with ? arguments on a pool opened from DSN() leaves the session's
+// Com_stmt_prepare unchanged.
+func TestDSNPoolDoesNotPrepare(t *testing.T) {
+	db, err := sql.Open(driverName, DSN())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	db.SetMaxOpenConns(1)
+	prepares := func() uint64 {
+		var name string
+		var count uint64
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			"SHOW SESSION STATUS LIKE 'Com_stmt_prepare'").Scan(&name, &count))
+		return count
+	}
+	before := prepares()
+	var got int
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT ? + 1", 41).Scan(&got))
+	assert.Equal(t, 42, got)
+	assert.Equal(t, before, prepares())
+}
