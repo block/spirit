@@ -62,10 +62,13 @@ func TestReferencesPrivilege(t *testing.T) {
 	const createChild = "CREATE TABLE refpriv_child (id BIGINT NOT NULL PRIMARY KEY, parent_id BIGINT NOT NULL, " +
 		"CONSTRAINT refpriv_child_parent FOREIGN KEY (parent_id) REFERENCES refpriv_parent (id))"
 
-	reason, refused, err := PrivilegeRefusal(t.Context(), userDB, "test", createChild, nil)
+	refusal, err := PrivilegeRefusal(t.Context(), userDB, "test", createChild, nil)
 	require.NoError(t, err)
-	require.True(t, refused)
-	assert.Equal(t, "insufficient privileges to create table `refpriv_child`: its foreign keys need REFERENCES on `test`.`refpriv_parent`. Grant it to the user, then run the statement again", reason)
+	require.ErrorIs(t, refusal, ErrRefused)
+	var missing *MissingReferencesError
+	require.ErrorAs(t, refusal, &missing)
+	assert.Equal(t, &MissingReferencesError{Table: "refpriv_child", Parents: []TableName{{Schema: "test", Table: "refpriv_parent"}}}, missing)
+	assert.Equal(t, `insufficient privileges to create table "refpriv_child": its foreign keys need REFERENCES on "test"."refpriv_parent". Grant it to the user, then run the statement again`, refusal.Error())
 
 	_, err = userDB.ExecContext(t.Context(), createChild)
 	require.Error(t, err)
@@ -78,9 +81,9 @@ func TestReferencesPrivilege(t *testing.T) {
 	var version string
 	require.NoError(t, rootDB.QueryRowContext(t.Context(), "SELECT VERSION()").Scan(&version))
 	inlineEnforced := utils.CompareMySQLVersions(version, inlineForeignKeyVersion) >= 0
-	reason, refused, err = PrivilegeRefusal(t.Context(), userDB, "test", createInline, nil)
+	refusal, err = PrivilegeRefusal(t.Context(), userDB, "test", createInline, nil)
 	require.NoError(t, err)
-	assert.Equal(t, inlineEnforced, refused, reason)
+	assert.Equal(t, inlineEnforced, refusal != nil, refusal)
 	_, err = userDB.ExecContext(t.Context(), createInline)
 	if inlineEnforced {
 		require.Error(t, err)
@@ -111,9 +114,9 @@ func TestReferencesPrivilege(t *testing.T) {
 			}()
 			db := openUserDB(t)
 
-			reason, refused, err := PrivilegeRefusal(t.Context(), db, "test", createChild, nil)
+			refusal, err := PrivilegeRefusal(t.Context(), db, "test", createChild, nil)
 			require.NoError(t, err)
-			assert.Equal(t, g.refused, refused, reason)
+			assert.Equal(t, g.refused, refusal != nil, refusal)
 
 			_, err = db.ExecContext(t.Context(), createChild)
 			if g.refused {
@@ -139,9 +142,9 @@ func TestReferencesPrivilegeIgnoresStatementsWithoutForeignKeys(t *testing.T) {
 		"ALTER TABLE refpriv_plain ADD COLUMN name VARCHAR(32)",
 		"DROP TABLE refpriv_plain",
 	} {
-		reason, refused, err := PrivilegeRefusal(t.Context(), db, "test", stmt, nil)
+		refusal, err := PrivilegeRefusal(t.Context(), db, "test", stmt, nil)
 		require.NoError(t, err, stmt)
-		assert.False(t, refused, "%s: %s", stmt, reason)
+		assert.NoError(t, refusal, stmt)
 	}
 }
 
@@ -152,14 +155,14 @@ func TestParentTables(t *testing.T) {
 		"FOREIGN KEY (c) REFERENCES Parent (id), FOREIGN KEY (d) REFERENCES Child (id))")
 	require.NoError(t, err)
 	constraints := constraintReferences(ct.Constraints)
-	assert.Equal(t, []tableRef{{table: "inline_parent"}}, inlineReferences(ct.Columns))
+	assert.Equal(t, []TableName{{Table: "inline_parent"}}, inlineReferences(ct.Columns))
 
 	// Names compared ignoring case (lower_case_table_names 1 or 2): Parent is
 	// parent, and Child is the table being created.
-	assert.Equal(t, []tableRef{{schema: "app", table: "parent"}, {schema: "other", table: "parent"}},
+	assert.Equal(t, []TableName{{Schema: "app", Table: "parent"}, {Schema: "other", Table: "parent"}},
 		parentTables(constraints, "app", "child", true))
 	// Names compared exactly (lower_case_table_names 0): Parent and Child are
 	// other tables.
-	assert.Equal(t, []tableRef{{schema: "app", table: "Child"}, {schema: "app", table: "Parent"}, {schema: "app", table: "parent"}, {schema: "other", table: "parent"}},
+	assert.Equal(t, []TableName{{Schema: "app", Table: "Child"}, {Schema: "app", Table: "Parent"}, {Schema: "app", Table: "parent"}, {Schema: "other", Table: "parent"}},
 		parentTables(constraints, "app", "child", false))
 }

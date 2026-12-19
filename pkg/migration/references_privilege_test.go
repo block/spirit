@@ -55,7 +55,9 @@ func TestCreateTableWithoutReferencesPrivilegeIsRefused(t *testing.T) {
 	err = m.Run()
 	require.Error(t, err)
 	require.ErrorIs(t, err, check.ErrRefused, "a missing privilege is a refusal")
-	require.Contains(t, err.Error(), "REFERENCES on `test`.`refmig_parent`")
+	var missing *check.MissingReferencesError
+	require.ErrorAs(t, err, &missing, "the refusal names the table and its parents")
+	assert.Equal(t, &check.MissingReferencesError{Table: "refmig_child", Parents: []check.TableName{{Schema: "test", Table: "refmig_parent"}}}, missing)
 
 	var count int
 	require.NoError(t, rootDB.QueryRowContext(t.Context(),
