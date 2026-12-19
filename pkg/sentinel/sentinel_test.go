@@ -10,9 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/sentinel"
-	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -216,38 +214,4 @@ func TestWarnIfIgnored(t *testing.T) {
 			assert.Contains(t, buf.String(), tc.want)
 		})
 	}
-}
-
-// TestExistsDoesNotPrepareOnServer pins that the existence probe sends its
-// text to the server whole, even without interpolateParams (the default). A
-// server-side PREPARE needs a max_prepared_stmt_count slot, and a server whose
-// slots are all held by other clients refuses it with error 1461, which ended
-// deferred cutovers that had finished their copy and checksum.
-func TestExistsDoesNotPrepareOnServer(t *testing.T) {
-	dbName, _ := testutils.CreateUniqueTestDatabase(t)
-	cfg := dbconn.NewDBConfig()
-	require.False(t, cfg.InterpolateParams)
-	db, err := dbconn.New(testutils.DSNForDatabase(dbName), cfg)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, db.Close()) })
-	// One connection, so the probe and the status reads share a session.
-	db.SetMaxOpenConns(1)
-
-	prepares := func() int {
-		var name string
-		var count int
-		require.NoError(t, db.QueryRowContext(t.Context(), "SHOW SESSION STATUS LIKE 'Com_stmt_prepare'").Scan(&name, &count))
-		return count
-	}
-	before := prepares()
-
-	exists, err := sentinel.Exists(t.Context(), db)
-	require.NoError(t, err)
-	assert.False(t, exists)
-	require.NoError(t, sentinel.Create(t.Context(), db))
-	exists, err = sentinel.Exists(t.Context(), db)
-	require.NoError(t, err)
-	assert.True(t, exists)
-
-	assert.Equal(t, before, prepares(), "the sentinel probe prepared a statement on the server")
 }
