@@ -311,8 +311,7 @@ func (sm *Spirit) Execute(ctx context.Context, m *ExecutableTask) error {
 		// flags.Common and flags.Cutover are embedded, so a composite
 		// literal must name them.
 		Common: flags.Common{
-			Threads:           m.Concurrency,
-			InterpolateParams: true,
+			Threads: m.Concurrency,
 		},
 		Cutover: flags.Cutover{
 			LockWaitTimeout: m.LockWaitTimeout, // time.Duration

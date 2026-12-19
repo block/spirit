@@ -90,14 +90,12 @@ func TestApplyTo(t *testing.T) {
 
 	(&Common{
 		MaxConnections:     37,
-		InterpolateParams:  true,
 		TLSMode:            "REQUIRED",
 		TLSCertificatePath: "/ca.pem",
 		RequirePQTLS:       true,
 	}).ApplyTo(config)
 	(&Cutover{LockWaitTimeout: 10 * time.Second, ForceKillAfter: 5 * time.Second}).ApplyTo(config)
 	require.Equal(t, 37, config.MaxOpenConnections)
-	require.True(t, config.InterpolateParams)
 	require.Equal(t, 10, config.LockWaitTimeout)
 	require.Equal(t, 5*time.Second, config.ForceKillAfter)
 	require.Equal(t, "REQUIRED", config.TLSMode)
