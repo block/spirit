@@ -425,6 +425,10 @@ ALTER TABLE users ALTER INDEX idx_email INVISIBLE, DROP INDEX idx_old;
 
 Requires indexes to be made invisible before dropping them as a safety measure. This ensures the index isn't needed before permanently removing it.
 
+A drop that another index covers is reported as Info instead, with the reason it is safe. An index covers the dropped one when the table keeps it visible, or the same ALTER TABLE adds it visible, and its columns with the primary key appended start with the dropped index's columns with the primary key appended. That is the order InnoDB keeps secondary index entries in, so every query that uses the dropped index can use the covering one. This includes rebuilding an index under the same name on the same columns, or on its columns followed by the primary key. A unique index is covered only by a unique index on the same columns, because making an index invisible keeps its constraint in force. When an index serves a unique index's queries but not its uniqueness, the violation keeps the configured severity and says the table will accept duplicate values. No coverage is claimed when the table has no primary key, the ALTER TABLE changes the primary key, the changes hold more than one ALTER TABLE for the table, or the existing table definition is not available.
+
+When an ALTER TABLE drops an index and adds a narrower one under the same name, the violation names the columns the index loses. The index cannot be made invisible first in that case, because the new index has the same name, so the suggestion is to add the new index under another name.
+
 **Configuration Options:**
 
 - `raiseError` (string): Set to `"false"` to demote violations to warnings instead of errors. Default: `"true"`.
@@ -438,6 +442,10 @@ ALTER TABLE users DROP INDEX idx_email;
 -- ✅ Correct
 ALTER TABLE users ALTER INDEX idx_email INVISIBLE;
 -- Wait and monitor performance
+ALTER TABLE users DROP INDEX idx_email;
+
+-- ℹ️ Info: idx_email_id covers idx_email, so no invisible step is needed
+-- (users has PRIMARY KEY (id) and keeps INDEX idx_email_id (email, id))
 ALTER TABLE users DROP INDEX idx_email;
 ```
 
@@ -812,6 +820,28 @@ Detects TIMESTAMP columns, which have problematic behavior in MySQL (automatic i
 
 Detects duplicate indexes, indexes covered by another index's prefix, and redundant primary key prefixes or suffixes in secondary indexes. It evaluates the schema after changes, so adding a redundant index warns and removing one clears the warning.
 
+A UNIQUE index never gets a primary key prefix or suffix warning. If it leads with the whole primary key, or its trailing primary key columns complete it, `unique_implied_by_primary_key` reports it instead. Otherwise the trailing columns are part of what must be unique.
+
+### unique_implied_by_primary_key
+
+**Severity**: Warning  
+**Configurable**: No  
+**Checks**: CREATE TABLE, ALTER TABLE (post-state)
+
+Detects a UNIQUE index that holds every primary key column. The primary key already makes every row unique, so the UNIQUE constraint can never reject a row, and the index is at most a secondary index. This is about meaning, not performance: with the change buffer off (the default since MySQL 8.4), a UNIQUE and a non-unique secondary index cost the same to maintain. Such indexes are often left behind by refactors that widen the primary key.
+
+A part holds a primary key column when it indexes the whole column, or a prefix at least as long as the primary key's. Direction does not matter. An index with the same key parts as the primary key is reported by `redundant_indexes` as a duplicate.
+
+The suggested non-unique index drops the primary key columns `redundant_indexes` would report next: the whole primary key at the start, or trailing primary key columns InnoDB appends anyway. The linter sees one table, so it cannot tell whether a foreign key in another table references the index. MySQL refuses to drop an index a foreign key needs, so check other tables first.
+
+```sql
+-- ⚠️ Warning: PRIMARY KEY (a, b, c) already makes (c, a, b, n) unique
+CREATE TABLE t (a INT, b INT, c INT, n INT, PRIMARY KEY (a, b, c), UNIQUE KEY ux (c, a, b, n));
+
+-- ✅ Same index, without the constraint the primary key already enforces
+CREATE TABLE t (a INT, b INT, c INT, n INT, PRIMARY KEY (a, b, c), INDEX ix (c, a, b, n));
+```
+
 ### rename_column
 
 **Severity**: Error (rename), Warning (case change)  
@@ -855,6 +885,7 @@ ALTER TABLE users RENAME COLUMN phone TO PHONE;
 | `reserved_words` | ❌ | ✅ | ✅ | Warning |
 | `spirit_compatible` | ❌ | ✅ | ❌ | Error |
 | `type_pedantic` | ✅ | ✅ | ✅ | Warning |
+| `unique_implied_by_primary_key` | ❌ | ✅ | ✅ | Warning |
 | `unsafe` | ✅ | ❌ | ✅ | Warning |
 | `zero_date` | ❌ | ✅ | ✅ | Warning |
 

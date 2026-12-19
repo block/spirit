@@ -27,6 +27,7 @@ cd cmd/spirit && go build
 ./spirit lint --help
 ./spirit diff --help
 ./spirit fmt --help
+./spirit archive --help
 ```
 
 Spirit uses [Kong](https://github.com/alecthomas/kong) for CLI argument parsing with subcommands. The CLI structs are defined in `pkg/migration/`, `pkg/move/`, and `pkg/lint/` respectively.
@@ -153,7 +154,7 @@ The project uses golangci-lint v2 with `gofmt` and `goimports` formatters enable
 
 ```
 cmd/
-  spirit/     → Single CLI entry point with subcommands: migrate, move, lint, diff, fmt
+  spirit/     → Single CLI entry point with subcommands: migrate, move, sync, lint, diff, fmt, archive
 
 pkg/
   migration/  → Orchestrator for single-table schema changes (main entry point)
@@ -168,6 +169,7 @@ pkg/
   statement/  → SQL parsing via pkg/parser (ALTER, CREATE, DROP, RENAME)
   lint/       → Static analysis framework for schemas and DDL (built-in linters)
   fmt/        → Schema file formatter (canonicalize CREATE TABLE .sql files)
+  archive/    → Row archiver: moves the rows a query matches into a staging table, one chunk per transaction, then renames it to the destination
   throttler/  → Rate limiting interface (noop, mock, replica-lag based)
   status/     → State machine and progress reporting
   runtime/    → Runner pieces shared by the triplet: status block, Progress report, fatal change-feed handler, Run lifecycle
@@ -225,7 +227,7 @@ Three chunker implementations:
 ### `pkg/statement`
 Uses [pkg/parser](pkg/parser/README.md) (Spirit's MySQL-only fork of the TiDB parser) for SQL parsing. If a DDL cannot be parsed, Spirit cannot execute it. `create_table.go` provides structured `CREATE TABLE` parsing (the `CreateTable` struct and its parse/diff methods).
 
-**Normalization pipeline:** MySQL rewrites many constructs when it stores a table (inline `PRIMARY KEY`/`UNIQUE` → table-level, column `CHECK` hoisted to table-level, `int(11)` → `int`, the legacy `BINARY` attribute → a `_bin` collation). To stop a hand-written schema from diffing spuriously against a live `SHOW CREATE TABLE`, `ParseCreateTable` runs a registry of **normalization rules** over the parsed `CreateTable` before returning it. Each rule is a `Normalizer` (`normalize.go`) that self-registers via `init()` in its own `normalize_*.go` file and rewrites the struct's fields in place (never `Raw`). Rules run after the struct is fully parsed, so they are order-independent. Consequence: `CreateTable.Diff` **assumes normalized input**. The parser already folds most type *aliases* (`BOOL`→`tinyint(1)`, `SERIAL`→`bigint unsigned … UNIQUE`, `INTEGER`→`int`), so rules only handle what the parser leaves alone. See `pkg/statement/README.md` for the full concept and rule list.
+**Canonicalization pipeline:** MySQL rewrites many constructs when it stores a table (inline `PRIMARY KEY`/`UNIQUE` → table-level, column `CHECK` hoisted to table-level, `int(11)` → `int`, the legacy `BINARY` attribute → a `_bin` collation). To stop a hand-written schema from diffing spuriously against a live `SHOW CREATE TABLE`, `ParseCreateTable` runs a registry of **canonicalization rules** over the parsed `CreateTable` before returning it. Each rule is a `Canonicalizer` (`canonicalize.go`) that self-registers via `init()` in its own `canonicalize_*.go` file and rewrites the struct's fields in place (never `Raw`). Rules run after the struct is fully parsed, so they are order-independent. Consequence: `CreateTable.Diff` **assumes canonicalized input**. The parser already folds most type *aliases* (`BOOL`→`tinyint(1)`, `SERIAL`→`bigint unsigned … UNIQUE`, `INTEGER`→`int`), so rules only handle what the parser leaves alone. See `pkg/statement/README.md` for the full concept and rule list.
 
 ### `pkg/lint`
 Built-in linters auto-register via `init()`. Each linter is in its own file (`lint_<name>.go`). To add a new linter, create a new file following the existing pattern and implement the `Linter` interface from `linter.go`.
@@ -254,8 +256,8 @@ These three runners began as copy-paste forks and **drift silently** — a safet
 | Status + checkpoint loops (`WatchTask`) and the `State` machine | `pkg/status` (`Task` interface: `Progress`/`Status`/`DumpCheckpoint`/`Cancel`) | migration, move, datasync |
 | The periodic `Status()` block, `Progress()` and its throttle status | `pkg/runtime` (`Snapshot`, built per call; subsystems read lazily through `Source`) | migration, move (datasync has its own states) |
 | Which fatal change-feed reasons keep the checkpoint, and the operator message | `contract.FatalReason.PreservesCheckpoint` / `change.FatalAdvice` | migration, move (datasync keeps its checkpoint) |
-| The fatal change-feed handler (`change.ClientConfig.CancelFunc`): the `>= CutOver` no-op guard, `ErrCleanup`, the checkpoint drop, the `status.FatalAbort` cause, all once | `pkg/runtime` (`FatalGate.Trip`; the runner supplies its noun, checkpoint drop and cancel in `FatalTarget`) | migration, move (datasync records the cause and keeps its checkpoint: `recordFatal`) |
-| A Run invocation's cancel function (`Begin` derives the context and returns the deferred `end`, which substitutes a fatal-abort cause for `context.Canceled` before it cancels; `Cancel` with a nil cause is an operator cancel) and its `status.WorkflowResult` evidence | `pkg/runtime` (`Lifecycle`, a named field — the runner forwards `Cancel`/`Abort`/`Result`, so its public API does not grow the evidence setters) | migration, move, datasync (datasync reports no `Result`) |
+| The fatal change-feed handler (`change.ClientConfig.CancelFunc`): the `>= CutOver` no-op guard, `ErrCleanup`, the checkpoint drop, the `status.FatalAbort` cause (marked on the `Lifecycle` before the drop, so `Run` names it even if a phase fails on the dropped table before the cancel), all once | `pkg/runtime` (`FatalGate.Trip`; the runner supplies its noun, checkpoint drop and `Lifecycle` in `FatalTarget`) | migration, move (datasync records the cause and keeps its checkpoint: `recordFatal`) |
+| A Run invocation's cancel function (`Begin` derives the context and returns the deferred `end`, which puts the first recorded fatal-abort cause in the result before it cancels: in place of `context.Canceled`, and ahead of any other error; `Cancel` with a nil cause is an operator cancel) and its `status.WorkflowResult` evidence | `pkg/runtime` (`Lifecycle`, a named field — the runner forwards `Cancel`/`Abort`/`Result`, so its public API does not grow the evidence setters) | migration, move, datasync (datasync reports no `Result`) |
 | The throttler setup resolves while `Progress` and the feed's `UnderLoad` already read it | `pkg/runtime` (`SharedThrottler`) | migration, move (datasync reads its load signal under `progMu`) |
 | The copy aggregate reported when the copy ends, net of the rows restored on resume | `pkg/runtime` (`RecordCopyCompleted`) | migration, move, datasync |
 | The cutover attempt loop: attempt count (`dbconn.DBConfig.MaxRetries`; below 1 is one attempt), exponential backoff (`CutoverInitialBackoff` 100ms doubling to `CutoverMaxBackoff` 10s), every failed attempt's error kept as `attempt N: …` and joined, cancel checks before each attempt and during the backoff. Which failures stop the loop is the runner's: its `StopFunc` classifies only the current attempt's error, and it supplies its own cancel and exhausted results (migration re-checks whether its rename committed in each) | `pkg/runtime` (`RetryCutover`) | migration, move (datasync has no cutover) |
@@ -320,14 +322,14 @@ Key principles:
 3. Create `pkg/lint/lint_<name>_test.go` with comprehensive test cases
 4. Follow the pattern of existing linters (e.g., `lint_has_fk.go`)
 
-### Adding a normalization rule
-Normalization canonicalizes a parsed `CreateTable` so a user-written schema matches what MySQL stores (and reports via `SHOW CREATE TABLE`), preventing spurious diffs. It mirrors the linter registration pattern.
+### Adding a canonicalization rule
+Canonicalization rewrites a parsed `CreateTable` so a user-written schema matches what MySQL stores (and reports via `SHOW CREATE TABLE`), preventing spurious diffs. It mirrors the linter registration pattern.
 
-**All MySQL canonical-form handling belongs in this layer.** When the desired schema and the live `SHOW CREATE TABLE` disagree only in representation — parenthesization, display widths, inline vs table-level declarations, auto-generated names — fix it by adding a `Normalizer` rule, never by special-casing `Diff`, the parse helpers, or restore functions. Keeping every MySQL-ism in the registry is what keeps the rest of the code free of per-exception complexity: `Diff` and the parser assume canonical input and stay simple.
-1. Create `pkg/statement/normalize_<name>.go` with a type implementing the `Normalizer` interface (`Name() string` + `Normalize(*CreateTable) *CreateTable`)
-2. Register it in an `init()` function using `registerNormalizer()` (defined in `normalize.go`)
+**All MySQL canonical-form handling belongs in this layer.** When the desired schema and the live `SHOW CREATE TABLE` disagree only in representation — parenthesization, display widths, inline vs table-level declarations, auto-generated names — fix it by adding a `Canonicalizer` rule, never by special-casing `Diff`, the parse helpers, or restore functions. Keeping every MySQL-ism in the registry is what keeps the rest of the code free of per-exception complexity: `Diff` and the parser assume canonical input and stay simple.
+1. Create `pkg/statement/canonicalize_<name>.go` with a type implementing the `Canonicalizer` interface (`Name() string` + `Canonicalize(*CreateTable) *CreateTable`)
+2. Register it in an `init()` function using `registerCanonicalizer()` (defined in `canonicalize.go`)
 3. Mutate the **structured** fields of `CreateTable` (`Columns`, `Indexes`, …) and return the same instance — never touch `Raw`
-4. Keep the rule order-independent (it runs after the struct is fully parsed) and follow an existing rule (e.g., `normalize_integer_display_width.go`)
+4. Keep the rule order-independent (it runs after the struct is fully parsed) and follow an existing rule (e.g., `canonicalize_integer_display_width.go`)
 
 ### Shared helpers: look in `pkg/utils` first
 Before writing a small helper (a percentile, a string/grant parser, an ENUM/SET element parser, …), check `pkg/utils/` for an existing one. If none exists and the helper has few dependencies — the standard library only, no other spirit package — add it to `pkg/utils` and export it, rather than as a private function in the package that first needs it. A private helper gets copied the second time another package needs it, and the copies then drift apart.

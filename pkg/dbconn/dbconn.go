@@ -59,6 +59,13 @@ type DBConfig struct {
 	// Setting it only on the DBConfig passed to ForceExec leaves the pool's
 	// sessions non-strict. Default: false.
 	StrictSQLMode bool
+	// ServerTimeZone keeps the server's global time_zone for the session,
+	// instead of "+00:00" (see newDSN). It is for a caller that runs a query
+	// the user wrote, such as `spirit archive`: there NOW() and a literal
+	// compared with a DATETIME or TIMESTAMP column must mean what they mean
+	// in a default session. Like StrictSQLMode it takes effect when the pool
+	// is opened. Default: false.
+	ServerTimeZone bool
 	// There is deliberately no RejectReadOnly here. It used to map to the
 	// driver's rejectReadOnly option and defaulted to true, guarding against
 	// landing on a demoted, now-read-only Aurora primary after a blue/green

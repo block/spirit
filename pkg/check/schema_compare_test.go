@@ -341,7 +341,7 @@ func TestCompareTargetSchema(t *testing.T) {
 			tightened: []string{"Zeta", "alpha"},
 		},
 		{
-			name:   "implicit primary key nullability is normalized",
+			name:   "implicit primary key nullability is canonicalized",
 			source: "CREATE TABLE src (id BIGINT, PRIMARY KEY (id))",
 			target: "CREATE TABLE dst (id BIGINT NOT NULL, PRIMARY KEY (id))",
 		},

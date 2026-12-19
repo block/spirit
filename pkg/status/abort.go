@@ -25,29 +25,46 @@ type fatalAbortError struct {
 func (e *fatalAbortError) Error() string   { return e.err.Error() }
 func (e *fatalAbortError) Unwrap() []error { return []error{ErrFatalAbort, e.err} }
 
-// AbortCause returns the cause ctx was cancelled with in place of err, when
-// err is the context.Canceled that cancellation produced and the cause carries
-// ErrFatalAbort. Runners cancel their context with such a cause (see
-// FatalAbort) when the change feed reports a fatal condition; without this
-// substitution every phase would return context.Canceled, and the abort would
-// be reported, and recorded as a phase outcome, as if an operator had
-// cancelled the run.
+// AbortCause returns err with the cause ctx was cancelled with (see
+// WithFatalCause). err is returned unchanged when ctx is not cancelled.
 //
-// err is returned unchanged when it is nil or not a cancellation, when ctx is
-// not cancelled, when the cause does not carry ErrFatalAbort (an operator
-// cancellation: the runner's Cancel, or the caller cancelling its own context,
-// with or without a cause of its own), and when err carries
-// ErrDurableMutation or ErrOwnershipAmbiguous, evidence the caller must still
-// be able to inspect.
+// Runners cancel their context with a FatalAbort cause when the change feed
+// reports a fatal condition. Without this, every phase would report the error
+// the cancellation produced, and the abort would be reported, and recorded as
+// a phase outcome, as something else.
 func AbortCause(ctx context.Context, err error) error {
-	if err == nil || ctx.Err() == nil || !errors.Is(err, context.Canceled) {
+	if ctx.Err() == nil {
 		return err
 	}
-	if errors.Is(err, ErrDurableMutation) || errors.Is(err, ErrOwnershipAmbiguous) {
+	return WithFatalCause(context.Cause(ctx), err)
+}
+
+// WithFatalCause returns err with cause, when cause carries ErrFatalAbort:
+//
+//   - A cancellation (context.Canceled) is replaced by the cause, so the abort
+//     is not reported as if an operator had cancelled the run.
+//   - Any other error is joined after the cause. A phase can fail on a side
+//     effect of the abort before it sees the cancellation (the fatal handler
+//     drops the checkpoint table before it cancels), and that error must not
+//     hide the cause. The error is kept because it may be a failure of its
+//     own, and because it may carry ErrDurableMutation or
+//     ErrOwnershipAmbiguous, evidence the caller must still be able to
+//     inspect; a cancellation that carries that evidence is joined too.
+//
+// err is returned unchanged when it is nil, when cause does not carry
+// ErrFatalAbort (an operator cancellation: the runner's Cancel, or the caller
+// cancelling its own context, with or without a cause of its own), and when
+// err is not a plain cancellation and already carries ErrFatalAbort.
+func WithFatalCause(cause, err error) error {
+	if err == nil || !errors.Is(cause, ErrFatalAbort) {
 		return err
 	}
-	if cause := context.Cause(ctx); errors.Is(cause, ErrFatalAbort) {
+	carriesEvidence := errors.Is(err, ErrDurableMutation) || errors.Is(err, ErrOwnershipAmbiguous)
+	if errors.Is(err, context.Canceled) && !carriesEvidence {
 		return cause
 	}
-	return err
+	if errors.Is(err, ErrFatalAbort) {
+		return err
+	}
+	return errors.Join(cause, err)
 }

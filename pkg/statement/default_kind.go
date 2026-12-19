@@ -23,7 +23,7 @@ import (
 // rejects outright. And the keyword fold needs to know a default was written as
 // the keyword rather than as the value MySQL stores, so it can rewrite it to
 // that value in the form the column's type reports (see
-// [booleanKeywordDefaultNormalizer]).
+// [booleanKeywordDefaultCanonicalizer]).
 type DefaultKind uint8
 
 // DefaultLiteral is a column DEFAULT literal as the schema spelled it: the
@@ -31,7 +31,7 @@ type DefaultKind uint8
 // value, any other literal's restored text) and the [DefaultKind] that tells
 // emission how to write it back. [Column.DefaultAsWritten] keeps one so that
 // an emitted DEFAULT is the literal the author wrote rather than the reading
-// the normalization rules leave in [Column.Default].
+// the canonicalization rules leave in [Column.Default].
 type DefaultLiteral struct {
 	Text string      `json:"text"`
 	Kind DefaultKind `json:"kind"`
@@ -64,14 +64,14 @@ const (
 	// parser restores as x'1a'. MySQL converts it to whatever the column's
 	// type stores (an integer column reports 0x1A as 26), and reports it back
 	// as hex only on a binary, varbinary, char or varchar column whose value is
-	// not valid utf8mb3. The normalization rules convert it to the reported
+	// not valid utf8mb3. The canonicalization rules convert it to the reported
 	// form on those types, on the integer types, on bit and on year (see
-	// [binaryDefaultBytesNormalizer], [integerBinaryLiteralDefaultNormalizer],
-	// [bitDefaultNormalizer], [charBinaryLiteralDefaultNormalizer],
-	// [yearDefaultNormalizer]). On a
+	// [binaryDefaultBytesCanonicalizer], [integerBinaryLiteralDefaultCanonicalizer],
+	// [bitDefaultCanonicalizer], [charBinaryLiteralDefaultCanonicalizer],
+	// [yearDefaultCanonicalizer]). On a
 	// utf8mb4 char or varchar column the recorded text carries a _utf8mb4
 	// introducer, `_utf8mb4 x'f09f9880'`, whether the default was written as a
-	// string or as hex (see [charUTF8MB4DefaultNormalizer]). It must be
+	// string or as hex (see [charUTF8MB4DefaultCanonicalizer]). It must be
 	// emitted bare: quoted, it is the string "x'1a'" rather than the byte 0x1a.
 	DefaultKindHexLiteral
 )

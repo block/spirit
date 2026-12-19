@@ -333,3 +333,43 @@ func TestDBLevelGrantsAll(t *testing.T) {
 	assert.True(t, DBLevelGrantsAll([]string{grant("SELECT", "app_1"), grant("ALL PRIVILEGES", "app_%")}, "app_1", hasSelect))
 	assert.False(t, DBLevelGrantsAll([]string{grant("INSERT", "app_1"), grant("SELECT", "app_%")}, "app_1", hasSelect))
 }
+
+func TestTableGrantHasAny(t *testing.T) {
+	tests := []struct {
+		grant string
+		want  bool
+	}{
+		{"GRANT REFERENCES ON `orders`.`customers` TO `u`@`%`", true},
+		{"GRANT SELECT, REFERENCES ON `orders`.`customers` TO `u`@`%`", true},
+		{"GRANT ALL PRIVILEGES ON `orders`.`customers` TO `u`@`%`", true},
+		{"GRANT SELECT (`id`, `name`), REFERENCES ON `orders`.`customers` TO `u`@`%`", true},
+		{"GRANT REFERENCES, SELECT (`id`) ON `orders`.`customers` TO `u`@`%`", true},
+		{"GRANT SELECT (`id`, `name`), REFERENCES (`id`) ON `orders`.`customers` TO `u`@`%`", false},
+		{"GRANT REFERENCES (`id`) ON `orders`.`customers` TO `u`@`%`", false},
+		{"GRANT REFERENCES ON `Orders`.`Customers` TO `u`@`%`", true},
+		{"GRANT SELECT (`references`) ON `orders`.`customers` TO `u`@`%`", false},
+		{"GRANT SELECT, INSERT ON `orders`.`customers` TO `u`@`%`", false},
+		{"GRANT REFERENCES ON `orders`.`customer_notes` TO `u`@`%`", false},
+		{"GRANT REFERENCES ON `orders2`.`customers` TO `u`@`%`", false},
+		{"GRANT REFERENCES ON `orders`.* TO `u`@`%`", false},
+		{"GRANT REFERENCES ON *.* TO `u`@`%`", false},
+		{"GRANT EXECUTE ON PROCEDURE `orders`.`customers` TO `u`@`%`", false},
+		{"GRANT SELECT (`a), REFERENCES, b`) ON `orders`.`customers` TO `u`@`%`", false},
+		{"GRANT SELECT (`a``), REFERENCES (`), REFERENCES ON `orders`.`customers` TO `u`@`%`", true},
+		{"GRANT SELECT (`a``), REFERENCES, b`) ON `orders`.`customers` TO `u`@`%`", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.grant, func(t *testing.T) {
+			assert.Equal(t, tt.want, TableGrantHasAny(tt.grant, "orders", "customers", true, "REFERENCES"))
+		})
+	}
+}
+
+// With lower_case_table_names=0 the server compares table names exactly, so a
+// grant on `Orders`.`Customers` is on a different table from orders.customers.
+func TestTableGrantHasAnyComparesNamesExactlyWhenCaseSensitive(t *testing.T) {
+	assert.True(t, TableGrantHasAny("GRANT REFERENCES ON `orders`.`customers` TO `u`@`%`", "orders", "customers", false, "REFERENCES"))
+	assert.False(t, TableGrantHasAny("GRANT REFERENCES ON `Orders`.`customers` TO `u`@`%`", "orders", "customers", false, "REFERENCES"))
+	assert.False(t, TableGrantHasAny("GRANT REFERENCES ON `orders`.`Customers` TO `u`@`%`", "orders", "customers", false, "REFERENCES"))
+	assert.True(t, TableGrantHasAny("GRANT REFERENCES ON `orders`.`Customers` TO `u`@`%`", "orders", "customers", true, "REFERENCES"))
+}

@@ -13,7 +13,7 @@ import (
 var ErrReplicaNotHealthy = fmt.Errorf("replica is not healthy")
 
 func init() {
-	register(check{name: "replicahealth", run: replicaHealth, phases: PhasePostSetup | PhaseCutover, runtimes: Migration})
+	register(check{name: "replicahealth", run: replicaHealth, phases: PhasePostSetup | PhaseCutover, runtimes: Migration | Archive})
 }
 
 // replicaHealth checks SHOW REPLICA STATUS for Yes and Yes on all replicas.

@@ -61,7 +61,7 @@ func TestCheckAPI(t *testing.T) {
 	// running the union of the checks, or none of them.
 	for _, rt := range []Runtime{Migration | Move, Move | Sync, 1 << 5} {
 		require.ErrorContains(t, RunChecks(t.Context(), Resources{Runtime: rt}, slog.Default(), phaseTesting),
-			"is not exactly one of Migration, Move or Sync", "runtime %d", rt)
+			"is not exactly one of Migration, Move, Sync or Archive", "runtime %d", rt)
 	}
 	// An exclusion that names no check would stop skipping its check
 	// silently once that check is renamed.
@@ -83,8 +83,8 @@ func TestRegisteredChecks(t *testing.T) {
 	const (
 		pre, stmt, flight, post = PhasePreRun, PhaseStatement, PhasePreflight, PhasePostSetup
 		cut, locked, resume     = PhaseCutover, PhaseCutoverLocked, PhaseResume
-		tbl                     = PhaseTable
-		mig, mv, syn            = Migration, Move, Sync
+		tbl, priv               = PhaseTable, PhasePrivileges
+		mig, mv, syn, arc       = Migration, Move, Sync, Archive
 	)
 	want := map[string]registration{
 		"addforeignkey":                {flight | stmt, mig},
@@ -102,10 +102,11 @@ func TestRegisteredChecks(t *testing.T) {
 		"primarykeyexists":             {stmt, mig},
 		"primarykeyfloat":              {stmt | post, mig},
 		"privileges":                   {flight, mig | mv},
+		"referencesprivilege":          {priv, mig},
 		"rename":                       {flight, mig},
 		"rename_safety":                {post | resume, mv},
 		"replica":                      {flight, mig},
-		"replicahealth":                {post | cut, mig},
+		"replicahealth":                {post | cut, mig | arc},
 		"resume_state":                 {resume, mv},
 		"setReorder":                   {flight | stmt, mig},
 		"settings":                     {flight, mig},
@@ -117,7 +118,7 @@ func TestRegisteredChecks(t *testing.T) {
 		"target_schema_objects":        {post | resume | locked, mv | syn},
 		"target_state":                 {post, mv},
 		"unsynced_source_objects":      {post, syn},
-		"version":                      {pre | flight, mig | mv | syn},
+		"version":                      {pre | flight, mig | mv | syn | arc},
 	}
 	lock.Lock()
 	defer lock.Unlock()

@@ -74,7 +74,12 @@ syntax. Forking lets us:
   set (upstream only doubles the quote character, so `'a\\b'` restored
   as `'a\b'` and a COMMENT containing a newline restored across two
   lines). `RestoreStringEscapeBackslash` now only affects unquoted
-  output. ENUM and SET columns restore an explicit charset, binary
+  output. `TRIM(NULL FROM x)` restores its explicit `NULL` remstr
+  (upstream drops it, which changes the result and, without a direction,
+  restores `TRIM(FROM x)`, which does not parse). A `!` written after
+  `<`, `=` or `>` restores with a space before it (`a= !b`): MySQL's
+  lexer reads `=!`, `<!`, `<>!` and similar pairs as one operator and
+  rejects it, and upstream writes no space. ENUM and SET columns restore an explicit charset, binary
   included (`ENUM('a','b') CHARACTER SET BINARY`); upstream writes a
   column charset only for CHAR/VARCHAR/TEXT, so the restored DDL created
   the column in the table's default charset. Every MySQL 8.0/8.4
@@ -108,6 +113,28 @@ if err != nil {
     // handle parse error
 }
 alter := stmts[0].(*ast.AlterTableStmt)
+```
+
+## Parameterizing statements
+
+The [`parameterize`](parameterize/) package replaces the literals of a DML
+statement with `?` markers in one AST walk, and returns both a template
+that is safe to log (literals removed, comments dropped) and the extracted
+values, typed and in template order, for a planner that caches plans by
+template. It returns an error rather than a template it cannot vouch for:
+a parse error carries no input text, and statements other than SELECT,
+set operations, INSERT/REPLACE, UPDATE, DELETE and CALL are refused, as
+are constructs that take only literals (`INTO OUTFILE`, `JSON_TABLE`,
+`JSON_VALUE ... DEFAULT`). The positions that stay literal (ORDER BY
+ordinals, CAST lengths, frame bounds, the JSON_VALUE path, ...) follow
+Vitess's normalizer and MySQL's grammar, and are listed on
+`parameterize.Stmt`. Vitess and TiDB call this operation normalizing; it
+is unrelated to the CREATE TABLE normalization rules in `pkg/statement`.
+
+```go
+n, err := parameterize.SQL(parser.New(), "SELECT pad FROM sbtest1 WHERE id IN (1, 2)")
+// n.Template: SELECT `pad` FROM `sbtest1` WHERE `id` IN (?)
+// n.Binds:    [{Kind: BindList, List: [{BindInt 1} {BindInt 2}]}]
 ```
 
 ## Regenerating the parser
