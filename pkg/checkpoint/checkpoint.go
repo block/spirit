@@ -19,8 +19,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/block/mysql"
@@ -72,12 +70,6 @@ type Record struct {
 	// way). It gates resume so a restart neither re-copies nor re-cuts-over.
 	// Stored in move_phase.
 	Phase string
-	// PositionAt is the source's commit time of the newest change at or before
-	// Position, which is what the source's binlog retention counts from (see
-	// change.ReadResumeWindow). Zero when unknown: move and datasync do not
-	// record it, nor did older versions of Spirit. Stored in position_at as an
-	// RFC3339 string ("" when zero).
-	PositionAt time.Time
 	// CutoverAt is when the forward cutover completed, used to compute the
 	// reverse-window deadline across a resume. Zero when not past cutover; stored
 	// in cutover_at as an RFC3339 string ("" when zero).
@@ -120,9 +112,6 @@ type Table struct {
 	db   *sql.DB
 	name string
 	mode Mode
-	// withoutPositionAt is set once a write finds the table has no position_at
-	// column, so later writes skip straight to the statement without it.
-	withoutPositionAt atomic.Bool
 }
 
 // NewTable returns a handle to the checkpoint table name on db (in db's selected
@@ -143,7 +132,6 @@ const tableDDL = `(
 	original_table_name VARCHAR(64) NOT NULL DEFAULT '',
 	move_phase VARCHAR(32) NOT NULL DEFAULT '',
 	cutover_at TEXT,
-	position_at TEXT,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 )`
 
@@ -222,36 +210,20 @@ func notSent(err error) error {
 //     for it to exit, then returns an error wrapping ErrWriteAbandoned.
 //
 // See github.com/block/spirit/issues/1313.
-//
-// A table created by an older Spirit has no position_at column, and a resumed
-// run keeps writing to it. Write then stores the row without PositionAt rather
-// than failing the run.
 func (t *Table) Write(ctx context.Context, rec Record) error {
 	if err := ctx.Err(); err != nil {
 		return notSent(err)
 	}
-	if !t.withoutPositionAt.Load() {
-		err := t.replace(ctx, rec, true)
-		if !isBadField(err) {
-			return err
-		}
-		t.withoutPositionAt.Store(true)
+	var cutoverAt string
+	if !rec.CutoverAt.IsZero() {
+		cutoverAt = rec.CutoverAt.UTC().Format(time.RFC3339Nano)
 	}
-	return t.replace(ctx, rec, false)
-}
-
-// replace runs Write's REPLACE, with or without the position_at column.
-func (t *Table) replace(ctx context.Context, rec Record, withPositionAt bool) error {
-	columns := "id, copier_watermark, checksum_watermark, binlog_position, statement, original_table_name, move_phase, cutover_at"
-	values := []any{rec.CopierWatermark, rec.ChecksumWatermark, rec.Position, rec.Statement, rec.OriginalTableName,
-		rec.Phase, formatOptionalTime(rec.CutoverAt)}
-	if withPositionAt {
-		columns += ", position_at"
-		values = append(values, formatOptionalTime(rec.PositionAt))
-	}
-	placeholders := "1" + strings.Repeat(", %?", len(values))
-	stmt, err := sqlescape.EscapeSQL("REPLACE INTO %n ("+columns+") VALUES ("+placeholders+")",
-		append([]any{t.name}, values...)...)
+	stmt, err := sqlescape.EscapeSQL(
+		"REPLACE INTO %n (id, copier_watermark, checksum_watermark, binlog_position, statement, original_table_name, move_phase, cutover_at) VALUES (1, %?, %?, %?, %?, %?, %?, %?)",
+		t.name,
+		rec.CopierWatermark, rec.ChecksumWatermark, rec.Position, rec.Statement, rec.OriginalTableName,
+		rec.Phase, cutoverAt,
+	)
 	if err != nil {
 		return notSent(err)
 	}
@@ -299,45 +271,29 @@ func (t *Table) replace(ctx context.Context, rec Record, withPositionAt bool) er
 //
 // Columns are selected explicitly (not SELECT *): a checkpoint table written by
 // an incompatible spirit version that is missing a column surfaces as a read
-// error, so resume fails safely rather than silently misreading. The one
-// exception is position_at, which older versions did not have: a table without
-// it reads with a zero PositionAt.
+// error, so resume fails safely rather than silently misreading.
 func (t *Table) ReadLatest(ctx context.Context) (Record, error) {
-	rec, err := t.readLatest(ctx, true)
-	if isBadField(err) {
-		return t.readLatest(ctx, false)
-	}
-	return rec, err
-}
-
-// readLatest runs ReadLatest's SELECT, with or without the position_at column.
-func (t *Table) readLatest(ctx context.Context, withPositionAt bool) (Record, error) {
-	columns := "copier_watermark, checksum_watermark, binlog_position, statement, original_table_name, move_phase, cutover_at, created_at"
-	if withPositionAt {
-		columns += ", position_at"
-	}
-	query := fmt.Sprintf("SELECT %s FROM %s ORDER BY id DESC LIMIT 1", columns, sqlescape.EscapeIdentifier(t.name))
+	query := fmt.Sprintf(
+		"SELECT copier_watermark, checksum_watermark, binlog_position, statement, original_table_name, move_phase, cutover_at, created_at FROM %s ORDER BY id DESC LIMIT 1",
+		sqlescape.EscapeIdentifier(t.name))
 
 	var rec Record
 	var createdAt string
-	var cutoverAt, positionAt sql.NullString
-	dest := []any{&rec.CopierWatermark, &rec.ChecksumWatermark, &rec.Position, &rec.Statement, &rec.OriginalTableName,
-		&rec.Phase, &cutoverAt, &createdAt}
-	if withPositionAt {
-		dest = append(dest, &positionAt)
-	}
-	err := t.db.QueryRowContext(ctx, query).Scan(dest...)
+	var cutoverAt sql.NullString
+	err := t.db.QueryRowContext(ctx, query).Scan(
+		&rec.CopierWatermark, &rec.ChecksumWatermark, &rec.Position, &rec.Statement, &rec.OriginalTableName,
+		&rec.Phase, &cutoverAt, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Record{}, ErrNotFound
 	}
 	if err != nil {
 		return Record{}, err
 	}
-	if rec.CutoverAt, err = parseOptionalTime(cutoverAt); err != nil {
-		return Record{}, fmt.Errorf("could not parse checkpoint cutover_at timestamp: %w", err)
-	}
-	if rec.PositionAt, err = parseOptionalTime(positionAt); err != nil {
-		return Record{}, fmt.Errorf("could not parse checkpoint position_at timestamp: %w", err)
+	if cutoverAt.Valid && cutoverAt.String != "" {
+		rec.CutoverAt, err = time.Parse(time.RFC3339Nano, cutoverAt.String)
+		if err != nil {
+			return Record{}, fmt.Errorf("could not parse checkpoint cutover_at timestamp: %w", err)
+		}
 	}
 	// Spirit connections use time_zone="+00:00", so created_at is UTC.
 	rec.CreatedAt, err = time.Parse(time.DateTime, createdAt)
@@ -365,30 +321,4 @@ func (t *Table) Exists(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// isBadField reports whether err is MySQL's ER_BAD_FIELD_ERROR, which a table
-// without the position_at column returns. A missing table is not one: it is
-// not a table from an older version, and the caller reports it as it is.
-func isBadField(err error) bool {
-	myErr, ok := errors.AsType[*mysql.MySQLError](err)
-	return ok && myErr.Number == parsermysql.ErrBadField
-}
-
-// formatOptionalTime stores a time in a TEXT column as RFC3339, and the zero
-// time as "".
-func formatOptionalTime(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339Nano)
-}
-
-// parseOptionalTime reads back a time stored by formatOptionalTime. NULL and ""
-// are the zero time.
-func parseOptionalTime(s sql.NullString) (time.Time, error) {
-	if !s.Valid || s.String == "" {
-		return time.Time{}, nil
-	}
-	return time.Parse(time.RFC3339Nano, s.String)
 }

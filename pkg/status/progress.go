@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"math"
 	"time"
-
-	"github.com/block/spirit/pkg/contract"
 )
 
 // Progress is returned as a struct because we may add more to it later.
@@ -191,22 +189,6 @@ type Progress struct {
 	// Tables contains per-table progress for multi-table migrations.
 	// For single-table migrations, this will have one entry.
 	Tables []TableProgress
-
-	// Checkpoint reports the last checkpoint the run wrote, and how long a run
-	// stopped now could wait before it can no longer resume from it.
-	Checkpoint CheckpointProgress
-}
-
-// CheckpointProgress reports the last checkpoint a run wrote. A checkpoint
-// write in flight when Run returns can still land until Close returns, so the
-// report is final only after Close.
-type CheckpointProgress struct {
-	// At is when it was written, or the zero time before the first one.
-	At time.Time
-	// Resume is the resume window of the position it saved, read when it was
-	// written. Its State is unknown before the first checkpoint, when the
-	// window could not be read, and for runners that do not report one.
-	Resume contract.ResumeWindow
 }
 
 // ChecksumProgress tracks progress of the checksum phase, where Spirit verifies

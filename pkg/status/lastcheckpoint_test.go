@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/block/spirit/pkg/contract"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,23 +41,4 @@ func TestLastCheckpointAgeRounds(t *testing.T) {
 	// Rewind by hand rather than sleeping.
 	c.nanos.Store(time.Now().Add(-90 * time.Second).UnixNano())
 	require.Equal(t, "1m30s", c.Age())
-}
-
-// TestLastCheckpointProgressPairsTimeAndWindow pins that Progress reports a
-// checkpoint's time with that same checkpoint's resume window.
-func TestLastCheckpointProgressPairsTimeAndWindow(t *testing.T) {
-	var c LastCheckpoint
-	require.Equal(t, CheckpointProgress{}, c.Progress())
-
-	at := time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC)
-	window := contract.ResumeWindow{State: contract.ResumeWindowOpen, Position: "binlog.000123:4567", ResumeBy: at.Add(time.Hour)}
-	c.RecordWithResumeWindow(at, "binlog.000123:4567", window)
-	require.Equal(t, CheckpointProgress{At: at, Resume: window}, c.Progress())
-	require.True(t, at.Equal(c.At()))
-
-	// A checkpoint recorded without a window reports an unknown one, not the
-	// previous checkpoint's.
-	c.Record("binlog.000124:4")
-	require.Equal(t, contract.ResumeWindow{}, c.Progress().Resume)
-	require.False(t, c.Progress().At.Before(at))
 }

@@ -18,7 +18,6 @@ CREATE TABLE <name> (
     original_table_name VARCHAR(64) NOT NULL DEFAULT '',  -- migration: untruncated table name (single-table only)
     move_phase VARCHAR(32) NOT NULL DEFAULT '',           -- move: reverse-window phase
     cutover_at TEXT,                                      -- move: when the forward cutover completed (RFC3339)
-    position_at TEXT,                                     -- migration: commit time of the change at binlog_position (RFC3339)
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 ```
@@ -124,7 +123,6 @@ Resuming with a different Spirit version than the one that wrote the checkpoint 
 `ReadLatest` selects its columns by name. That catches some version differences, but not all:
 
 - **A column this version expects is missing** (typically, a newer binary reading a table written by an older one): the read fails with `ER_BAD_FIELD_ERROR`. `IsIncompatible` reports this case, along with `ER_NO_SUCH_TABLE`, so runners can tell an unusable checkpoint apart from a transient read error. A migration treats it as definitive and starts fresh, losing all copy progress. A move or datasync run fails.
-- **`position_at` is missing** (a table written before that column existed): this one column is optional. `ReadLatest` reads the row with a zero `PositionAt`, and `Write` stores rows without it, so a migration stopped before an upgrade still resumes. Its resume window has no deadline until the next checkpoint records one.
 - **The table has columns this version does not know** (typically, an older binary reading a table written by a newer one, when the newer version only added columns): the read succeeds, because it selects only the columns it knows. Nothing detects the mismatch.
 - **A change in meaning is not detected either.** If a version changes the meaning of a stored value without changing the table's schema (for example, a watermark format change), the read succeeds and the new version misinterprets the old checkpoint. See [Resuming across Spirit binary versions](../../docs/migrate.md#resuming-across-spirit-binary-versions).
 

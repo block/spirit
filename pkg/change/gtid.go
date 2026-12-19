@@ -92,13 +92,8 @@ func NewGTIDClient(db *sql.DB, host string, username, password string, appl appl
 // gtid_executed parses to an empty set, which is what a brand-new
 // server (no transactions yet) reports.
 func (c *gtidClient) getCurrentGTIDSet(ctx context.Context) (mysql.GTIDSet, error) {
-	return readExecutedGTIDSet(ctx, c.db)
-}
-
-// readExecutedGTIDSet is getCurrentGTIDSet for any connection to the source.
-func readExecutedGTIDSet(ctx context.Context, db *sql.DB) (mysql.GTIDSet, error) {
 	var gtidStr string
-	if err := db.QueryRowContext(ctx, "SELECT @@GLOBAL.gtid_executed").Scan(&gtidStr); err != nil {
+	if err := c.db.QueryRowContext(ctx, "SELECT @@GLOBAL.gtid_executed").Scan(&gtidStr); err != nil {
 		return nil, fmt.Errorf("failed to read @@GLOBAL.gtid_executed (is gtid_mode=ON?): %w", err)
 	}
 	gset, err := mysql.ParseMysqlGTIDSet(normalizeGTIDString(gtidStr))
@@ -112,13 +107,8 @@ func readExecutedGTIDSet(ctx context.Context, db *sql.DB) (mysql.GTIDSet, error)
 // resume from must be a superset of gtid_purged; if not, the source has
 // dropped binary logs containing changes we need.
 func (c *gtidClient) getPurgedGTIDSet(ctx context.Context) (mysql.GTIDSet, error) {
-	return readPurgedGTIDSet(ctx, c.db)
-}
-
-// readPurgedGTIDSet is getPurgedGTIDSet for any connection to the source.
-func readPurgedGTIDSet(ctx context.Context, db *sql.DB) (mysql.GTIDSet, error) {
 	var gtidStr string
-	if err := db.QueryRowContext(ctx, "SELECT @@GLOBAL.gtid_purged").Scan(&gtidStr); err != nil {
+	if err := c.db.QueryRowContext(ctx, "SELECT @@GLOBAL.gtid_purged").Scan(&gtidStr); err != nil {
 		return nil, fmt.Errorf("failed to read @@GLOBAL.gtid_purged: %w", err)
 	}
 	gset, err := mysql.ParseMysqlGTIDSet(normalizeGTIDString(gtidStr))

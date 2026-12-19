@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/block/spirit/pkg/contract"
+	"github.com/block/spirit/pkg/change"
 	"github.com/block/spirit/pkg/status"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/assert"
@@ -13,11 +13,9 @@ import (
 )
 
 // TestReadResumeWindowAfterStop stops a migration during its copy, as an
-// operator's stop does, and reads how long it can stay stopped. Progress
-// reports the window of the last checkpoint written before the stop, and
-// ReadResumeWindow reads the same window back from the checkpoint table
-// afterwards: open, and counted from the commit time of the change the
-// checkpoint saved.
+// operator's stop does, and reads how long it can stay stopped: open, with a
+// deadline no later than --checkpoint-max-age after the checkpoint. Once the
+// table the copy writes to is gone, the window is closed.
 func TestReadResumeWindowAfterStop(t *testing.T) {
 	t.Parallel()
 	tt := testutils.NewTestTable(t, "resumewindow",
@@ -34,102 +32,65 @@ func TestReadResumeWindowAfterStop(t *testing.T) {
 	go func() { errCh <- m.Run(ctx) }()
 	require.Eventually(t, func() bool { return m.status.Get() >= status.CopyRows },
 		30*time.Second, time.Millisecond, "timeout waiting for the copy")
-	// A change to the table gives the feed a change to apply, so the
-	// checkpoint knows when its position was committed.
-	testutils.RunSQL(t, "INSERT INTO resumewindow (pad) VALUES ('changed during the copy')")
-	require.Eventually(t, func() bool {
-		return m.DumpCheckpoint(t.Context()) == nil && !m.Progress().Checkpoint.Resume.PositionAt.IsZero()
-	}, 30*time.Second, 10*time.Millisecond, "timeout waiting for a checkpoint with a commit time")
+	require.Eventually(t, func() bool { return m.DumpCheckpoint(t.Context()) == nil },
+		30*time.Second, 10*time.Millisecond, "timeout waiting for a checkpoint")
+	stoppedAt := time.Now()
 	cancel()
 	require.ErrorIs(t, <-errCh, context.Canceled)
-	// Read after Close: the periodic dumper can still be writing a later
-	// checkpoint when Run returns, and Close is what waits for it.
 	require.NoError(t, m.Close())
-	live := m.Progress().Checkpoint
 
-	assert.False(t, live.At.IsZero())
-	assert.Equal(t, contract.ResumeWindowOpen, live.Resume.State)
-	assert.WithinDuration(t, time.Now(), live.Resume.PositionAt, time.Minute)
-	assert.False(t, live.Resume.ResumeBy.IsZero())
-	assert.True(t, live.Resume.ResumeBy.After(live.Resume.PositionAt))
-
-	stopped, err := ReadResumeWindow(t.Context(), NewTestMigration(t, WithStatement("ALTER TABLE `resumewindow` ENGINE=InnoDB")))
+	migration := NewTestMigration(t, WithStatement("ALTER TABLE `resumewindow` ENGINE=InnoDB"))
+	window, err := ReadResumeWindow(t.Context(), migration)
 	require.NoError(t, err)
-	assert.Equal(t, contract.ResumeWindowOpen, stopped.State)
-	assert.Equal(t, live.Resume.Position, stopped.Position)
-	assert.True(t, live.Resume.PositionAt.Equal(stopped.PositionAt), "live %s, stored %s", live.Resume.PositionAt, stopped.PositionAt)
-	assert.Equal(t, live.Resume.Retention, stopped.Retention)
-	assert.Equal(t, live.Resume.RetentionSource, stopped.RetentionSource)
-	assert.False(t, stopped.ResumeBy.After(live.Resume.ResumeBy), "the stored window never closes later than the live one")
+	assert.Equal(t, ResumeWindowOpen, window.State)
+	assert.True(t, window.ResumeBy.After(stoppedAt), "resume by %s", window.ResumeBy)
+	assert.False(t, window.ResumeBy.After(time.Now().Add(migration.CheckpointMaxAge)), "resume by %s", window.ResumeBy)
 
 	_, err = ReadResumeWindow(t.Context(), NewTestMigration(t, WithStatement("ALTER TABLE `resumewindow` ADD COLUMN c INT")))
 	require.ErrorIs(t, err, status.ErrMismatchedAlter)
+
+	testutils.RunSQL(t, "DROP TABLE `_resumewindow_new`")
+	window, err = ReadResumeWindow(t.Context(), migration)
+	require.NoError(t, err)
+	assert.Equal(t, ResumeWindow{State: ResumeWindowClosed}, window)
 }
 
-// TestLimitToCheckpointMaxAge pins that a resume window closes no later than
-// when the checkpoint becomes too old to resume from.
-func TestLimitToCheckpointMaxAge(t *testing.T) {
+// TestPresentPositionWindow pins the window of a checkpoint whose position the
+// source still has: the earlier of the retention and --checkpoint-max-age, and
+// no deadline when the retention is unknown.
+func TestPresentPositionWindow(t *testing.T) {
 	created := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
-	now := created.Add(time.Hour)
-	week := 7 * 24 * time.Hour
+	day := 24 * time.Hour
+	week := 7 * day
 	tests := []struct {
-		name   string
-		window contract.ResumeWindow
-		now    time.Time
-		want   contract.ResumeWindow
+		name      string
+		retention change.BinlogRetention
+		want      ResumeWindow
 	}{
 		{
-			name:   "retention ends first",
-			window: contract.ResumeWindow{State: contract.ResumeWindowOpen, ResumeBy: created.Add(24 * time.Hour)},
-			now:    now,
-			want:   contract.ResumeWindow{State: contract.ResumeWindowOpen, ResumeBy: created.Add(24 * time.Hour)},
+			name:      "retention shorter than max age",
+			retention: change.BinlogRetention{Known: true, Expires: true, Duration: 3 * day},
+			want:      ResumeWindow{State: ResumeWindowOpen, ResumeBy: created.Add(3 * day)},
 		},
 		{
-			name:   "max age ends first",
-			window: contract.ResumeWindow{State: contract.ResumeWindowOpen, ResumeBy: created.Add(30 * 24 * time.Hour)},
-			now:    now,
-			want:   contract.ResumeWindow{State: contract.ResumeWindowOpen, ResumeBy: created.Add(week)},
+			name:      "max age shorter than retention",
+			retention: change.BinlogRetention{Known: true, Expires: true, Duration: 30 * day},
+			want:      ResumeWindow{State: ResumeWindowOpen, ResumeBy: created.Add(week)},
 		},
 		{
-			name:   "a source that never purges still has the max age",
-			window: contract.ResumeWindow{State: contract.ResumeWindowNoExpiry},
-			now:    now,
-			want:   contract.ResumeWindow{State: contract.ResumeWindowOpen, ResumeBy: created.Add(week)},
+			name:      "never purges",
+			retention: change.BinlogRetention{Known: true},
+			want:      ResumeWindow{State: ResumeWindowOpen, ResumeBy: created.Add(week)},
 		},
 		{
-			name:   "a window with no deadline gets none from the max age",
-			window: contract.ResumeWindow{State: contract.ResumeWindowNoDeadline},
-			now:    now,
-			want:   contract.ResumeWindow{State: contract.ResumeWindowNoDeadline},
-		},
-		{
-			name:   "a window at risk gets no deadline from the max age",
-			window: contract.ResumeWindow{State: contract.ResumeWindowAtRisk},
-			now:    now,
-			want:   contract.ResumeWindow{State: contract.ResumeWindowAtRisk},
-		},
-		{
-			name:   "past the max age a window with no deadline is closed",
-			window: contract.ResumeWindow{State: contract.ResumeWindowNoDeadline},
-			now:    created.Add(week),
-			want:   contract.ResumeWindow{State: contract.ResumeWindowClosed},
-		},
-		{
-			name:   "past the max age the window is closed",
-			window: contract.ResumeWindow{State: contract.ResumeWindowOpen, ResumeBy: created.Add(30 * 24 * time.Hour)},
-			now:    created.Add(week),
-			want:   contract.ResumeWindow{State: contract.ResumeWindowClosed},
-		},
-		{
-			name:   "a closed window stays closed",
-			window: contract.ResumeWindow{State: contract.ResumeWindowClosed},
-			now:    now,
-			want:   contract.ResumeWindow{State: contract.ResumeWindowClosed},
+			name:      "unknown retention",
+			retention: change.BinlogRetention{},
+			want:      ResumeWindow{State: ResumeWindowNoDeadline},
 		},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, limitToCheckpointMaxAge(tc.window, created, week, tc.now))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, presentPositionWindow(created, week, tt.retention))
 		})
 	}
 }
