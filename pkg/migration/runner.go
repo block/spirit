@@ -870,7 +870,7 @@ func (r *Runner) checkpointTableName() string {
 	if len(r.changes) > 1 {
 		return checkpointTableName
 	}
-	return utils.CheckpointTableName(r.changes[0].table.TableName)
+	return utils.CheckpointTableName(r.changes[0].stmt.Table)
 }
 
 // checkpointTbl returns a handle to this migration's checkpoint table (shared
