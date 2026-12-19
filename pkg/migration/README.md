@@ -112,6 +112,7 @@ After preflight checks pass, `setup` tries `resumeFromCheckpoint` first. If the 
 
 1. `DROP TABLE IF EXISTS _<table>_new`, then `CREATE TABLE _<table>_new LIKE <table>`.
 2. `ALTER TABLE _<table>_new <alter>`, with `ALGORITHM=COPY` (retried without it). `CHECK` constraint names are rewritten, because `CREATE TABLE ... LIKE` renames them. The source's `AUTO_INCREMENT` counter is carried across.
+   If MySQL rejects the ALTER with error 1674 (a nondeterministic expression default such as `DEFAULT (UUID())` in `ADD COLUMN`: DDL is statement-logged, so MySQL refuses it even on an empty table), `retryExpressionDefaults` splits it in two with `statement.SplitAddColumnExpressionDefaults`: add the columns without their expression defaults, then `ALTER COLUMN ... SET DEFAULT`. Both run on the empty `_new` table before any row is copied, so the row copy evaluates the default for each row under row-based logging. The split accepts ALTERs that only add columns (including generated columns), indexes (including `UNIQUE`) and `CHECK` constraints; anything else keeps the original error. The source table and the checkpointed statement are unchanged. Rows the change feed replays are rewritten with a newly generated value while `_new` is still private.
 3. Create the checkpoint table (drop and recreate).
 4. If `--defer-cutover` is set, create `_spirit_sentinel`.
 

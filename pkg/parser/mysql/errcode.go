@@ -949,6 +949,7 @@ const (
 	ErrFunctionalIndexOnField                                = 3762
 	ErrFKIncompatibleColumns                                 = 3780
 	ErrFunctionalIndexRowValueIsNotAllowed                   = 3800
+	ErrCheckConstraintViolated                               = 3819
 	ErrDependentByFunctionalIndex                            = 3837
 	ErrInvalidJSONType                                       = 3853
 	ErrCannotConvertString                                   = 3854
