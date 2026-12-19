@@ -23,25 +23,14 @@ import (
 // Test helpers
 // ---------------------------------------------------------------------------
 
-// testChunker is a deterministic Chunker for unit-testing the dispatcher
-// without standing up real databases. It yields a fixed slice of chunks
-// on each pass; Reset() rewinds. Safe for concurrent calls from the
-// walker goroutine.
-type testChunker struct {
-	mu       sync.Mutex
-	chunks   []*table.Chunk
-	cursor   int
-	resets   int
-	feedback []table.FeedbackCall
-	closed   bool
-}
-
-func newTestChunker(n int) *testChunker {
+// newTestChunker returns an open mock chunker that hands out n chunks of
+// 1000 ids each, the same chunks again after Reset.
+func newTestChunker(n int) *table.MockChunker {
 	chunks := make([]*table.Chunk, n)
 	for i := range n {
 		chunks[i] = newTestChunk(uint64(i*1000), uint64((i+1)*1000))
 	}
-	return &testChunker{chunks: chunks}
+	return table.NewMockChunkerFromChunks(chunks...)
 }
 
 func newTestChunk(lo, hi uint64) *table.Chunk {
@@ -61,58 +50,6 @@ func newTestChunk(lo, hi uint64) *table.Chunk {
 		Table:      &table.TableInfo{SchemaName: "test", TableName: "t"},
 		NewTable:   &table.TableInfo{SchemaName: "test", TableName: "t"},
 	}
-}
-
-func (c *testChunker) Open() error  { return nil }
-func (c *testChunker) Close() error { c.mu.Lock(); defer c.mu.Unlock(); c.closed = true; return nil }
-func (c *testChunker) IsRead() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.cursor >= len(c.chunks)
-}
-func (c *testChunker) Next() (*table.Chunk, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cursor >= len(c.chunks) {
-		return nil, table.ErrTableIsRead
-	}
-	ch := c.chunks[c.cursor]
-	c.cursor++
-	return ch, nil
-}
-func (c *testChunker) Feedback(chunk *table.Chunk, duration time.Duration, actualRows uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.feedback = append(c.feedback, table.FeedbackCall{Chunk: chunk, Duration: duration, ActualRows: actualRows, Timestamp: time.Now()})
-}
-func (c *testChunker) RowsCopied() uint64 { return 0 }
-
-func (c *testChunker) Progress() (uint64, uint64, uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return uint64(c.cursor), uint64(c.cursor), uint64(len(c.chunks))
-}
-func (c *testChunker) OpenAtWatermark(watermark string) error { return nil }
-func (c *testChunker) GetLowWatermark() (string, error)       { return "", nil }
-func (c *testChunker) Reset() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cursor = 0
-	c.resets++
-	return nil
-}
-func (c *testChunker) Tables() []*table.TableInfo { return nil }
-
-func (c *testChunker) resetCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.resets
-}
-
-func (c *testChunker) feedbackCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.feedback)
 }
 
 // declineHotSnapshot stubs out the hot-range snapshot fallback. These tests
@@ -819,7 +756,7 @@ func TestRecopyPassDoesNotFireFirstCleanPass(t *testing.T) {
 // guarantees the re-read happened (happens-before via the pass barrier).
 func TestRecopiedChunkReverifiedBeforeCleanPass(t *testing.T) {
 	chunker := newTestChunker(2)
-	divergent := chunker.chunks[0] // only this chunk diverges
+	divergent := chunker.Chunks()[0] // only this chunk diverges
 	var recopied sync.Map
 	var readAfterRecopy atomic.Bool
 	recopier := &fakeRecopier{
@@ -1020,9 +957,7 @@ func TestMultiplePassesResetCounters(t *testing.T) {
 	require.True(t, errors.Is(err, context.Canceled) || err == nil)
 
 	// Chunker should have been Reset() at least once.
-	chunker.mu.Lock()
-	resets := chunker.resets
-	chunker.mu.Unlock()
+	resets := chunker.ResetCount()
 	require.GreaterOrEqual(t, resets, 1, "chunker should have been reset between passes")
 }
 
@@ -1076,7 +1011,7 @@ func TestStatsReportsInFlightWork(t *testing.T) {
 
 // Distinct units ensure progress cannot accidentally use emitted chunks.
 type estimateChunker struct {
-	*testChunker
+	*table.MockChunker
 	progress, emitted, total uint64
 }
 
@@ -1592,20 +1527,20 @@ func TestRunIgnoresMaxPasses(t *testing.T) {
 // that matters here: the low watermark exists only once a chunk has been fed
 // back, and Reset() clears it because the next walk starts at the table again.
 type watermarkChunker struct {
-	*testChunker
+	*table.MockChunker
 	mu   sync.Mutex
 	done map[*table.Chunk]bool
 }
 
 func newWatermarkChunker(n int) *watermarkChunker {
-	return &watermarkChunker{testChunker: newTestChunker(n), done: map[*table.Chunk]bool{}}
+	return &watermarkChunker{MockChunker: newTestChunker(n), done: map[*table.Chunk]bool{}}
 }
 
 func (c *watermarkChunker) Feedback(chunk *table.Chunk, d time.Duration, rows uint64) {
 	c.mu.Lock()
 	c.done[chunk] = true
 	c.mu.Unlock()
-	c.testChunker.Feedback(chunk, d, rows)
+	c.MockChunker.Feedback(chunk, d, rows)
 }
 
 // GetLowWatermark reports the contiguous fed-back prefix, like the real
@@ -1614,7 +1549,7 @@ func (c *watermarkChunker) GetLowWatermark() (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	wm := ""
-	for _, chunk := range c.chunks {
+	for _, chunk := range c.Chunks() {
 		if !c.done[chunk] {
 			break
 		}
@@ -1630,7 +1565,7 @@ func (c *watermarkChunker) Reset() error {
 	c.mu.Lock()
 	c.done = map[*table.Chunk]bool{}
 	c.mu.Unlock()
-	return c.testChunker.Reset()
+	return c.MockChunker.Reset()
 }
 
 // A chunk that diverges again after every repair is a divergence the repairs
@@ -1649,7 +1584,7 @@ func TestRunUntilCleanRepeatedRepairsAreDifferencesExhausted(t *testing.T) {
 			cfg.MaxPasses = tc.maxPasses
 			chunker := newWatermarkChunker(3)
 			recopier := &fakeRecopier{}
-			bad := chunker.chunks[0]
+			bad := chunker.Chunks()[0]
 			c := newTestChecker(t, chunker, cfg,
 				func(_ context.Context, chunk *table.Chunk, _ int) (int64, int64, uint64, error) {
 					if chunk == bad {
@@ -1696,7 +1631,7 @@ func TestRepairedChunkIsNotResumeEvidence(t *testing.T) {
 	cfg.MaxPasses = 1 // stop after the pass that repairs
 	chunker := newWatermarkChunker(3)
 	recopier := &fakeRecopier{}
-	bad := chunker.chunks[0]
+	bad := chunker.Chunks()[0]
 	c := newTestChecker(t, chunker, cfg,
 		func(_ context.Context, chunk *table.Chunk, _ int) (int64, int64, uint64, error) {
 			if chunk == bad {
@@ -1711,8 +1646,8 @@ func TestRepairedChunkIsNotResumeEvidence(t *testing.T) {
 	require.ErrorIs(t, c.RunUntilClean(ctx), ErrVerificationUnresolved)
 
 	require.Equal(t, 1, recopier.callCount())
-	require.Len(t, chunker.feedback, 2, "the two clean chunks resolved; the repaired one did not")
-	for _, fb := range chunker.feedback {
+	require.Len(t, chunker.GetFeedbackCalls(), 2, "the two clean chunks resolved; the repaired one did not")
+	for _, fb := range chunker.GetFeedbackCalls() {
 		require.NotSame(t, bad, fb.Chunk)
 	}
 	wm, err := c.ResumeWatermark()
@@ -1740,7 +1675,7 @@ func TestResumeWatermarkTracksCurrentWalkOnly(t *testing.T) {
 	chunker := newWatermarkChunker(3)
 	// The first two chunks verify; the last is permanently hot, so it is
 	// deferred and no pass is ever clean.
-	hot := chunker.chunks[2]
+	hot := chunker.Chunks()[2]
 	// Two gates hold the walk still at the two points the test inspects it, so
 	// neither observation depends on winning a race with the pass loop:
 	// holdPass1 keeps pass 1 from ending, and holdPass2 keeps pass 2 from
@@ -1761,7 +1696,7 @@ func TestResumeWatermarkTracksCurrentWalkOnly(t *testing.T) {
 				if err := wait(ctx, holdPass1); err != nil {
 					return 0, 0, 0, err
 				}
-			case chunk == chunker.chunks[0] && attempt == 2:
+			case chunk == chunker.Chunks()[0] && attempt == 2:
 				if err := wait(ctx, holdPass2); err != nil {
 					return 0, 0, 0, err
 				}
@@ -1790,10 +1725,10 @@ func TestResumeWatermarkTracksCurrentWalkOnly(t *testing.T) {
 	// re-walks. holdPass2 keeps the re-walk on its first chunk, so the state
 	// below is examined at rest.
 	require.Eventually(t, func() bool {
-		return chunker.resetCount() > 0
+		return chunker.ResetCount() > 0
 	}, 30*time.Second, time.Millisecond, "the pass must end and re-walk")
 
-	require.GreaterOrEqual(t, chunker.feedbackCount(), 2,
+	require.GreaterOrEqual(t, len(chunker.GetFeedbackCalls()), 2,
 		"pass 1 verified a prefix, so there is an answer available to carry forward")
 	wm, err := c.ResumeWatermark()
 	require.NoError(t, err)
@@ -1807,6 +1742,144 @@ func TestResumeWatermarkTracksCurrentWalkOnly(t *testing.T) {
 		wm, err := c.ResumeWatermark()
 		return err == nil && wm != ""
 	}, 30*time.Second, time.Millisecond, "the re-walk publishes its own verified prefix")
+}
+
+// TestPassWatermarkInContinuousMode: continuous verification publishes no
+// ResumeWatermark, because a finite run must not resume from it, but
+// PassWatermark still reports the verified prefix of the pass in progress, so
+// a caller can resume continuous verification from it.
+func TestPassWatermarkInContinuousMode(t *testing.T) {
+	cfg := fastConfig()
+	cfg.Concurrency = 1
+	chunker := newWatermarkChunker(3)
+	// The last chunk is held, so the pass stays in progress with the first
+	// two verified.
+	hold := make(chan struct{})
+	last := chunker.Chunks()[2]
+	c := newTestChecker(t, chunker, cfg,
+		func(ctx context.Context, chunk *table.Chunk, _ int) (int64, int64, uint64, error) {
+			if chunk == last {
+				select {
+				case <-hold:
+				case <-ctx.Done():
+					return 0, 0, 0, ctx.Err()
+				}
+			}
+			return 1, 1, 10, nil
+		})
+	require.Empty(t, c.PassWatermark(), "nothing is verified before the pass starts")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- c.RunContinuous(ctx) }()
+	defer func() {
+		cancel()
+		close(hold)
+		require.NoError(t, <-done, "cancellation ends continuous verification cleanly")
+	}()
+
+	require.Eventually(t, func() bool {
+		return c.PassWatermark() != ""
+	}, 30*time.Second, time.Millisecond, "the verified prefix of a continuous pass must be reported")
+	wm, err := c.ResumeWatermark()
+	require.NoError(t, err)
+	require.Empty(t, wm, "a finite run must not resume from a continuous pass")
+}
+
+// TestPassSummaryResumed: only the first pass of a checker opened at a
+// checkpointed watermark is marked Resumed. A later pass of the same run, and
+// the first pass of a later run, reset the chunker and start at the
+// beginning.
+func TestPassSummaryResumed(t *testing.T) {
+	clean := func(context.Context, *table.Chunk, int) (int64, int64, uint64, error) { return 1, 1, 10, nil }
+	lastPass := func(c *LocklessChecker) *PassSummary { return c.Stats().LastPass }
+
+	t.Run("no watermark", func(t *testing.T) {
+		c := newTestChecker(t, newTestChunker(2), fastConfig(), clean)
+		require.NoError(t, c.Run(t.Context()))
+		require.False(t, lastPass(c).Resumed)
+	})
+
+	t.Run("a later run starts at the beginning", func(t *testing.T) {
+		cfg := fastConfig()
+		cfg.Watermark = "checkpointed"
+		c := newTestChecker(t, newTestChunker(2), cfg, clean)
+		require.NoError(t, c.Run(t.Context()))
+		require.True(t, lastPass(c).Resumed, "the first pass started at the watermark")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- c.RunContinuous(ctx) }()
+		require.Eventually(t, func() bool {
+			p := lastPass(c)
+			return p != nil && p.Continuous
+		}, 30*time.Second, time.Millisecond)
+		cancel()
+		require.NoError(t, <-done)
+		require.False(t, lastPass(c).Resumed, "RunContinuous after Run resets the chunker")
+	})
+
+	t.Run("the clean pass after a resumed unclean one", func(t *testing.T) {
+		cfg := fastConfig()
+		cfg.Concurrency = 1
+		cfg.RetryDelay = time.Millisecond
+		cfg.MaxHotAttempts = 2
+		cfg.Watermark = "checkpointed"
+		chunker := newTestChunker(2)
+		hot := chunker.Chunks()[0]
+		// The first chunk changes under every read of the first pass, so it
+		// is deferred and that pass is not clean. The second pass is.
+		var c *LocklessChecker
+		c = newTestChecker(t, chunker, cfg,
+			func(_ context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+				if chunk == hot && c.currentPass.Load() == 1 {
+					return int64(attempt), 0, 10, nil
+				}
+				return 1, 1, 10, nil
+			})
+		require.NoError(t, c.Run(t.Context()))
+		stats := c.Stats()
+		require.Equal(t, uint64(2), stats.PassesCompleted)
+		require.Equal(t, uint64(2), stats.LastCleanPass.Pass)
+		require.False(t, stats.LastCleanPass.Resumed, "the pass after the resumed one started at the beginning")
+	})
+
+	t.Run("a later pass starts at the beginning", func(t *testing.T) {
+		cfg := fastConfig()
+		cfg.Concurrency = 1
+		cfg.Watermark = "checkpointed"
+		// Two chunks a pass, so the third read is the second pass's first.
+		// It is held until the first pass has been inspected.
+		var reads atomic.Int64
+		hold := make(chan struct{})
+		c := newTestChecker(t, newTestChunker(2), cfg,
+			func(ctx context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+				if reads.Add(1) == 3 {
+					select {
+					case <-hold:
+					case <-ctx.Done():
+						return 0, 0, 0, ctx.Err()
+					}
+				}
+				return 1, 1, 10, nil
+			})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- c.RunContinuous(ctx) }()
+		require.Eventually(t, func() bool {
+			p := lastPass(c)
+			return p != nil && p.Sequence == 1
+		}, 30*time.Second, time.Millisecond)
+		require.True(t, lastPass(c).Resumed, "the first pass started at the watermark")
+		close(hold)
+		require.Eventually(t, func() bool {
+			p := lastPass(c)
+			return p != nil && p.Sequence >= 2
+		}, 30*time.Second, time.Millisecond)
+		cancel()
+		require.NoError(t, <-done)
+		require.False(t, lastPass(c).Resumed, "the next pass reset the chunker")
+	})
 }
 
 func TestHotSnapshotAdmission(t *testing.T) {
@@ -1841,7 +1914,7 @@ func TestHotSnapshotAdmission(t *testing.T) {
 // has been proven about the data, and the condition is plausibly gone by the
 // next attempt.
 type failingWalk struct {
-	*testChunker
+	*table.MockChunker
 	failPasses int
 	failures   atomic.Int64
 }
@@ -1853,17 +1926,17 @@ func (c *failingWalk) Next() (*table.Chunk, error) {
 		c.failures.Add(1)
 		return nil, errTransientWalk
 	}
-	return c.testChunker.Next()
+	return c.MockChunker.Next()
 }
 
 // IsRead reports the table as unread while there is still a failure to inject,
-// so the dispatcher actually asks for a chunk. An empty testChunker is read
+// so the dispatcher actually asks for a chunk. An empty mock chunker is read
 // from the outset, which would skip Next entirely.
 func (c *failingWalk) IsRead() bool {
 	if c.failing() {
 		return false
 	}
-	return c.testChunker.IsRead()
+	return c.MockChunker.IsRead()
 }
 
 func (c *failingWalk) failing() bool { return int(c.failures.Load()) < c.failPasses }
@@ -1888,7 +1961,7 @@ func TestFiniteLocklessRetriesTransientFailures(t *testing.T) {
 
 	t.Run("recovers within the budget", func(t *testing.T) {
 		// Two attempts are spent on the failure, the third walks cleanly.
-		chunker := &failingWalk{testChunker: newTestChunker(0), failPasses: maxRetries - 1}
+		chunker := &failingWalk{MockChunker: newTestChunker(0), failPasses: maxRetries - 1}
 		require.NoError(t, newChecker(t, chunker).Run(t.Context()))
 		require.Equal(t, int64(maxRetries-1), chunker.failures.Load())
 	})
@@ -1897,7 +1970,7 @@ func TestFiniteLocklessRetriesTransientFailures(t *testing.T) {
 		// A failure that outlasts the budget is reported as exhausted attempts,
 		// wrapping the last one so it is the error an operator triages. It must
 		// not be mistaken for a verdict about the data.
-		chunker := &failingWalk{testChunker: newTestChunker(0), failPasses: maxRetries + 1}
+		chunker := &failingWalk{MockChunker: newTestChunker(0), failPasses: maxRetries + 1}
 		err := newChecker(t, chunker).Run(t.Context())
 		require.ErrorIs(t, err, ErrAttemptsExhausted)
 		require.ErrorIs(t, err, errTransientWalk)
@@ -1912,7 +1985,7 @@ func TestFiniteLocklessRetriesTransientFailures(t *testing.T) {
 // way the real one does for a pass that repaired or deferred a range: those
 // chunks are never fed back, so they never advance the count.
 type partialProgressChunker struct {
-	*testChunker
+	*table.MockChunker
 	verified, total uint64
 }
 
@@ -1924,7 +1997,7 @@ func (c *partialProgressChunker) Progress() (uint64, uint64, uint64) {
 // repaired or deferred and so never fed back. Reporting the feedback count
 // after one would leave a finished checksum reading as permanently incomplete.
 func TestFiniteLocklessReportsFullProgressAfterCleanPass(t *testing.T) {
-	chunker := &partialProgressChunker{testChunker: newTestChunker(0), verified: 3, total: 10}
+	chunker := &partialProgressChunker{MockChunker: newTestChunker(0), verified: 3, total: 10}
 	cfg := NewCheckerDefaultConfig()
 	cfg.Lockless = true
 	cfg.noRepair = true
@@ -2091,7 +2164,7 @@ func TestRetryGateNeedsEveryFeedToFlush(t *testing.T) {
 // stops for good once the range splits: the children still verify at once.
 func TestSplitChildrenAreNotGatedOnAFlush(t *testing.T) {
 	chunker := newTestChunker(1)
-	parent := chunker.chunks[0]
+	parent := chunker.Chunks()[0]
 	children := []*table.Chunk{newTestChunk(0, 500), newTestChunk(500, 501), newTestChunk(501, 1000)}
 	cfg := fastConfig()
 	cfg.RetryDelay = time.Millisecond
@@ -2146,7 +2219,7 @@ func TestSplitChildrenAreNotGatedOnAFlush(t *testing.T) {
 // splits — the feed never flushes again — and the children must still be read.
 func TestSplitChildrenGoAheadOfGatedRetries(t *testing.T) {
 	chunker := newTestChunker(2)
-	hot, lagging := chunker.chunks[0], chunker.chunks[1]
+	hot, lagging := chunker.Chunks()[0], chunker.Chunks()[1]
 	children := []*table.Chunk{newTestChunk(0, 500), newTestChunk(500, 501), newTestChunk(501, 1000)}
 	cfg := fastConfig()
 	cfg.RetryDelay = time.Millisecond
@@ -2223,4 +2296,294 @@ func TestSplitChildrenGoAheadOfGatedRetries(t *testing.T) {
 		defer mu.Unlock()
 		return childReads == len(children)
 	}, 5*time.Second, time.Millisecond, "split children queued behind a retry that is waiting on a flush")
+}
+
+// newTwoTableTestChunker returns chunks over tables "b" and "a" (walked in that
+// order, so a summary sorted by table name is distinguishable from one in
+// walk order) and the row count each chunk reports.
+func newTwoTableTestChunker() (*table.MockChunker, map[*table.Chunk]uint64) {
+	counts := make(map[*table.Chunk]uint64)
+	var chunks []*table.Chunk
+	for i, spec := range []struct {
+		table string
+		rows  uint64
+	}{{"b", 7}, {"b", 11}, {"a", 13}} {
+		chunk := newTestChunk(uint64(i*1000), uint64((i+1)*1000))
+		chunk.Table = &table.TableInfo{SchemaName: "test", TableName: spec.table}
+		chunk.NewTable = &table.TableInfo{SchemaName: "test", TableName: spec.table}
+		counts[chunk] = spec.rows
+		chunks = append(chunks, chunk)
+	}
+	return table.NewMockChunkerFromChunks(chunks...), counts
+}
+
+// TestPassSummaryCleanPass: a clean pass is recorded with its timing, its row
+// and chunk totals, and a per-table breakdown sorted by table name.
+func TestPassSummaryCleanPass(t *testing.T) {
+	chunker, counts := newTwoTableTestChunker()
+	c := newTestChecker(t, chunker, fastConfig(),
+		func(ctx context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+			if attempt == 1 && counts[chunk] == 11 {
+				return 100, 99, counts[chunk], nil // apply lag: matches on the retry
+			}
+			return 42, 42, counts[chunk], nil
+		},
+	)
+	require.Nil(t, c.Stats().LastPass, "no pass has completed")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, c.RunUntilClean(ctx))
+
+	stats := c.Stats()
+	last := stats.LastPass
+	require.NotNil(t, last)
+	require.Equal(t, uint64(1), last.Sequence)
+	require.Equal(t, uint64(1), last.Pass)
+	require.False(t, last.Continuous)
+	require.True(t, last.Clean)
+	require.Equal(t, stats.PassStartedAt, last.StartedAt)
+	require.False(t, last.CompletedAt.Before(last.StartedAt))
+	require.Equal(t, stats.FirstCleanPassAt, last.CompletedAt, "FirstCleanPassAt is the clean pass's completion time")
+	require.Equal(t, uint64(3), last.ChunksVerified)
+	require.Zero(t, last.ChunksRecopied)
+	require.Equal(t, uint64(7+11+13), last.RowsVerified)
+	require.Equal(t, last.RowsVerified, stats.RowsVerifiedThisPass)
+	require.Equal(t, uint64(1), last.Mismatches)
+	require.Equal(t, uint64(2), last.PassedFirstAttempt)
+	require.Equal(t, uint64(1), last.PassedSecondAttempt)
+	require.Equal(t, []TablePassSummary{
+		{Table: "a", ChunksVerified: 1, RowsVerified: 13},
+		{Table: "b", ChunksVerified: 2, RowsVerified: 7 + 11},
+	}, last.Tables)
+	require.Equal(t, last, stats.LastCleanPass)
+
+	// Stats hands out copies: changing one does not change the stored record.
+	last.Tables[0].RowsVerified = 0
+	stats.LastCleanPass.RowsVerified = 0
+	again := c.Stats()
+	require.Equal(t, uint64(13), again.LastPass.Tables[0].RowsVerified)
+	require.Equal(t, uint64(7+11+13), again.LastCleanPass.RowsVerified)
+}
+
+// TestPassSummaryRepairedPassIsNotClean: a pass that recopied chunks is
+// recorded as not clean, counts no rows for them, and does not become
+// LastCleanPass; the follow-up pass that re-reads them does.
+func TestPassSummaryRepairedPassIsNotClean(t *testing.T) {
+	chunker := newTestChunker(2)
+	var recopied sync.Map
+	c := newTestChecker(t, chunker, fastConfig(),
+		func(ctx context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+			if _, ok := recopied.Load(chunk); ok {
+				return 42, 42, 1000, nil
+			}
+			return 100, 99, 1000, nil // stable divergence until recopied
+		},
+	)
+	c.recopier = &fakeRecopier{recopyFn: func(ctx context.Context, chunk *table.Chunk) error {
+		recopied.Store(chunk, true)
+		return nil
+	}}
+
+	// Hold the second pass at its first read, so pass 1's record can be read
+	// before pass 2 replaces it.
+	pass2Reached := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	read := c.readChunk
+	c.readChunk = func(ctx context.Context, chunk *table.Chunk) (int64, int64, uint64, uint64, error) {
+		if c.currentPass.Load() == 2 {
+			once.Do(func() { close(pass2Reached) })
+			<-release
+		}
+		return read(ctx, chunk)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- c.RunUntilClean(ctx) }()
+
+	select {
+	case <-pass2Reached:
+	case err := <-errCh:
+		t.Fatalf("run ended before a second pass: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("second pass never started; stats=%+v", c.Stats())
+	}
+	stats := c.Stats()
+	first := stats.LastPass
+	require.NotNil(t, first)
+	require.Equal(t, uint64(1), first.Sequence)
+	require.False(t, first.Clean)
+	require.Equal(t, uint64(2), first.ChunksRecopied)
+	require.Zero(t, first.ChunksVerified)
+	require.Zero(t, first.RowsVerified, "recopied rows were never observed equal")
+	require.Equal(t, []TablePassSummary{{Table: "t", ChunksRecopied: 2}}, first.Tables)
+	require.Nil(t, stats.LastCleanPass)
+	require.True(t, stats.FirstCleanPassAt.IsZero())
+
+	close(release)
+	require.NoError(t, <-errCh)
+	stats = c.Stats()
+	require.Equal(t, uint64(2), stats.LastPass.Sequence)
+	require.True(t, stats.LastPass.Clean)
+	require.Equal(t, uint64(2000), stats.LastPass.RowsVerified)
+	require.Equal(t, stats.LastPass, stats.LastCleanPass)
+	require.Equal(t, stats.FirstCleanPassAt, stats.LastCleanPass.CompletedAt)
+}
+
+// TestPassSummarySequenceAcrossRuns: a continuous run after the finite one
+// restarts Pass at 1 but not Sequence, marks its passes Continuous, and leaves
+// FirstCleanPassAt at the finite run's clean pass.
+func TestPassSummarySequenceAcrossRuns(t *testing.T) {
+	c := newTestChecker(t, newTestChunker(2), fastConfig(),
+		func(ctx context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+			return 42, 42, 500, nil
+		},
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, c.RunUntilClean(ctx))
+	initial := c.Stats().LastCleanPass
+	require.NotNil(t, initial)
+	require.Equal(t, uint64(1), initial.Sequence)
+
+	stop, _ := runUntil(t, c)
+	require.Eventually(t, func() bool {
+		last := c.Stats().LastPass
+		return last != nil && last.Sequence >= 2
+	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, ignoreCanceled(stop()))
+
+	stats := c.Stats()
+	require.True(t, stats.LastPass.Continuous)
+	require.Greater(t, stats.LastPass.Sequence, initial.Sequence)
+	require.Equal(t, stats.LastPass.Sequence-1, stats.LastPass.Pass, "Pass restarts at 1 in the continuous run")
+	require.Equal(t, uint64(1000), stats.LastPass.RowsVerified, "%+v", *stats.LastPass)
+	require.Equal(t, initial.CompletedAt, stats.FirstCleanPassAt)
+}
+
+func ignoreCanceled(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// cancelMidWalkChunker reproduces the moment a pass is canceled with nothing
+// queued or in flight. Its second Next blocks until the first chunk's result
+// is fed back, which happens on the dispatcher goroutine; Feedback then
+// cancels the run and waits for the walker to close its channel, so the
+// dispatcher's next select finds ctx.Done and the closed walk channel ready at
+// once. Feedback cancels only once the walker is inside its second Next: the
+// walker checks ctx before each Next, and one that saw the cancel first would
+// return without calling it. Every wait is bounded, so a broken handshake
+// fails the test instead of hanging it.
+type cancelMidWalkChunker struct {
+	*table.MockChunker
+	t         *testing.T
+	cancel    context.CancelFunc
+	nexts     atomic.Int32
+	inNext    chan struct{}
+	released  chan struct{}
+	walkerOut chan struct{}
+}
+
+func (m *cancelMidWalkChunker) Next() (*table.Chunk, error) {
+	if m.nexts.Add(1) == 1 {
+		return m.MockChunker.Next()
+	}
+	close(m.inNext)
+	m.await(m.released, "Feedback to release the second Next")
+	defer close(m.walkerOut)
+	return nil, table.ErrTableIsRead
+}
+
+func (m *cancelMidWalkChunker) Feedback(chunk *table.Chunk, d time.Duration, rows uint64) {
+	m.await(m.inNext, "the walker to enter its second Next")
+	m.cancel()
+	close(m.released)
+	m.await(m.walkerOut, "the walker to return from its second Next")
+	time.Sleep(5 * time.Millisecond) // for the walker's deferred close(walkCh)
+	m.MockChunker.Feedback(chunk, d, rows)
+}
+
+// await waits for ch to close. It runs on checker goroutines, where FailNow
+// is not allowed, so on timeout it records the failure and returns.
+func (m *cancelMidWalkChunker) await(ch <-chan struct{}, what string) {
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		m.t.Errorf("timed out waiting for %s", what)
+	}
+}
+
+// TestCanceledPassNeverCompletes: a pass whose context ends must not complete.
+// The walker closes its channel without an error on cancellation, and the
+// dispatcher's select could take that branch instead of ctx.Done. It then saw
+// an exhausted walk, an empty queue and nothing in flight and returned nil,
+// so a pass that had read one chunk of two completed with nothing recopied,
+// fired FirstCleanPass and was recorded as clean. Each attempt is a coin toss
+// between the two ready select arms, so the loop makes a regression all but
+// certain to fail.
+func TestCanceledPassNeverCompletes(t *testing.T) {
+	for range 40 {
+		ctx, cancel := context.WithCancel(context.Background())
+		chunker := &cancelMidWalkChunker{
+			MockChunker: newTestChunker(2),
+			t:           t,
+			cancel:      cancel,
+			inNext:      make(chan struct{}),
+			released:    make(chan struct{}),
+			walkerOut:   make(chan struct{}),
+		}
+		c := newTestChecker(t, chunker, fastConfig(),
+			func(ctx context.Context, chunk *table.Chunk, attempt int) (int64, int64, uint64, error) {
+				return 42, 42, 1, nil
+			},
+		)
+		require.ErrorIs(t, c.RunUntilClean(ctx), context.Canceled)
+		stats := c.Stats()
+		require.Zero(t, stats.PassesCompleted)
+		require.Nil(t, stats.LastPass)
+		require.True(t, stats.FirstCleanPassAt.IsZero())
+		select {
+		case <-c.FirstCleanPass():
+			t.Fatal("FirstCleanPass fired for a canceled pass")
+		default:
+		}
+		cancel()
+	}
+}
+
+// TestRowsVerifiedExcludesSnapshotResolvedChunks: a chunk resolved by a hot
+// snapshot can carry the aggregate read that disagreed before the snapshot was
+// taken. Its count is not rows verified by a matching aggregate, so it must
+// not be added to the pass's totals.
+func TestRowsVerifiedExcludesSnapshotResolvedChunks(t *testing.T) {
+	c := newTestChecker(t, newTestChunker(1), fastConfig(), nil)
+	c.statsMu.Lock()
+	c.passTables = map[string]*TablePassSummary{}
+	c.statsMu.Unlock()
+	chunk := newTestChunk(0, 1000)
+
+	c.recordResolvedChunk(&workResult{
+		item:     &workItem{chunk: chunk},
+		newTgt:   chunkSig{count: 500},
+		snapshot: &hotSnapshot{},
+	})
+	c.recordResolvedChunk(&workResult{
+		item:   &workItem{chunk: chunk},
+		newTgt: chunkSig{count: 7},
+	})
+
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	require.Equal(t, uint64(7), c.passRowsVerified)
+	require.Equal(t, uint64(1), c.passChunksByRows)
+	table := c.passTables[chunk.Table.TableName]
+	require.NotNil(t, table)
+	require.Equal(t, uint64(2), table.ChunksVerified)
+	require.Equal(t, uint64(7), table.RowsVerified)
 }

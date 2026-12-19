@@ -869,9 +869,22 @@ the shared `checksum.MockChecker`, whose throttler setter is a no-op and whose
 mismatch count can be changed safely while a runner is active.
 
 The optional `StatusReporter` capability exposes a structured `ChecksumStatus`.
-`StatusSummary` and `StatusRow` format it, falling back to basic progress and pacing
+`Report`, `StatusSummary` and `StatusRow` format it, falling back to basic progress and pacing
 for checkers without that capability. Runners need no concrete checker assertions.
-Optimistic status distinguishes scan completion from verification completion.
+Optimistic status distinguishes scan completion from verification completion, and
+its line starts with `checksum:` (the phase, not the algorithm), e.g.
+`checksum: scanning scan≈25.0% eta=1m30s passed=40 retrying=0 in-flight=8 deferred=0 settled=0`.
+
+`LocklessChecker` reports an ETA for its current pass in `ChecksumStatus.ETA`, built the
+same way as the copier's: `status.Rate` averages the chunker's `Progress` over a
+2-minute window of `status.RateSampleInterval` samples, and `status.EstimateETA` divides
+what is left of the walk by it. A sample that spans the chunker reset between passes counts the
+end of the previous pass too, and a sample that covers a scheduled wait between passes is skipped,
+so the wait does not read as a slow checksum. It is in the chunker's unit, so on an auto-increment key
+it is paced on key-space distance and a table statistics refresh does not move it. It is
+`TBD` for the first minute of a run. It covers one pass: a pass that ends with chunks
+still retrying or repaired is followed by another, so the checksum can run past `DUE`.
+`SingleChecker` reports no ETA.
 
 ## Checksum Algorithm
 
@@ -1210,7 +1223,8 @@ has to hold still.
 stream's own image of it, one row at a time:
 
 1. Ask the feed to wait for the next change to that row and park its reader
-   there (`change.Source.VerifyRowAtNextChange`). The change is buffered first and the reader parks
+   there (`change.ParkableSource.VerifyRowAtNextChange`; a feed that is not a
+   `ParkableSource` settles nothing, and the range defers). The change is buffered first and the reader parks
    immediately after, so nothing past that event is admitted.
 2. Drain the feed, so the target holds exactly that image. This is *not* the
    exported `Flush`, which ends in a `BlockWait` for the reader to reach the
@@ -1229,9 +1243,16 @@ deferred again.
 
 This terminates in the opposite direction from a lock: **the more often the row
 is written, the sooner its next event arrives.** The rows that defeat every
-read-and-compare strategy are exactly the ones this settles fastest, and a row
-quiet enough that no event arrives inside its one-second budget is one the
-ordinary poll was already converging on. A delete event is a verdict too, which
+read-and-compare strategy are exactly the ones this settles fastest. A row
+quiet enough that no event arrives inside its one-second budget is left to the
+poll, which can verify it: every failed check refreshes the source image of each
+outstanding row, so a row that changed once after capture and then went quiet is
+compared against its current value rather than against an image the target
+moved past (the change buffer keeps only a key's latest image, so the target
+need never hold the captured one). A row the source no longer holds becomes an
+obligation that the target not hold it either, so a delete followed by quiet
+verifies the same way. And before a range that could not be settled is
+deferred, every feed is drained in full and the snapshot is checked once more. A delete event is a verdict too, which
 is what lets an obligation that a row be *absent* be settled — no `SELECT` can
 prove a row will stay absent, because there is nothing to hold.
 
@@ -1244,6 +1265,12 @@ it; a rising value alongside a falling `HotChunksDeferredThisPass` is it working
 Three cases still defer rather than settle, and all three are honesty constraints:
 
 - **No change arrives inside the row's budget.** Not the case this exists for.
+  The range then gets one more check after a full drain, which verifies it if
+  the row has stayed quiet since its image was last refreshed. The drain is
+  bounded at two minutes, including any wait for another drain of the same
+  feed, and the first drain in a pass to run out of time stops the rest of
+  that pass's hot ranges from draining, so a feed that cannot catch up costs a
+  pass one budget, not one per range.
 - **The row was written again before the target could be read.** The image no
   longer matches what the drain left behind, so the comparison would be against
   a value the target was never meant to hold.

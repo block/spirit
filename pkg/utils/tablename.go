@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -78,6 +79,25 @@ func ForeignKeyProbeName(tableName string, i int) string {
 // unique name across multiple migrations.
 func OldTableNameWithTimestamp(tableName, timestamp string) string {
 	return AuxTableName(tableName, suffixOld+"_"+timestamp)
+}
+
+// archiveTableRegexp matches table names following the archive convention:
+// <name>_archive_YYYY, <name>_archive_YYYY_MM, or <name>_archive_YYYY_MM_DD.
+var archiveTableRegexp = regexp.MustCompile(`^.*_archive_[0-9]{4}(_[0-9]{2}(_[0-9]{2})?)?$`)
+
+// IsArchiveTable returns true if the table name matches the archive naming
+// convention: <name>_archive_YYYY, <name>_archive_YYYY_MM, or
+// <name>_archive_YYYY_MM_DD. It lives here rather than in pkg/table so that
+// callers outside MySQL, such as a PostgreSQL schema planner, can share the
+// convention without importing pkg/table and its MySQL dependencies.
+//
+// The match is lexical: it is case-sensitive, with no identifier folding, so
+// users_ARCHIVE_2024 is not an archive table. The base name may be empty
+// (_archive_2024 matches), and the date is checked for its digit shape only,
+// not for being a real calendar date. The base name is matched by `.`, which
+// does not match a newline, so a name containing one never matches.
+func IsArchiveTable(name string) bool {
+	return archiveTableRegexp.MatchString(name)
 }
 
 // UnsupportedIdentifierError returns an error when name, a schema or table

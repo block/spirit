@@ -10,6 +10,7 @@ import (
 
 	mysql2 "github.com/block/mysql"
 	"github.com/block/spirit/pkg/applier"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/copier"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/table"
@@ -22,7 +23,7 @@ import (
 type preDispatchClient interface {
 	Source
 	Close()
-	flush(ctx context.Context, underLock bool, locks []*dbconn.TableLock) error
+	flush(ctx context.Context, underLock bool, locks []contract.TableLock) error
 }
 
 // preDispatchTiming says when the first change reaches the target relative to
@@ -54,7 +55,7 @@ const (
 // left buffered and the flushed position past both transactions.
 //
 // Every case runs on both chunkers (optimistic and composite), with and
-// without the table.BufferedKeyNoter capability, and with both clients.
+// without the contract.BufferedKeyNoter capability, and with both clients.
 func TestPreDispatchChangeThenAboveHighWatermark(t *testing.T) {
 	clients := map[string]func(t *testing.T, db *sql.DB, appl applier.Applier) preDispatchClient{
 		"binlog": func(t *testing.T, db *sql.DB, appl applier.Applier) preDispatchClient {
@@ -102,7 +103,7 @@ type preDispatchCase struct {
 	timing         preDispatchTiming
 	secondIsDelete bool
 	// hideNoter gives the subscription a chunker without
-	// table.BufferedKeyNoter: it must then never discard a change as above
+	// contract.BufferedKeyNoter: it must then never discard a change as above
 	// the high watermark, and the target must still converge.
 	hideNoter bool
 	// composite uses a key without AUTO_INCREMENT, so the copy runs on the
@@ -111,7 +112,7 @@ type preDispatchCase struct {
 }
 
 // hiddenNoterChunker exposes only table.MappedChunker, hiding the wrapped
-// chunker's optional table.BufferedKeyNoter capability. It stands in for an
+// chunker's optional contract.BufferedKeyNoter capability. It stands in for an
 // out-of-tree chunker that predates that interface.
 type hiddenNoterChunker struct {
 	table.MappedChunker
@@ -153,12 +154,14 @@ func runPreDispatchScenario(t *testing.T, newClient func(*testing.T, *sql.DB, ap
 	testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE predisp_src (a INT NOT NULL %s, b INT, PRIMARY KEY (a))", autoInc))
 	testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE predisp_dst (a INT NOT NULL %s, b INT, PRIMARY KEY (a))", autoInc))
 	testutils.RunSQL(t, "INSERT INTO predisp_src (a,b) VALUES (1, 1)")
-	for n := 1; n < 16384; n *= 2 { // a = 1..16384
+	// a = 1..2048. The copier's first chunk covers table.StartingChunkSize
+	// (1000) keys, so the top key is outside it.
+	for n := 1; n < 2048; n *= 2 {
 		testutils.RunSQL(t, fmt.Sprintf("INSERT INTO predisp_src (a,b) SELECT a + %d, 1 FROM predisp_src", n))
 	}
 	testutils.RunSQL(t, "ANALYZE TABLE predisp_src")
 	t.Cleanup(func() { testutils.RunSQL(t, "DROP TABLE IF EXISTS predisp_src, predisp_dst") })
-	const key = 16384 // the top of the key space; far above the first chunk
+	const key = 2048 // the top of the key space; above the first chunk
 
 	src := table.NewTableInfo(db, "test", "predisp_src")
 	require.NoError(t, src.SetInfo(t.Context()))
@@ -181,7 +184,7 @@ func runPreDispatchScenario(t *testing.T, newClient func(*testing.T, *sql.DB, ap
 	subChunker := chunker
 	if hideNoter {
 		subChunker = hiddenNoterChunker{chunker}
-		_, ok := subChunker.(table.BufferedKeyNoter)
+		_, ok := subChunker.(contract.BufferedKeyNoter)
 		require.False(t, ok)
 	}
 	require.NoError(t, client.AddSubscription(src, dst, subChunker))

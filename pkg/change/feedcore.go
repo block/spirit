@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/applier"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/table"
 	"github.com/go-mysql-org/go-mysql/replication"
@@ -81,7 +82,14 @@ type feedCore struct {
 	// runs would race.
 	streamer *replication.BinlogStreamer
 
-	applier applier.Applier
+	// recreate replaces syncer and streamer after repeated read errors. The
+	// client's constructor sets it to the client's recreateStreamer; it is a
+	// field so the read loops call it without knowing which client they are
+	// in, and so tests can substitute a reconnect that needs no server. It
+	// runs on the reader goroutine, like recreateStreamer.
+	recreate func() error
+
+	applier applier.StreamedChangesWriter
 
 	// subs owns the table-keyed subscription set and its own lock. See
 	// subscriptionRegistry. The client mutex above does NOT cover map
@@ -94,13 +102,13 @@ type feedCore struct {
 
 	// callerCancelFunc is an optional callback that is called when a DDL
 	// change is detected on a subscribed table, or when a fatal stream
-	// error occurs; the FatalReason distinguishes the two so the caller
+	// error occurs; the contract.FatalReason distinguishes the two so the caller
 	// can decide whether persisted resume state must be invalidated. The
 	// caller is expected to handle cancellation and cleanup in this
 	// callback. It returns true if the error was acted upon (i.e. the
 	// caller actually cancelled), or false if it was ignored (e.g.
 	// because the migration is already past cutover).
-	callerCancelFunc func(FatalReason) bool
+	callerCancelFunc func(contract.FatalReason) bool
 	ddlFilterSchema  string
 	ddlFilterTables  map[string]struct{}
 
@@ -112,15 +120,39 @@ type feedCore struct {
 	serverID uint32 // server ID for the binlog reader
 
 	// rotations counts binlog rotations followed by the reader. See
-	// FeedStats.Rotations. The GTID client tracks position by GTID, so for
+	// contract.FeedStats.Rotations. The GTID client tracks position by GTID, so for
 	// it this is diagnostic only.
 	rotations atomic.Int64
 
 	// lastEventTime is the source's own wall-clock timestamp on the newest
 	// binlog event the reader has seen, as unix seconds. Written by
 	// recordEventTime from the read loop, read back by eventTime; see
-	// FeedStats.BufferedEventAt.
+	// contract.FeedStats.BufferedEventAt.
 	lastEventTime atomic.Int64
+
+	// lastReceived is this host's clock (unix nanoseconds) when the read loop
+	// last got an event from the stream, heartbeats included, and
+	// lastHeartbeat when it last got a heartbeat. See
+	// contract.FeedStats.LastReceivedAt and LastHeartbeatAt.
+	lastReceived  atomic.Int64
+	lastHeartbeat atomic.Int64
+
+	// bufferedEventTime is the source timestamp of the newest event covered
+	// by the published buffered coordinate (bufferedPos / bufferedGTID).
+	// Unlike lastEventTime, which the read loop stamps before it acts on an
+	// event, this is written under mu in the same critical section that
+	// publishes the coordinate, so a flush that snapshots the coordinate
+	// gets the matching time rather than the time of an event not yet
+	// buffered. Unix seconds, guarded by mu, never decreases.
+	bufferedEventTime int64
+
+	// flushedEventTime is bufferedEventTime as snapshotted, with the buffered
+	// coordinate, by the most recent flush that applied every change: the
+	// source's commit time of the newest change now applied. It advances
+	// with the flushed position, and like it, not at all while a flush defers
+	// changes. Unix seconds, written with advanceUnixSeconds; see
+	// contract.FeedStats.FlushedEventAt.
+	flushedEventTime atomic.Int64
 
 	// flushResidual is the pending-change count observed at the end of the
 	// most recent flush, and flushCount how many flushes have completed. Both
@@ -128,7 +160,7 @@ type feedCore struct {
 	flushResidual int
 	flushCount    int
 
-	// lastFlush* describe the most recently completed flush, for FeedStats.
+	// lastFlush* describe the most recently completed flush, for contract.FeedStats.
 	// Guarded by mu. Recorded for every flush, not just the periodic one, so
 	// the status block's "flushed X ago" answers "when did the position last
 	// advance?" rather than "when did the ticker last fire?".
@@ -140,6 +172,10 @@ type feedCore struct {
 	// each subscription's LastDrainHitBudget, to tell a backlog it can work
 	// through from one it cannot — see backlogWorthDraining.
 	lastFlushComplete bool
+	// lastCompleteFlushAt is when the most recent flush with
+	// lastFlushComplete set finished. See
+	// contract.FeedStats.LastCompleteFlushAt.
+	lastCompleteFlushAt time.Time
 
 	// periodicFlushLock protects the cancel/done pair below. The cancel
 	// signals the periodic-flush goroutine to exit; the done channel is
@@ -167,6 +203,10 @@ type feedCore struct {
 	// DefaultSubscriptionSoftLimitChanges.
 	subscriptionSoftLimitChanges int
 
+	// eventCacheCount is ClientConfig.EventCacheCount, passed to the binlog
+	// syncer. Zero means go-mysql's default. See buildSyncerConfig.
+	eventCacheCount int
+
 	// flushConcurrency is the map-mode flush batch concurrency passed
 	// to each subscription on construction. See DefaultFlushConcurrency.
 	flushConcurrency int
@@ -176,6 +216,9 @@ type feedCore struct {
 	// the two together set the rows a drain has in flight. See
 	// DefaultBatchSize.
 	batchSize int
+
+	// heartbeatPeriod is ClientConfig.HeartbeatPeriod; see buildSyncerConfig.
+	heartbeatPeriod time.Duration
 
 	// underLoad is ClientConfig.UnderLoad, handed to every subscription so the
 	// drain can narrow itself when the target is loaded. Nil disables it.
@@ -197,14 +240,14 @@ type feedCore struct {
 // fully, advances that client's flushed position. The shared flush loops below
 // take it as an argument because an embedded feedCore cannot call the
 // embedding client's methods.
-type flushFunc func(ctx context.Context, underLock bool, locks []*dbconn.TableLock) error
+type flushFunc func(ctx context.Context, underLock bool, locks []contract.TableLock) error
 
 // configure fills in the shared fields from a client constructor's arguments,
 // defaulting a nil config.DBConfig (in place, on the caller's config) and
 // resolving the soft-limit defaults: zero selects the package default and a
 // negative value is an explicit opt-out (stored as zero, which disables the
 // cap). c must be the zero value embedded in a freshly allocated client.
-func (c *feedCore) configure(db *sql.DB, host, username, password string, appl applier.Applier, config *ClientConfig) {
+func (c *feedCore) configure(db *sql.DB, host, username, password string, appl applier.StreamedChangesWriter, config *ClientConfig) {
 	if config.DBConfig == nil {
 		config.DBConfig = dbconn.NewDBConfig() // default DB config
 	}
@@ -234,16 +277,29 @@ func (c *feedCore) configure(db *sql.DB, host, username, password string, appl a
 	c.applier = appl
 	c.subscriptionSoftLimitBytes = softLimit
 	c.subscriptionSoftLimitChanges = softLimitChanges
+	c.eventCacheCount = max(config.EventCacheCount, 0) // <=0: go-mysql's default
 	c.flushConcurrency = config.resolveFlushConcurrency()
 	c.batchSize = config.resolveBatchSize()
 	c.underLoad = config.UnderLoad
+	c.heartbeatPeriod = config.HeartbeatPeriod
 	c.flushRequests = make(chan Subscription, 1)
 }
 
 // AddSubscription adds a new subscription.
 // Returns an error if a subscription already exists for the given table.
 // Satisfies Source interface.
-func (c *feedCore) AddSubscription(currentTable, newTable *table.TableInfo, chunker table.MappedChunker) error {
+func (c *feedCore) AddSubscription(currentTableDesc, newTableDesc contract.Table, chunker table.MappedChunker) error {
+	currentTable, err := table.AsTableInfo(currentTableDesc)
+	if err != nil {
+		return fmt.Errorf("could not add subscription: current %w", err)
+	}
+	if currentTable == nil {
+		return errors.New("could not add subscription: currentTable is nil")
+	}
+	newTable, err := table.AsTableInfo(newTableDesc)
+	if err != nil {
+		return fmt.Errorf("could not add subscription for table %s.%s: new %w", currentTable.SchemaName, currentTable.TableName, err)
+	}
 	subKey := encodeSchemaTable(currentTable.SchemaName, currentTable.TableName)
 	// Build the buffered subscription via the shared public constructor so the
 	// in-tree clients and out-of-tree change.Source implementations
@@ -274,6 +330,57 @@ func (c *feedCore) AddSubscription(currentTable, newTable *table.TableInfo, chun
 	return nil
 }
 
+// isHeartbeat reports whether ev is a heartbeat from the source's dump thread.
+// A heartbeat carries no change and no source timestamp, and its LogPos is the
+// dump thread's own position, which can name a different file than the one
+// being read, so the read loops must not treat it as a position.
+func isHeartbeat(ev *replication.BinlogEvent) bool {
+	_, ok := ev.Event.(*replication.HeartbeatEvent)
+	return ok
+}
+
+// isDumpPreamble reports whether ev is one of the events the server sends
+// to open a dump, before anything from the binlog's body: the artificial
+// RotateEvent (LogPos 0) naming the file, and that file's
+// FormatDescriptionEvent and PreviousGTIDsEvent. Every reconnect delivers
+// them, so they do not show that the stream can make progress.
+func isDumpPreamble(ev *replication.BinlogEvent) bool {
+	switch ev.Event.(type) {
+	case *replication.RotateEvent:
+		return ev.Header.LogPos == 0
+	case *replication.FormatDescriptionEvent, *replication.PreviousGTIDsEvent:
+		return true
+	}
+	return false
+}
+
+// received stamps lastReceived for ev, which the read loop has just taken off
+// the stream, and lastHeartbeat too if ev is a heartbeat, and reports whether
+// it is one, which the loop then skips. Stamped before the reader can park, so
+// the stamps are when the stream last delivered, not when the loop last acted.
+func (c *feedCore) received(ev *replication.BinlogEvent) bool {
+	now := time.Now().UnixNano()
+	c.lastReceived.Store(now)
+	if !isHeartbeat(ev) {
+		return false
+	}
+	c.lastHeartbeat.Store(now)
+	return true
+}
+
+// fillLiveness sets the FeedStats fields that feedCore alone owns: when the
+// stream last delivered, when it last sent a heartbeat, and when a flush last
+// applied everything. The caller holds c.mu (for lastCompleteFlushAt).
+func (c *feedCore) fillLiveness(stats *contract.FeedStats) {
+	if ns := c.lastReceived.Load(); ns != 0 {
+		stats.LastReceivedAt = time.Unix(0, ns)
+	}
+	if ns := c.lastHeartbeat.Load(); ns != 0 {
+		stats.LastHeartbeatAt = time.Unix(0, ns)
+	}
+	stats.LastCompleteFlushAt = c.lastCompleteFlushAt
+}
+
 // GetDeltaLen returns the total number of changes
 // that are pending across all subscriptions.
 // Satisfies Source interface.
@@ -300,6 +407,10 @@ func (c *feedCore) buildSyncerConfig(host string, port uint16) replication.Binlo
 		// log; we report rotations on the status block instead. See
 		// syncerQuietMessages.
 		Logger: newDemotingLogger(c.logger, syncerQuietMessages),
+		// Zero (the default) requests no heartbeats; see
+		// ClientConfig.HeartbeatPeriod. The read loops skip any that arrive
+		// (feedCore.received).
+		HeartbeatPeriod: c.heartbeatPeriod,
 		// Render JSON columns directly from the JSONB byte stream in the
 		// same textual form MySQL produces from SELECT json_col. The
 		// default decoder goes through Go intermediate values + json.Marshal
@@ -324,6 +435,9 @@ func (c *feedCore) buildSyncerConfig(host string, port uint16) replication.Binlo
 		// binlog is dominated by spirit's own writes to the _new table; see
 		// newRowsEventDecodeFunc.
 		RowsEventDecodeFunc: newRowsEventDecodeFunc(c.subs, &c.stopped),
+		// Parsed events the streamer may hold ahead of readStream. Zero
+		// selects go-mysql's default (10240); see ClientConfig.EventCacheCount.
+		EventCacheCount: c.eventCacheCount,
 	}
 }
 
@@ -350,6 +464,14 @@ func (c *feedCore) prepareSyncerConfig() error {
 		c.cfg.TLSConfig = tlsConfig
 	}
 	return nil
+}
+
+// explainConnectErr names a refused post-quantum handshake in a syncer start
+// failure, as the driver does for SQL connections: without it, a server
+// without post-quantum key exchange fails the binlog connection with a bare
+// TLS alert. See dbconn.ExplainPQTLSError.
+func (c *feedCore) explainConnectErr(err error) error {
+	return dbconn.ExplainPQTLSError(c.dbConfig, err)
 }
 
 // processDDLTables notifies processDDL of every table a DDL event names.
@@ -404,7 +526,7 @@ func (c *feedCore) processDDL(schema, table string, foreignKeysOnly bool) {
 					// crash the stream reader.
 					continue
 				}
-				if tsub.SchemaName == schema && tsub.TableName == table && (i == 0 || !foreignKeysOnly) {
+				if id := tsub.ID(); id.Schema == schema && id.Name == table && (i == 0 || !foreignKeysOnly) {
 					matchFound = true
 					break
 				}
@@ -417,21 +539,21 @@ func (c *feedCore) processDDL(schema, table string, foreignKeysOnly bool) {
 			return
 		}
 	}
-	if c.fatalError(FatalReasonSchemaChange) {
+	if c.fatalError(contract.FatalReasonSchemaChange) {
 		c.logger.Error("table definition changed, cancelling operation", "schema", schema, "table", table)
 	}
 }
 
 // fatalError is called from within the readStream goroutine when a truly fatal
 // condition occurs, with reason distinguishing DDL on a watched table
-// (FatalReasonSchemaChange) from stream failures such as an unrecoverable
+// (contract.FatalReasonSchemaChange) from stream failures such as an unrecoverable
 // stream error, minimal RBR detection, or a fatal rows event error
-// (FatalReasonStreamError). It returns true if the caller acknowledged the
+// (contract.FatalReasonStreamError). It returns true if the caller acknowledged the
 // error (i.e. the cancel function was called and acted upon).
 //
 // IMPORTANT: This method must NOT call Close() because Close() calls
 // streamWG.Wait(), which would deadlock since readStream is the caller.
-func (c *feedCore) fatalError(reason FatalReason) bool {
+func (c *feedCore) fatalError(reason contract.FatalReason) bool {
 	if c.callerCancelFunc != nil {
 		return c.callerCancelFunc(reason)
 	}
@@ -507,7 +629,7 @@ func (c *feedCore) Close() {
 //
 // For the GTID client the second pass is what makes the resume coordinate
 // cover the GTIDs the first flush itself generated.
-func (c *feedCore) flushUnderTableLock(ctx context.Context, locks []*dbconn.TableLock, flush flushFunc, blockWait func(context.Context) error) error {
+func (c *feedCore) flushUnderTableLock(ctx context.Context, locks []contract.TableLock, flush flushFunc, blockWait func(context.Context) error) error {
 	if len(locks) == 0 {
 		// Flushing "under lock" without any lock would silently execute the
 		// statements outside the locks the caller believes are held.
@@ -525,7 +647,7 @@ func (c *feedCore) flushUnderTableLock(ctx context.Context, locks []*dbconn.Tabl
 }
 
 // recordFlush captures what this flush left behind (for FlushResidual) and
-// how long it took on how many changes (for FeedStats). Recorded whether or
+// how long it took on how many changes (for contract.FeedStats). Recorded whether or
 // not every change could be flushed: a flush that could not drain everything
 // is exactly the case a caller watching for a feed losing ground needs to see.
 //
@@ -540,6 +662,9 @@ func (c *feedCore) recordFlush(start time.Time, batch int, complete bool) {
 	c.lastFlushDuration = time.Since(start)
 	c.lastFlushRows = batch
 	c.lastFlushComplete = complete
+	if complete {
+		c.lastCompleteFlushAt = c.lastFlushAt
+	}
 }
 
 // lastFlushWasComplete reports whether the most recent flush drained every
@@ -689,7 +814,7 @@ func (c *feedCore) runPeriodicFlush(ctx context.Context, interval time.Duration,
 					return
 				}
 				c.logger.Error("error flushing parked subscription", "error", err)
-				if c.fatalError(FatalReasonFlushError) {
+				if c.fatalError(contract.FatalReasonFlushError) {
 					return
 				}
 			}
@@ -709,7 +834,7 @@ func (c *feedCore) runPeriodicFlush(ctx context.Context, interval time.Duration,
 			// stays where it is, so every later pass would fail the same
 			// way while the checkpoint falls further behind the binlog
 			// retention window. Stop the caller rather than carry on.
-			if c.fatalError(FatalReasonFlushError) {
+			if c.fatalError(contract.FatalReasonFlushError) {
 				return
 			}
 		}
@@ -819,7 +944,13 @@ func (c *feedCore) processRowsEvent(ev *replication.BinlogEvent, e *replication.
 		return fmt.Errorf("%w for table %s.%s", unsupportedRowsEventError(ev.Header.EventType), string(e.Table.Schema), string(e.Table.Table))
 	}
 
-	tbl := sub.Tables()[0]
+	// AddSubscription only registers subscriptions built from a
+	// *table.TableInfo, so this cannot fail for them; the check covers a
+	// subscription registered some other way.
+	tbl, err := table.AsTableInfo(sub.Tables()[0])
+	if err != nil {
+		return fmt.Errorf("decoding binlog rows: subscription %w", err)
+	}
 
 	// Decode ENUM ordinals / SET bitmasks back to their string form and
 	// re-pad BINARY(N) values (MySQL strips trailing 0x00 from the row

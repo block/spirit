@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -311,6 +312,22 @@ func getTLSConfigName(mode string) string {
 	}
 }
 
+// sqlMode is the sql_mode of every spirit session, and strictSQLMode the
+// modes DBConfig.StrictSQLMode adds to it. See newDSN for why spirit sets
+// sql_mode at all, and DBConfig.StrictSQLMode for when a caller wants strict.
+const (
+	sqlMode       = "NO_AUTO_VALUE_ON_ZERO"
+	strictSQLMode = "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION"
+)
+
+// sessionSQLMode returns the quoted sql_mode value newDSN sets for config.
+func sessionSQLMode(config *DBConfig) string {
+	if config.StrictSQLMode {
+		return `"` + sqlMode + "," + strictSQLMode + `"`
+	}
+	return `"` + sqlMode + `"`
+}
+
 // newDSN returns a new DSN to be used to connect to MySQL.
 // It accepts a DSN as input and appends TLS configuration
 // based on the provided configuration and host detection.
@@ -399,12 +416,18 @@ func newDSN(dsn string, config *DBConfig) (string, error) {
 	// auto-inc value). NO_AUTO_VALUE_ON_ZERO is otherwise a no-op (it
 	// only affects literal-0 inserts into AUTO_INCREMENT columns), so it
 	// is safe to enable on every connection — copier, checksum recopy,
-	// binlog applier.
+	// binlog applier. A caller that runs native DDL with whatever algorithm
+	// the server picks adds strict mode with DBConfig.StrictSQLMode.
 	if cfg.Params == nil {
 		cfg.Params = make(map[string]string)
 	}
-	cfg.Params["sql_mode"] = `"NO_AUTO_VALUE_ON_ZERO"`
+	cfg.Params["sql_mode"] = sessionSQLMode(config)
 	cfg.Params["time_zone"] = `"+00:00"`
+	if config.ServerTimeZone {
+		// The driver sends each param as SET name=value, so this copies
+		// the global value into the session.
+		cfg.Params["time_zone"] = "@@GLOBAL.time_zone"
+	}
 	cfg.Params["innodb_lock_wait_timeout"] = strconv.Itoa(config.InnodbLockWaitTimeout)
 	cfg.Params["lock_wait_timeout"] = strconv.Itoa(config.LockWaitTimeout)
 	cfg.Params["range_optimizer_max_mem_size"] = strconv.FormatInt(config.RangeOptimizerMaxMemSize, 10)
@@ -421,15 +444,20 @@ func newDSN(dsn string, config *DBConfig) (string, error) {
 	// and its default-off are gone — so the blue/green and Aurora-failover
 	// protection spirit used to opt into is now simply how the driver behaves.
 	cfg.InterpolateParams = config.InterpolateParams
-	// Report tinyint(1) as an integer rather than a bool. The (1) is a display
-	// width, not a range — the column holds the whole signed tinyint range —
-	// but the driver maps every signed tinyint(1) to a Go bool by default,
-	// collapsing any non-zero value to true. The copier reads rows back into
-	// Go to build its INSERT, so that collapse would write 1 in place of a
-	// stored 2, and the information is gone by the time spirit sees the value:
-	// no amount of care further up can recover it.
-	if err := cfg.Apply(mysql.TinyInt1IsBool(false)); err != nil {
-		return "", fmt.Errorf("could not disable tinyInt1IsBool: %w", err)
+	// Use the server's max_allowed_packet as the driver's packet limit
+	// instead of the driver's fixed 64 MiB default, unless the DSN sets a
+	// different value. A DSN that sets exactly the default (67108864) cannot
+	// be told apart from one that sets nothing, so it also reads the server's.
+	// Spirit writes a row as one VALUES tuple, so a row with a large blob can
+	// render a statement over 64 MiB that the server would accept, and the
+	// driver refused it with ErrPktTooLarge on every retry whatever the server
+	// was set to. With 0 the driver reads @@max_allowed_packet when it
+	// connects (one query per new connection), so raising the server variable
+	// is the whole remedy, and a statement over it still fails fast in the
+	// driver with ErrPktTooLarge rather than as a connection the server
+	// closed mid-write.
+	if cfg.MaxAllowedPacket == mysql.NewConfig().MaxAllowedPacket {
+		cfg.MaxAllowedPacket = 0
 	}
 	// Allow cleartext password authentication only when the connection is
 	// actually encrypted (required for AWS RDS IAM auth, safe because the
@@ -441,6 +469,12 @@ func newDSN(dsn string, config *DBConfig) (string, error) {
 	// in the clear over a plaintext connection.
 	cfg.AllowCleartextPasswords = cfg.TLSConfig != "" && cfg.TLSConfig != tlsDisabledConfigName
 	cfg.AllowNativePasswords = true
+	// The driver enforces the requirement, and rejects the DSN when its TLS
+	// settings could connect without it. A DSN that already asks for it keeps
+	// it whatever the config says.
+	if config.RequirePQTLS {
+		cfg.RequirePQTLS = true
+	}
 
 	return cfg.FormatDSN(), nil
 }
@@ -518,6 +552,9 @@ func newWithConnectTimeout(ctx context.Context, inputDSN string, config *DBConfi
 		configNorm.TLSMode = strings.ToUpper(config.TLSMode)
 		config = &configNorm
 	}
+	if err := checkPQTLSMode(config); err != nil {
+		return nil, err
+	}
 	dsn, err := newDSN(inputDSN, config)
 	if err != nil {
 		return nil, err
@@ -540,7 +577,7 @@ func newWithConnectTimeout(ctx context.Context, inputDSN string, config *DBConfi
 	// For PREFERRED mode, implement fallback behavior
 	if config.TLSMode == "PREFERRED" {
 		// First try with TLS
-		db, err := sql.Open(DriverName, dsn)
+		db, err := openPool(dsn)
 		if err == nil {
 			if pingErr := pingWithTimeout(ctx, db, timeout); pingErr == nil {
 				// TLS connection successful
@@ -559,7 +596,7 @@ func newWithConnectTimeout(ctx context.Context, inputDSN string, config *DBConfi
 					"connection_type", connectionType)
 			}
 		} else {
-			// sql.Open only validates the DSN; a non-nil error here means the
+			// openPool only parses the DSN; a non-nil error here means the
 			// DSN itself is bad, so there is nothing to ping or fall back to.
 			return nil, fmt.Errorf("failed to open %s connection: %w", connectionType, err)
 		}
@@ -577,7 +614,7 @@ func newWithConnectTimeout(ctx context.Context, inputDSN string, config *DBConfi
 			return nil, fmt.Errorf("failed to create fallback DSN for %s connection: %w", connectionType, err)
 		}
 
-		db, err = sql.Open(DriverName, fallbackDSN)
+		db, err = openPool(fallbackDSN)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open fallback %s connection: %w", connectionType, err)
 		}
@@ -589,7 +626,7 @@ func newWithConnectTimeout(ctx context.Context, inputDSN string, config *DBConfi
 	}
 
 	// For all other modes, use standard connection
-	db, err = sql.Open(DriverName, dsn)
+	db, err = openPool(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open %s connection: %w", connectionType, err)
 	}
@@ -612,7 +649,7 @@ func newWithConnectTimeout(ctx context.Context, inputDSN string, config *DBConfi
 // anything the DSN carries.
 //
 // This settles TLS and nothing else. The settings a spirit connection also
-// needs — interpolation, cleartext-password gating, integer tinyint(1) — are
+// needs — interpolation, cleartext-password gating, session variables — are
 // applied by newDSN, so they reach a connection only via [New]. Spirit's own
 // replica path passes this result to [NewWithConnectionType] for exactly that
 // reason; a consumer that opens the result directly owns the rest itself.
@@ -731,6 +768,9 @@ func GetTLSConfigForBinlog(config *DBConfig, host string) (*tls.Config, error) {
 	// exact "DISABLED" check below and into the default branch, which built a
 	// PREFERRED-style TLS config for the binlog connection — that then failed
 	// confusingly against a TLS-less server while the main pool worked.
+	if err := checkPQTLSMode(config); err != nil {
+		return nil, err
+	}
 	if config == nil || strings.ToUpper(config.TLSMode) == "DISABLED" {
 		return nil, nil
 	}
@@ -769,7 +809,109 @@ func GetTLSConfigForBinlog(config *DBConfig, host string) (*tls.Config, error) {
 		tlsConfig.ServerName = host
 	}
 
+	if config.RequirePQTLS {
+		return requirePQTLS(tlsConfig)
+	}
 	return tlsConfig, nil
+}
+
+// errPQTLSMode is returned when DBConfig.RequirePQTLS is set with a TLSMode
+// that allows plaintext or does not verify the server.
+var errPQTLSMode = errors.New("require-pq-tls needs --tls-mode REQUIRED (against an RDS host), VERIFY_CA or VERIFY_IDENTITY")
+
+// checkPQTLSMode rejects DBConfig.RequirePQTLS with a TLSMode that could
+// connect without TLS. PREFERRED falls back to plaintext when the server has
+// no TLS, and DISABLED never uses it. REQUIRED against a host that is not RDS
+// does not verify the server, which the driver and requirePQTLS reject.
+// REQUIRED with a custom CA does not verify the server on the SQL path even
+// against an RDS host, while the binlog path verifies against the RDS roots,
+// so it is refused here with the flags the operator typed.
+func checkPQTLSMode(config *DBConfig) error {
+	if config == nil || !config.RequirePQTLS {
+		return nil
+	}
+	switch strings.ToUpper(config.TLSMode) {
+	case "REQUIRED":
+		if config.TLSCertificatePath != "" {
+			return fmt.Errorf("%w; --tls-mode REQUIRED with --tls-ca does not verify the server, use --tls-mode VERIFY_CA or VERIFY_IDENTITY with --tls-ca", errPQTLSMode)
+		}
+		return nil
+	case "VERIFY_CA", "VERIFY_IDENTITY":
+		return nil
+	}
+	return fmt.Errorf("%w; got %q", errPQTLSMode, config.TLSMode)
+}
+
+// DSNRequiresPQTLS reports whether dsn asks for requirePQTLS itself. The
+// driver enforces it on the SQL connections opened with that DSN, but the
+// binlog connection's TLS config is built from DBConfig alone, so a runner
+// that opens a binlog client for a DSN carries it into DBConfig.RequirePQTLS.
+// A DSN that does not parse reports false; the caller's own parse reports it.
+func DSNRequiresPQTLS(dsn string) bool {
+	cfg, err := mysql.ParseDSN(dsn)
+	return err == nil && cfg.RequirePQTLS
+}
+
+// pqCurves are the key exchanges a connection under RequirePQTLS offers.
+var pqCurves = []tls.CurveID{tls.X25519MLKEM768}
+
+// ExplainPQTLSError explains a binlog connection failure under
+// DBConfig.RequirePQTLS the way the driver explains a refused SQL handshake:
+// a server without post-quantum key exchange answers with a bare
+// handshake_failure or protocol_version alert, which names neither cause. The
+// returned error wraps mysql.ErrNoPQTLS and err. Any other error, or any error
+// without RequirePQTLS, is returned unchanged.
+func ExplainPQTLSError(config *DBConfig, err error) error {
+	if err == nil || config == nil || !config.RequirePQTLS || errors.Is(err, mysql.ErrNoPQTLS) {
+		return err
+	}
+	// crypto/tls creates this with errors.New before sending anything, when
+	// none of the configured groups is enabled in this process.
+	if strings.Contains(err.Error(), "tls: no supported elliptic curves for ECDHE") {
+		return fmt.Errorf("%w (crypto/tls in this process has none of %v enabled; check GODEBUG=tlsmlkem and the Go version): %w", mysql.ErrNoPQTLS, pqCurves, err)
+	}
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "remote error" || opErr.Err == nil {
+		return err
+	}
+	// crypto/tls reports a received alert with an unexported type whose text
+	// comes from the same table as the exported AlertError's.
+	switch opErr.Err.Error() {
+	case tls.AlertError(40).Error(), // handshake_failure
+		tls.AlertError(70).Error(), // protocol_version
+		tls.AlertError(71).Error(): // insufficient_security
+		return fmt.Errorf("%w (server refused a TLS 1.3 handshake offering only %v; it may not support post-quantum key exchange): %w", mysql.ErrNoPQTLS, pqCurves, err)
+	}
+	return err
+}
+
+// requirePQTLS restricts the binlog connection's TLS config to post-quantum
+// key exchanges, as the driver's requirePQTLS does for SQL connections, and
+// confirms after the handshake that one was negotiated. The binlog client
+// refuses to connect to a server without TLS once it has a TLS config.
+func requirePQTLS(c *tls.Config) (*tls.Config, error) {
+	if c == nil {
+		return nil, errPQTLSMode
+	}
+	// Without server authentication an active attacker could terminate TLS
+	// with a post-quantum handshake of its own.
+	if c.InsecureSkipVerify && c.VerifyPeerCertificate == nil && c.VerifyConnection == nil {
+		return nil, fmt.Errorf("%w: the binlog connection's TLS config does not verify the server", errPQTLSMode)
+	}
+	c = c.Clone()
+	c.CurvePreferences = pqCurves
+	c.MinVersion = tls.VersionTLS13
+	verify := c.VerifyConnection
+	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if cs.CurveID != tls.X25519MLKEM768 {
+			return fmt.Errorf("%w (binlog connection negotiated %v)", mysql.ErrNoPQTLS, cs.CurveID)
+		}
+		if verify != nil {
+			return verify(cs)
+		}
+		return nil
+	}
+	return c, nil
 }
 
 // SplitDSNs splits a comma-separated list of DSNs into a slice, trimming

@@ -364,6 +364,11 @@ func TestKeywordFunctionCalls(t *testing.T) {
 			"create table t (v varchar(10) default (left('abc',2)))",
 			"CREATE TABLE `t` (`v` VARCHAR(10) DEFAULT (LEFT('abc', 2)))",
 		},
+		// CHAR() restores as CHAR, not the parser's internal char_func.
+		{
+			"create table t (a varchar(10), h binary(32) as (unhex(sha2(concat(a, char(30)), 256))) stored)",
+			"CREATE TABLE `t` (`a` VARCHAR(10),`h` BINARY(32) GENERATED ALWAYS AS(UNHEX(SHA2(CONCAT(`a`, CHAR(30)), 256))) STORED)",
+		},
 		// Spatial constructors in ordinary expression contexts: broken
 		// before because only POINT was in FunctionNameConflict.
 		{
@@ -797,15 +802,28 @@ func TestOptimizerHints(t *testing.T) {
 	hints = selectStmt.TableHints
 	require.Len(t, hints, 1)
 	require.Equal(t, "set_var", hints[0].HintName.L)
-	require.Equal(t, ast.HintSetVar{VarName: "sql_mode", Value: "ANSI"}, hints[0].HintData)
+	require.Equal(t, ast.HintSetVar{VarName: "sql_mode", Value: "ANSI", Quoted: true}, hints[0].HintData)
 
-	// MySQL hints that the parser recognizes but does not model produce a
-	// warning and are dropped from the AST.
+	// Every MySQL hint is kept in the AST, without a warning.
 	stmt, warns, err := p.Parse("select /*+ BKA(t1), NO_BNL(t2), JOIN_ORDER(t3, t4), MRR(t5 idx1), SEMIJOIN(FIRSTMATCH) */ c1 from t1", "", "")
 	require.NoError(t, err)
-	require.Len(t, warns, 5)
+	require.Empty(t, warns)
 	selectStmt = stmt[0].(*ast.SelectStmt)
-	require.Empty(t, selectStmt.TableHints)
+	require.Len(t, selectStmt.TableHints, 5)
+	names := make([]string, 0, len(selectStmt.TableHints))
+	for _, h := range selectStmt.TableHints {
+		names = append(names, h.HintName.L)
+	}
+	require.Equal(t, []string{"bka", "no_bnl", "join_order", "mrr", "semijoin"}, names)
+
+	// A syntax error in the hint comment keeps the hints before it, with a
+	// warning, as MySQL does.
+	stmt, warns, err = p.Parse("SELECT /*+ BKA(t1) unknown_hint() */ 1", "", "")
+	require.NoError(t, err)
+	require.NotEmpty(t, warns)
+	selectStmt = stmt[0].(*ast.SelectStmt)
+	require.Len(t, selectStmt.TableHints, 1)
+	require.Equal(t, "bka", selectStmt.TableHints[0].HintName.L)
 
 	// TiDB-only hint names are unknown identifiers now, and also warn.
 	stmt, warns, err = p.Parse("select /*+ INL_JOIN(t1, t2), HASH_AGG(), READ_FROM_STORAGE(TIFLASH[t1]) */ c1 from t1", "", "")
@@ -1474,7 +1492,7 @@ func TestWithoutCharsetFlags(t *testing.T) {
 		{"select _utf8mb4'a'", true, "SELECT 'a'", flag | RestoreStringWithoutCharset},
 		{"select _utf8 X'D0B1'", true, "SELECT x'd0b1'", flag | RestoreStringWithoutCharset},
 
-		{"select _utf8mb4'a'", true, "SELECT 'a'", flag | RestoreStringWithoutDefaultCharset},
+		{"select _utf8mb4'a'", true, "SELECT _utf8mb4'a'", flag | RestoreStringWithoutDefaultCharset},
 		{"select _utf8'a'", true, "SELECT _utf8'a'", flag | RestoreStringWithoutDefaultCharset},
 		{"select _utf8'a'", true, "SELECT _utf8'a'", flag | RestoreStringWithoutDefaultCharset},
 		{"select _utf8 X'D0B1'", true, "SELECT _utf8 x'd0b1'", flag | RestoreStringWithoutDefaultCharset},

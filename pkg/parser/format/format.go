@@ -244,6 +244,21 @@ const (
 	// generated-column expressions, for instance. Default SQL restore keeps
 	// user-written parentheses so a statement round-trips as written.
 	RestoreSkipRedundantParentheses
+	// RestoreStringWithoutExplicitDefaultCharset makes RestoreStringWithoutDefaultCharset
+	// also drop a default-charset (_utf8mb4) introducer the query wrote on a
+	// string literal. It is meant for canonicalization paths that must compare
+	// a written _utf8mb4'x' equal to a bare 'x'. It only takes effect together
+	// with RestoreStringWithoutDefaultCharset; on its own a string keeps the
+	// introducer, as it does under DefaultRestoreFlags. Without it,
+	// RestoreStringWithoutDefaultCharset keeps every introducer the query wrote.
+	// It never applies to hex or bit literals: dropping a written introducer
+	// from one changes what the literal means (_utf8mb4 X'61' is a utf8mb4
+	// string, X'61' is binary), so those always keep it.
+	// It also covers a CHARSET the query wrote on a CAST/CONVERT/JSON_VALUE
+	// RETURNING character type: CAST(x AS CHAR CHARACTER SET utf8mb4) restores
+	// with CHARSET utf8mb4 by default, since a bare CAST(x AS CHAR) can take a
+	// different collation, and as a bare CAST(x AS CHAR) under both flags.
+	RestoreStringWithoutExplicitDefaultCharset
 )
 
 const (
@@ -328,6 +343,12 @@ func (rf RestoreFlags) HasStringWithoutDefaultCharset() bool {
 	return rf.has(RestoreStringWithoutDefaultCharset)
 }
 
+// HasStringWithoutExplicitDefaultCharset returns a boolean indicating
+// whether `rf` has `RestoreStringWithoutExplicitDefaultCharset` flag.
+func (rf RestoreFlags) HasStringWithoutExplicitDefaultCharset() bool {
+	return rf.has(RestoreStringWithoutExplicitDefaultCharset)
+}
+
 // HasRestoreBracketAroundBetweenExpr returns a boolean indicating
 // whether `rf` has `RestoreBracketAroundBetweenExpr` flag.
 func (rf RestoreFlags) HasRestoreBracketAroundBetweenExpr() bool {
@@ -380,6 +401,8 @@ type RestoreCtx struct {
 	// operand. Callers must restore the previous value before returning.
 	InUnaryOperation bool
 	CTERestorer
+	// last is the last byte written through the Write methods, or 0.
+	last byte
 }
 
 // NewRestoreCtx returns a new `RestoreCtx`.
@@ -396,7 +419,7 @@ func (ctx *RestoreCtx) WriteKeyWord(keyWord string) {
 	case ctx.Flags.HasKeyWordLowercaseFlag():
 		keyWord = strings.ToLower(keyWord)
 	}
-	_, _ = ctx.In.WriteString(keyWord)
+	ctx.write(keyWord)
 }
 
 // quotedStringEscaper escapes the characters that MySQL cannot take
@@ -443,9 +466,9 @@ func (ctx *RestoreCtx) WriteString(str string) {
 			str = strings.ReplaceAll(str, `\`, `\\`)
 		}
 	}
-	_, _ = ctx.In.WriteString(quotes)
-	_, _ = ctx.In.WriteString(str)
-	_, _ = ctx.In.WriteString(quotes)
+	ctx.write(quotes)
+	ctx.write(str)
+	ctx.write(quotes)
 }
 
 // WriteName writes the name into writer
@@ -468,19 +491,33 @@ func (ctx *RestoreCtx) WriteName(name string) {
 	}
 
 	// use `WriteString` directly instead of `fmt.Fprint` to get a better performance.
-	_, _ = ctx.In.WriteString(quotes)
-	_, _ = ctx.In.WriteString(name)
-	_, _ = ctx.In.WriteString(quotes)
+	ctx.write(quotes)
+	ctx.write(name)
+	ctx.write(quotes)
 }
 
 // WritePlain writes the plain text into writer without any handling.
 func (ctx *RestoreCtx) WritePlain(plainText string) {
-	_, _ = ctx.In.WriteString(plainText)
+	ctx.write(plainText)
 }
 
 // WritePlainf write the plain text into writer without any handling.
 func (ctx *RestoreCtx) WritePlainf(format string, a ...any) {
-	_, _ = fmt.Fprintf(ctx.In, format, a...)
+	ctx.write(fmt.Sprintf(format, a...))
+}
+
+// LastByte returns the last byte written through ctx's Write methods, or 0
+// if nothing has been written yet. Text written to In directly is not seen.
+func (ctx *RestoreCtx) LastByte() byte {
+	return ctx.last
+}
+
+func (ctx *RestoreCtx) write(s string) {
+	if s == "" {
+		return
+	}
+	_, _ = ctx.In.WriteString(s)
+	ctx.last = s[len(s)-1]
 }
 
 // CTERestorer is used by WithClause related nodes restore.

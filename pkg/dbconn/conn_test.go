@@ -37,6 +37,68 @@ func assertDSNConfig(t *testing.T, dsnStr string, user, password, addr, dbName, 
 	require.Equal(t, `"read-committed"`, cfg.Params["transaction_isolation"])
 }
 
+// TestNewDSNStrictSQLMode checks that StrictSQLMode adds strict mode to
+// spirit's sql_mode and leaves the zero-date checks off.
+func TestNewDSNStrictSQLMode(t *testing.T) {
+	config := NewDBConfig()
+	config.StrictSQLMode = true
+	resp, err := newDSN("root:password@tcp(127.0.0.1:3306)/test", config)
+	require.NoError(t, err)
+	cfg, err := mysql.ParseDSN(resp)
+	require.NoError(t, err)
+	require.Equal(t, `"NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION"`, cfg.Params["sql_mode"])
+}
+
+// TestNewDSNServerTimeZone checks that ServerTimeZone gives the session the
+// server's global time_zone instead of UTC.
+func TestNewDSNServerTimeZone(t *testing.T) {
+	config := NewDBConfig()
+	config.ServerTimeZone = true
+	resp, err := newDSN("root:password@tcp(127.0.0.1:3306)/test", config)
+	require.NoError(t, err)
+	cfg, err := mysql.ParseDSN(resp)
+	require.NoError(t, err)
+	require.Equal(t, "@@GLOBAL.time_zone", cfg.Params["time_zone"])
+}
+
+// TestNewDSNMaxAllowedPacket checks that the driver takes its packet limit
+// from the server unless the DSN sets one, and that a connection reads the
+// server's value: the driver's fixed 64 MiB default refused statements the
+// server would accept.
+func TestNewDSNMaxAllowedPacket(t *testing.T) {
+	resp, err := newDSN("root:password@tcp(127.0.0.1:3306)/test", NewDBConfig())
+	require.NoError(t, err)
+	cfg, err := mysql.ParseDSN(resp)
+	require.NoError(t, err)
+	require.Zero(t, cfg.MaxAllowedPacket, "0 means the driver reads @@max_allowed_packet on connect")
+
+	// Applying newDSN to its own output keeps reading from the server.
+	resp, err = newDSN(resp, NewDBConfig())
+	require.NoError(t, err)
+	cfg, err = mysql.ParseDSN(resp)
+	require.NoError(t, err)
+	require.Zero(t, cfg.MaxAllowedPacket)
+
+	resp, err = newDSN("root:password@tcp(127.0.0.1:3306)/test?maxAllowedPacket=1048576", NewDBConfig())
+	require.NoError(t, err)
+	cfg, err = mysql.ParseDSN(resp)
+	require.NoError(t, err)
+	require.Equal(t, 1048576, cfg.MaxAllowedPacket, "a DSN's own value is kept")
+}
+
+// TestMaxAllowedPacketReadFromServer opens a real connection with the
+// limit set to 0, so the driver's read of @@max_allowed_packet on connect
+// must succeed. It is kept apart from TestNewDSNMaxAllowedPacket, which the
+// unit-tls workflow selects by name and runs without a MySQL server.
+func TestMaxAllowedPacketReadFromServer(t *testing.T) {
+	db, err := New(testutils.DSN(), NewDBConfig())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	var serverPacket int64
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT @@max_allowed_packet").Scan(&serverPacket))
+	require.Positive(t, serverPacket)
+}
+
 func TestNewDSN(t *testing.T) {
 	// Start with a basic example
 	dsn := "root:password@tcp(127.0.0.1:3306)/test"
@@ -114,51 +176,12 @@ func TestNewDSNAllowNativePasswords(t *testing.T) {
 		"DSN must not contain allowNativePasswords=false")
 }
 
-func TestNewDSNDisablesTinyInt1IsBool(t *testing.T) {
-	// The driver maps a signed tinyint(1) to a Go bool by default, which
-	// collapses every non-zero value to true. The copier reads rows back into
-	// Go to build its INSERT, so spirit must always ask for integers: a stored
-	// 2 would otherwise be written as 1, and the value is unrecoverable by the
-	// time spirit sees it.
-	//
-	// Assert on the presence of tinyInt1IsBool=false rather than the absence of
-	// =true: the driver's default is true, so FormatDSN only writes the
-	// parameter when it is false. An untouched DSN carries no parameter at all,
-	// which reads as "bool mapping on".
-	inputs := []struct {
-		name string
-		dsn  string
-	}{
-		{"unset", "root:password@tcp(127.0.0.1:3306)/test"},
-		// Spirit requires exact values, so it overrides a caller who asked for
-		// the bool mapping rather than deferring to them.
-		{"caller_asked_for_bool", "root:password@tcp(127.0.0.1:3306)/test?tinyInt1IsBool=true"},
-	}
-
-	for _, tlsMode := range []string{"PREFERRED", "DISABLED"} {
-		for _, input := range inputs {
-			t.Run(tlsMode+"/"+input.name, func(t *testing.T) {
-				config := NewDBConfig()
-				config.TLSMode = tlsMode
-				resp, err := newDSN(input.dsn, config)
-				require.NoError(t, err)
-				require.Contains(t, resp, "tinyInt1IsBool=false",
-					"DSN must disable the driver's tinyint(1)-to-bool mapping")
-
-				// Round-trip it: the flag has to survive parsing, since that is
-				// how the driver actually receives it.
-				cfg, err := mysql.ParseDSN(resp)
-				require.NoError(t, err)
-				require.Contains(t, cfg.FormatDSN(), "tinyInt1IsBool=false")
-			})
-		}
-	}
-}
-
-// TestConnectionReadsTinyInt1AsInteger proves the setting changes what the
-// driver returns, not just what the DSN says. The assertions above check the
-// DSN text; this checks the behavior every connection spirit opens gets, since
-// New is the single door onto newDSN.
+// TestConnectionReadsTinyInt1AsInteger guards the driver's default. The (1) in
+// tinyint(1) is a display width, not a range: the column holds the whole
+// signed tinyint range. The copier reads rows back into Go to build its
+// INSERT, so a driver that mapped tinyint(1) to a Go bool would collapse a
+// stored 2 to 1, unrecoverably. The driver's tinyInt1IsBool option is off by
+// default; this fails if a dependency bump turns it back on.
 func TestConnectionReadsTinyInt1AsInteger(t *testing.T) {
 	testutils.RunSQL(t, "DROP TABLE IF EXISTS conn_tinyint1_scan")
 	testutils.RunSQL(t, "CREATE TABLE conn_tinyint1_scan (id INT NOT NULL PRIMARY KEY, flags TINYINT(1) NOT NULL)")
@@ -447,6 +470,7 @@ func stalledServerWithGreeting(t *testing.T, greeting []byte) string {
 // have no deadline, so New blocked forever; the driver's dial timeout does not
 // help here because the dial itself succeeds.
 func TestNewStalledHandshakeTimesOut(t *testing.T) {
+	t.Parallel()
 	addr := stalledServer(t)
 	dsn := fmt.Sprintf("spirit:spirit@tcp(%s)/test", addr)
 	for _, tlsMode := range []string{"DISABLED", "PREFERRED", "REQUIRED"} {
@@ -490,6 +514,7 @@ func TestNewPreferredFallbackStalledHandshakeTimesOut(t *testing.T) {
 // ping deadline. The dial runs under the ping's context, so taking only the
 // larger of the two would let a slow dial use up the handshake's budget.
 func TestNewAddsDSNTimeoutToDeadline(t *testing.T) {
+	t.Parallel()
 	addr := stalledServer(t)
 	cfg := NewDBConfig()
 	cfg.TLSMode = "DISABLED"

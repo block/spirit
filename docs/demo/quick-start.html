@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<!--
+  The README's quick start animation. Every line of output comes from a real
+  run of the commands shown, against MySQL 8.4 in Docker with one million rows
+  in orders; the animation shows selected lines and compresses the waits.
+  render.cjs drives renderFrame(t) and encodes the GIF. See README.md here.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --page: #15161f; --panel: #1a1d2b; --border: #33395a; --text: #c3cee2;
+    --muted: #778faf; --accent: #77abff; --ok: #00ffc3; --warn: #ffd7a9;
+    --keyword: #daa4f4; --background: #23283d; --foreground: #a5b6d4;
+    --addBackground: #0f3b33;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1100px; height: 620px; background: var(--page); overflow: hidden; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: var(--text); }
+  header { height: 100px; padding: 26px 34px 0; background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.2px; }
+  header p { margin-top: 8px; font-size: 14px; color: var(--muted); }
+  .terminal { position: absolute; left: 34px; right: 34px; top: 124px; height: 440px;
+    background: var(--background); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .bar { height: 36px; padding: 10px 20px; font: 12px ui-monospace, Menlo, monospace; color: var(--muted);
+    background: var(--panel); border-bottom: 1px solid var(--border); }
+  .screen { padding: 18px 20px; font: 14px/22px ui-monospace, Menlo, monospace; color: var(--foreground); white-space: pre; }
+  .cmd { color: var(--accent); font-weight: 700; }
+  .cursor { display: inline-block; width: 8px; height: 17px; margin-bottom: -3px; background: var(--accent); }
+  .info { color: var(--muted); }
+  .warn { color: var(--warn); }
+  .done { color: var(--ok); }
+  .kw { color: var(--keyword); }
+  .added { display: inline-block; width: 100%; background: var(--addBackground); }
+  footer { position: absolute; left: 34px; right: 34px; top: 584px; display: flex; justify-content: space-between; font-size: 13px; }
+  footer .note { color: var(--muted); }
+  .progress { position: absolute; left: 0; bottom: 0; height: 4px; background: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Change a live MySQL table online.</h1>
+  <p>Spirit</p>
+</header>
+<div class="terminal">
+  <div class="bar">shop · MySQL 8.4 · 1,000,000 rows in orders</div>
+  <div class="screen" id="screen"></div>
+</div>
+<footer><span id="caption"></span><span class="note">Real output · selected lines · waits compressed</span></footer>
+<div class="progress" id="progress"></div>
+<script>
+const DSN = "'root:secret@tcp(localhost:3306)/shop'";
+const DIFF = 'spirit diff --source-dsn ' + DSN + ' --target-dir schema/';
+const CONNECT = 'spirit migrate --host localhost:3306 --username root --password secret --database shop \\\n    ';
+
+// Output lines are [class, text]. Each scene clears the screen, types its
+// commands, and prints their output a line at a time.
+const scenes = [
+  {
+    caption: 'Run one statement. Spirit copies the rows, checksums them, then cuts over.',
+    steps: [
+      { cmd: CONNECT + "--statement 'ALTER TABLE orders ADD INDEX idx_status (status)'" },
+      { out: [
+        ['info', 'INFO acquired advisory lock lock_name=shop.orders-37adc019'],
+        ['info', 'INFO scaled read workers up from=0 to=4'],
+        ['info', 'INFO copy rows complete'],
+        ['info', 'INFO lockless checksum pass complete pass_number=1 total_chunks=162 recopies=0'],
+        ['warn', 'WARN Attempting final cut over operation attempt=1 max_retries=3'],
+        ['warn', 'WARN table lock(s) acquired wait=331.25µs'],
+        ['warn', 'WARN table lock released held=11.871667ms'],
+        ['warn', 'WARN final cut over operation complete'],
+        ['done', 'INFO apply complete instant-ddl=false inplace-ddl=false total-chunks=402 total-time=3s'],
+      ] },
+      { hold: 3.5 },
+    ],
+  },
+  {
+    caption: 'Or edit the table in a CREATE TABLE file, and diff prints the statement that gets there.',
+    steps: [
+      { cmd: 'cat schema/orders.sql' },
+      { out: [
+        ['', '<span class="kw">CREATE TABLE</span> `orders` ('],
+        ['', '  `id` bigint NOT NULL AUTO_INCREMENT,'],
+        ['', '  `customer_id` bigint NOT NULL,'],
+        ['', '  `status` varchar(20) NOT NULL,'],
+        ['', '  `total` decimal(10,2) NOT NULL,'],
+        ['added', '  `note` text,'],
+        ['', '  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,'],
+        ['', '  PRIMARY KEY (`id`),'],
+        ['', '  KEY `idx_status` (`status`),'],
+        ['added', '  KEY `idx_customer` (`customer_id`)'],
+        ['', ');'],
+      ], fast: true },
+      { hold: 1.5 },
+      { cmd: DIFF },
+      { out: [
+        ['', '<span class="kw">ALTER TABLE</span> `orders` <span class="kw">ADD COLUMN</span> `note` text NULL AFTER `total`, <span class="kw">ADD INDEX</span> `idx_customer` (`customer_id`);'],
+      ] },
+      { hold: 3.5 },
+    ],
+  },
+  {
+    caption: 'Pass that statement to migrate, and the live table matches the file.',
+    steps: [
+      { cmd: CONNECT + '--statement "$(' + DIFF + ')"' },
+      { out: [
+        ['info', 'INFO acquired advisory lock lock_name=shop.orders-37adc019'],
+        ['info', 'INFO copy rows complete'],
+        ['info', 'INFO lockless checksum pass complete pass_number=1 total_chunks=162 recopies=0'],
+        ['warn', 'WARN final cut over operation complete'],
+        ['done', 'INFO apply complete instant-ddl=false inplace-ddl=false total-chunks=402 total-time=4s'],
+      ] },
+      { hold: 1.2 },
+      { cmd: DIFF },
+      { out: [['done', '-- No schema differences found.']] },
+      { hold: 4 },
+    ],
+  },
+];
+
+const TYPE = 0.022, PAUSE = 0.5, LINE = 0.28, FAST_LINE = 0.06;
+
+// Lay every step out on one timeline, in seconds.
+const timeline = [];
+let clock = 0;
+for (const scene of scenes) {
+  const start = clock;
+  const steps = scene.steps.map(step => {
+    const at = clock;
+    if (step.cmd) clock += step.cmd.length * TYPE + PAUSE;
+    if (step.out) clock += step.out.length * (step.fast ? FAST_LINE : LINE) + 0.3;
+    if (step.hold) clock += step.hold;
+    return { ...step, at };
+  });
+  timeline.push({ caption: scene.caption, start, end: clock, steps });
+}
+window.duration = clock;
+
+const escape = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+window.renderFrame = function (t) {
+  const scene = timeline.find(s => t < s.end) || timeline[timeline.length - 1];
+  let html = '';
+  for (const step of scene.steps) {
+    if (t < step.at) break;
+    const elapsed = t - step.at;
+    if (step.cmd) {
+      const typed = Math.min(step.cmd.length, Math.floor(elapsed / TYPE));
+      const done = typed === step.cmd.length && elapsed >= step.cmd.length * TYPE + PAUSE;
+      html += '<span class="cmd">$ ' + escape(step.cmd.slice(0, typed)) + '</span>';
+      html += done ? '\n' : '<span class="cursor"></span>\n';
+    }
+    if (step.out) {
+      const shown = Math.min(step.out.length, Math.floor(elapsed / (step.fast ? FAST_LINE : LINE)) + 1);
+      for (const [cls, text] of step.out.slice(0, shown)) {
+        const body = cls === '' || cls === 'added' ? text : escape(text);
+        html += '<span class="' + cls + '">' + body + '</span>\n';
+      }
+      if (shown === step.out.length) html += '\n';
+    }
+  }
+  document.getElementById('screen').innerHTML = html;
+  document.getElementById('caption').textContent = scene.caption;
+  document.getElementById('progress').style.width = (100 * Math.min(1, t / window.duration)) + '%';
+};
+window.renderFrame(0);
+</script>
+</body>
+</html>

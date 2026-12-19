@@ -67,19 +67,28 @@ func schemaDiff(table, wantCreate, gotCreate string) (string, error) {
 // or an empty string if the move will accept the target as it stands. It is the
 // comparison the source→target checks use (target_state, resume_state).
 //
-// Two divergences are tolerated, and only these two. Both are a target that is
-// deliberately stricter or leaner than the unsharded source it moves from, so
-// that a declaratively-managed target does not have to mirror artifacts of its
-// source:
+// Three divergences are tolerated, and only these three. The first two are a
+// target that is deliberately stricter or leaner than the unsharded source it
+// moves from, so that a declaratively-managed target does not have to mirror
+// artifacts of its source:
 //
 //   - the source's column-level AUTO_INCREMENT may be absent on the target,
 //     whose ids come from elsewhere (e.g. a Vitess sequence);
 //   - a column the source declares nullable may be NOT NULL on the target — a
 //     shard key, typically, which cannot be NULL in a sharded keyspace.
 //
-// Anything else is a difference, the reverse of either included: a target looser
-// than its source fails, as does any change to types, charset, collation,
-// indexes or constraints. See statement.DiffCreateTables for the
+// The third is a target the move itself leaves part-built: it may lack some or
+// all of the source's deferrable secondary indexes
+// (statement.RemoveDeferredIndexes). A move defers them on new hosts, and
+// restoreSecondaryIndexes adds every missing one back before the checksum, on
+// every run, so a move resumed or retried mid-copy must accept the target it
+// left behind. An index the target has is compared as it is, so a redefined
+// one is still a difference. PRIMARY, UNIQUE, FULLTEXT and SPATIAL indexes,
+// and an index a foreign key can use, are never deferrable.
+//
+// Anything else is a difference, the reverse of the first two included: a
+// target looser than its source fails, as does any change to types, charset,
+// collation, indexes or constraints. See statement.DiffCreateTables for the
 // canonicalization rules underneath.
 //
 // It is exported because "which divergences does a move tolerate" must have
@@ -127,9 +136,75 @@ func schemaDiff(table, wantCreate, gotCreate string) (string, error) {
 // for it. The parameter names below are what prevents that, which is why the
 // option and the argument order never leave this function.
 func TargetSchemaDiff(table, sourceCreate, targetCreate string) (string, error) {
+	diff, _, err := targetSchemaDiffDeferred(table, sourceCreate, targetCreate)
+	return diff, err
+}
+
+// TargetSchemaComparison reports whether a pre-created target schema is
+// compatible with the source under the move's DDL comparison rules.
+type TargetSchemaComparison struct {
+	// Alter reconciles an incompatible target with the source. It is empty
+	// when the comparison accepts the target schema.
+	Alter string
+	// TightenedColumns are source-nullable columns that the accepted target
+	// declares NOT NULL, sorted lexicographically by their spelling on the
+	// target. The slice is nil when there are no accepted tightenings.
+	TightenedColumns []string
+	// DeferredIndexes reports whether accepting the target required allowing
+	// missing deferrable secondary indexes.
+	DeferredIndexes bool
+}
+
+// CompareTargetSchema reports the same DDL verdict as TargetSchemaDiff,
+// along with any nullability tightenings and deferred-index tolerance that
+// apply when the target is accepted. For an incompatible target it returns
+// only the reconciliation SQL.
+//
+// Both DDL inputs must be non-empty SHOW CREATE TABLE output for existing
+// tables. The caller handles missing tables separately. The move still checks
+// live tables, including whether MySQL misreports ENUM or SET members, before
+// copying rows.
+func CompareTargetSchema(tableName, sourceCreate, targetCreate string) (TargetSchemaComparison, error) {
+	return compareTargetSchema(tableName, sourceCreate, targetCreate, true)
+}
+
+// targetSchemaDiffDeferred also reports whether the target matched only after
+// allowing missing deferrable secondary indexes.
+func targetSchemaDiffDeferred(table, sourceCreate, targetCreate string) (string, bool, error) {
+	comparison, err := compareTargetSchema(table, sourceCreate, targetCreate, false)
+	return comparison.Alter, comparison.DeferredIndexes, err
+}
+
+func compareTargetSchema(table, sourceCreate, targetCreate string, collectTightenings bool) (TargetSchemaComparison, error) {
 	diffOpts := moveDiffOptions()
 	diffOpts.IgnoreNotNullRelaxation = true
-	return statement.DiffCreateTables(table, sourceCreate, targetCreate, diffOpts)
+	diff, err := compareTargetDDL(table, sourceCreate, targetCreate, diffOpts, collectTightenings)
+	if err != nil {
+		return TargetSchemaComparison{}, err
+	}
+	if diff.Alter == "" {
+		return TargetSchemaComparison{TightenedColumns: diff.TightenedColumns}, nil
+	}
+	withoutMissing, err := statement.RemoveDeferredIndexes(sourceCreate, targetCreate)
+	if err != nil {
+		return TargetSchemaComparison{}, err
+	}
+	deferredDiff, err := compareTargetDDL(table, withoutMissing, targetCreate, diffOpts, collectTightenings)
+	if err != nil {
+		return TargetSchemaComparison{}, err
+	}
+	if deferredDiff.Alter != "" {
+		return TargetSchemaComparison{Alter: diff.Alter}, nil
+	}
+	return TargetSchemaComparison{TightenedColumns: deferredDiff.TightenedColumns, DeferredIndexes: true}, nil
+}
+
+func compareTargetDDL(table, sourceCreate, targetCreate string, opts *statement.DiffOptions, collectTightenings bool) (statement.CreateTableComparison, error) {
+	if collectTightenings {
+		return statement.CompareCreateTables(table, sourceCreate, targetCreate, opts)
+	}
+	alter, err := statement.DiffCreateTables(table, sourceCreate, targetCreate, opts)
+	return statement.CreateTableComparison{Alter: alter}, err
 }
 
 // moveDiffOptions returns the diff options every move-tables schema comparison

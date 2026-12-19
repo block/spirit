@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/block/spirit/pkg/dbconn"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/table"
 )
 
@@ -24,6 +24,13 @@ import (
 // one of them. With Inner nil, every method is a success-shaped no-op reading
 // from the fields below, which is what a test that only needs the interface
 // satisfied wants.
+//
+// It is not a ParkableSource, so a test that hands it to the lockless checksum
+// gets a feed that settles no hot row, and wrapping a real client in it hides
+// the client's parking. A test that needs a change delivered at a park embeds
+// MockSource and adds VerifyRowAtNextChange itself — scripting an event is
+// specific enough to the test that a hook field here would not save it
+// anything.
 //
 // Recording is under a mutex, so the counters are safe to read while the code
 // under test runs. The configuration fields are not: set them before the source
@@ -46,7 +53,7 @@ type MockSource struct {
 	Pos string
 
 	// FixedStats is what FeedStats reports when Inner is nil.
-	FixedStats FeedStats
+	FixedStats contract.FeedStats
 
 	// DeltaLen is what GetDeltaLen reports, and Residual the first return of
 	// FlushResidual, when Inner is nil. Both default to zero — a feed with
@@ -85,7 +92,7 @@ type MockSource struct {
 
 var _ Source = (*MockSource)(nil)
 
-func (m *MockSource) AddSubscription(currentTable, newTable *table.TableInfo, chunker table.MappedChunker) error {
+func (m *MockSource) AddSubscription(currentTable, newTable contract.Table, chunker table.MappedChunker) error {
 	if m.Inner != nil {
 		return m.Inner.AddSubscription(currentTable, newTable, chunker)
 	}
@@ -139,7 +146,7 @@ func (m *MockSource) Flush(ctx context.Context) error {
 	return nil
 }
 
-func (m *MockSource) FlushUnderTableLock(ctx context.Context, locks []*dbconn.TableLock) error {
+func (m *MockSource) FlushUnderTableLock(ctx context.Context, locks []contract.TableLock) error {
 	m.record(&m.flushes)
 	if m.Inner != nil {
 		return m.Inner.FlushUnderTableLock(ctx, locks)
@@ -207,19 +214,6 @@ func (m *MockSource) AllChangesFlushed() bool {
 	return !m.Pending
 }
 
-// VerifyRowAtNextChange stands in for a stream on which no matching change ever
-// arrives: the caller's budget ends the wait, which is what a row that went
-// quiet looks like. A test that needs a change delivered embeds MockSource and
-// overrides this — scripting an event is specific enough to the test that a
-// hook field here would not save it anything.
-func (m *MockSource) VerifyRowAtNextChange(ctx context.Context, watch RowWatch, verify RowVerifier) error {
-	if m.Inner != nil {
-		return m.Inner.VerifyRowAtNextChange(ctx, watch, verify)
-	}
-	<-ctx.Done()
-	return ctx.Err()
-}
-
 func (m *MockSource) Stop() {
 	m.record(&m.stops)
 	if m.Inner != nil {
@@ -234,7 +228,7 @@ func (m *MockSource) Close() {
 	}
 }
 
-func (m *MockSource) FeedStats() FeedStats {
+func (m *MockSource) FeedStats() contract.FeedStats {
 	if m.Inner != nil {
 		return m.Inner.FeedStats()
 	}

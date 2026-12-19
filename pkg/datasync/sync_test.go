@@ -12,9 +12,9 @@ import (
 
 	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/applier"
-	"github.com/block/spirit/pkg/autoscale"
 	"github.com/block/spirit/pkg/change"
 	"github.com/block/spirit/pkg/checksum"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/flags"
@@ -34,6 +34,11 @@ func TestMain(m *testing.M) {
 	// Run lockless-checksum passes back-to-back in tests so FirstCleanPass /
 	// convergence assertions don't wait on the 1h production pacing.
 	checksum.LocklessMinPassInterval = 0
+	// A mismatched chunk is re-read after DefaultLocklessRetryDelay (5s in
+	// production), so every test that plants a divergence would wait it out
+	// at least once. Set once here, as the migration and move packages do,
+	// so no parallel test mutates it.
+	checksum.DefaultLocklessRetryDelay = 1 * time.Second
 	goleak.VerifyTestMain(m)
 }
 
@@ -476,25 +481,25 @@ func TestFatalErrorConcurrentWithRunSetup(t *testing.T) {
 		runner.lifecycle.SetCancel(func(error) { cancelCalls.Add(1) })
 	})
 	wg.Go(func() {
-		require.True(t, runner.fatalError(change.FatalReasonStreamError))
+		require.True(t, runner.fatalError(contract.FatalReasonStreamError))
 	})
 	wg.Wait()
 
 	// The fatal condition is recorded regardless of which goroutine won,
 	// and the recorded error names the reason class.
 	require.Error(t, runner.fatal())
-	require.ErrorContains(t, runner.fatal(), change.FatalReasonStreamError.String())
+	require.ErrorContains(t, runner.fatal(), contract.FatalReasonStreamError.String())
 
 	// Repeated invocations still report "acted upon" but never
 	// double-cancel or re-record (fatalOnce).
-	require.True(t, runner.fatalError(change.FatalReasonSchemaChange))
+	require.True(t, runner.fatalError(contract.FatalReasonSchemaChange))
 	require.LessOrEqual(t, cancelCalls.Load(), int64(1))
 }
 
 func TestFatalErrorUnsupportedXAReason(t *testing.T) {
 	runner, err := NewRunner(&Sync{})
 	require.NoError(t, err)
-	require.True(t, runner.fatalError(change.FatalReasonUnsupportedXA))
+	require.True(t, runner.fatalError(contract.FatalReasonUnsupportedXA))
 	require.ErrorContains(t, runner.fatal(), "unsupported-xa")
 }
 
@@ -1407,6 +1412,32 @@ func TestSyncDeferSecondaryIndexesE2E(t *testing.T) {
 	h.stop()
 }
 
+// A requirePQTLS in the source DSN reaches the DBConfig the binlog client
+// builds its TLS config from, not only the driver's SQL connections; one in
+// the target DSN reaches the target's. With the default PREFERRED mode the run
+// is then refused before the side that asks for it is dialled.
+func TestSyncDSNRequirePQTLSReachesDBConfig(t *testing.T) {
+	cfg, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	plain := cfg.FormatDSN()
+	cfg.TLSConfig, cfg.RequirePQTLS = "true", true
+	pq := cfg.FormatDSN()
+
+	r, err := NewRunner(&Sync{SourceDSN: pq, TargetDSN: plain})
+	require.NoError(t, err)
+	require.ErrorContains(t, r.Run(t.Context()), "require-pq-tls needs --tls-mode")
+	require.True(t, r.sourceDBConfig.RequirePQTLS)
+	require.False(t, r.targetDBConfig.RequirePQTLS)
+	require.NoError(t, r.Close())
+
+	r, err = NewRunner(&Sync{SourceDSN: plain, TargetDSN: pq})
+	require.NoError(t, err)
+	require.ErrorContains(t, r.Run(t.Context()), "require-pq-tls needs --tls-mode")
+	require.False(t, r.sourceDBConfig.RequirePQTLS)
+	require.True(t, r.targetDBConfig.RequirePQTLS)
+	require.NoError(t, r.Close())
+}
+
 // TestSyncValidate covers the Kong Validate() hook: explicitly-negative
 // numeric/duration flags are rejected at parse time, while zero values
 // (meaning "use the default", filled in by NewRunner) pass. Mirrors
@@ -1947,11 +1978,12 @@ func TestCreateApplierReportsStatsToMetricsSink(t *testing.T) {
 	r.targetDBConfig = dbconn.NewDBConfig()
 	r.target = applier.Target{DB: dstDB, Config: dst, KeyRange: "0"}
 
+	applier.SetStatsEmitTickForTest(t, 10*time.Millisecond)
 	appl, err := r.createApplier()
 	require.NoError(t, err)
 	require.NoError(t, appl.Start(t.Context()))
 	defer func() { require.NoError(t, appl.Stop()) }()
 
-	require.Eventually(t, sink.seen.Load, 3*autoscale.Tick, 50*time.Millisecond,
+	require.Eventually(t, sink.seen.Load, 5*time.Second, 10*time.Millisecond,
 		"the sync's applier never reported its stats to the metrics sink")
 }

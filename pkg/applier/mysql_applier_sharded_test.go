@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/block/mysql"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/testutils"
@@ -589,7 +590,7 @@ func TestShardedApplierUpsertRows(t *testing.T) {
 	// - Update id=2 (user_id=102, even -> shard 0)
 	// - Insert id=3 (user_id=103, odd -> shard 1)
 	// - Insert id=4 (user_id=104, even -> shard 0)
-	upsertRows := []LogicalRow{
+	upsertRows := []contract.LogicalRow{
 		{
 			RowImage:  []any{int64(1), int64(101), "Alice Updated", int64(150)},
 			IsDeleted: false,
@@ -726,7 +727,7 @@ func TestShardedApplierUpsertRowsSkipDeleted(t *testing.T) {
 	require.NoError(t, err)
 
 	// Upsert with deleted rows mixed in
-	upsertRows := []LogicalRow{
+	upsertRows := []contract.LogicalRow{
 		{
 			RowImage:  []any{int64(1), int64(101), "Alice"},
 			IsDeleted: false,
@@ -908,7 +909,7 @@ func TestShardedApplierUpsertRowsEmpty(t *testing.T) {
 	require.NoError(t, err)
 
 	// Upsert with empty rows
-	affectedRows, err := applier.UpsertRows(t.Context(), table.NewColumnMapping(targetTable, targetTable, nil), []LogicalRow{}, nil)
+	affectedRows, err := applier.UpsertRows(t.Context(), table.NewColumnMapping(targetTable, targetTable, nil), []contract.LogicalRow{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), affectedRows)
 }
@@ -991,7 +992,7 @@ func TestShardedApplierUpsertRowsUnderLock(t *testing.T) {
 	lock2, err := dbconn.NewTableLock(ctx, target2DB, []*table.TableInfo{target1Table}, dbconn.NewDBConfig(), slog.Default())
 	require.NoError(t, err)
 
-	upsertRows := []LogicalRow{
+	upsertRows := []contract.LogicalRow{
 		{RowImage: []any{int64(1), int64(101), "Alice"}},   // odd -> shard 1
 		{RowImage: []any{int64(2), int64(102), "Bob"}},     // even -> shard 0
 		{RowImage: []any{int64(3), int64(103), "Charlie"}}, // odd -> shard 1
@@ -1001,7 +1002,7 @@ func TestShardedApplierUpsertRowsUnderLock(t *testing.T) {
 	// Pass the locks deliberately out of shard order: the applier must
 	// match each lock to its shard by the connection it was acquired on,
 	// not by position.
-	locks := []*dbconn.TableLock{lock2, lock1}
+	locks := []contract.TableLock{lock2, lock1}
 	affectedRows, err := applier.UpsertRows(ctx, table.NewColumnMapping(sourceTable, target1Table, nil), upsertRows, locks)
 	require.NoError(t, err)
 	require.Equal(t, int64(4), affectedRows)
@@ -1055,7 +1056,7 @@ func TestShardedApplierDeleteKeysUnderLock(t *testing.T) {
 		{int64(2)},
 		{int64(3)},
 	}
-	affected, err := applier.DeleteKeys(ctx, sourceTable, target1Table, keysToDelete, []*dbconn.TableLock{lock1, lock2})
+	affected, err := applier.DeleteKeys(ctx, sourceTable, target1Table, keysToDelete, []contract.TableLock{lock1, lock2})
 	require.NoError(t, err)
 	// Under lock the per-shard counts are unknown, so the key count is
 	// reported — once, not once per shard — matching single-target MySQLApplier.
@@ -1107,14 +1108,14 @@ func TestShardedApplierUnderLockMissingShardLock(t *testing.T) {
 		require.NoError(t, lock1.Close(ctx))
 	}()
 
-	upsertRows := []LogicalRow{
+	upsertRows := []contract.LogicalRow{
 		{RowImage: []any{int64(2), int64(102), "Bob"}}, // even -> shard 0
 	}
-	_, err = applier.UpsertRows(ctx, table.NewColumnMapping(sourceTable, target1Table, nil), upsertRows, []*dbconn.TableLock{lock1})
+	_, err = applier.UpsertRows(ctx, table.NewColumnMapping(sourceTable, target1Table, nil), upsertRows, []contract.TableLock{lock1})
 	require.ErrorContains(t, err, "no table lock supplied for shard 1")
 
 	keysToDelete := [][]any{{int64(1)}}
-	_, err = applier.DeleteKeys(ctx, sourceTable, target1Table, keysToDelete, []*dbconn.TableLock{lock1})
+	_, err = applier.DeleteKeys(ctx, sourceTable, target1Table, keysToDelete, []contract.TableLock{lock1})
 	require.ErrorContains(t, err, "no table lock supplied for shard 1")
 
 	// Nothing should have been written or deleted anywhere.
@@ -1246,7 +1247,7 @@ func TestShardedApplierRenamedTarget(t *testing.T) {
 	require.NoError(t, err)
 
 	renamed := table.NewColumnMapping(sourceTable, oldTable, nil)
-	rows := []LogicalRow{
+	rows := []contract.LogicalRow{
 		{RowImage: []any{int64(1), int64(101), "odd-one"}},
 		{RowImage: []any{int64(2), int64(102), "even-two"}},
 		{RowImage: []any{int64(3), int64(103), "odd-three"}},

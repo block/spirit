@@ -55,7 +55,7 @@ var columnFieldsNotCompared = map[string]string{
 	// not part of the column's logical definition, so comparing it is meaningless.
 	"Raw": "raw parser AST pointer, not part of logical column definition",
 	// Column-level CHECK is hoisted into table-level CreateTable.Constraints by
-	// the parser (columnCheckNormalizer) and diffed by diffConstraints instead —
+	// the parser (columnCheckCanonicalizer) and diffed by diffConstraints instead —
 	// see the comment on columnExtendedAttributesEqual. So it is intentionally not
 	// part of per-column equality.
 	"Checks": "hoisted to table-level Constraints; diffed by diffConstraints, not here",
@@ -66,15 +66,15 @@ var columnFieldsNotCompared = map[string]string{
 	"Options": "catch-all map for unmodeled options; currently not compared by Diff",
 	// Column-level UNIQUE is representation, not state: MySQL canonicalizes it
 	// into a table-level UNIQUE KEY, and MODIFY COLUMN cannot express it. It is
-	// materialized into a table-level index by indexNormalizer and diffed by
+	// materialized into a table-level index by indexCanonicalizer and diffed by
 	// diffIndexes instead of being part of per-column equality.
-	"Unique": "materialized into a table-level index by indexNormalizer; diffed by diffIndexes, not here",
+	"Unique": "materialized into a table-level index by indexCanonicalizer; diffed by diffIndexes, not here",
 	// DefaultAsWritten is the literal as the schema spelled it, kept so that
 	// emission writes it back unchanged. Default holds the value MySQL stores
-	// for it (the normalization rules rewrite it to that reading), which is
+	// for it (the canonicalization rules rewrite it to that reading), which is
 	// what equality compares: two spellings of one stored value are the same
 	// column, and must not MODIFY on every run.
-	"DefaultAsWritten": "the written literal, kept for emission; Default is the normalized reading that is compared",
+	"DefaultAsWritten": "the written literal, kept for emission; Default is the canonical reading that is compared",
 }
 
 // TestColumnsEqualAllFieldsAccounted is the primary tripwire: it enumerates the

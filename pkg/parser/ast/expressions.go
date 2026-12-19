@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/block/spirit/pkg/parser/format"
 	"github.com/block/spirit/pkg/parser/opcode"
@@ -1335,6 +1336,12 @@ type UnaryOperationExpr struct {
 
 // Restore implements Node interface.
 func (n *UnaryOperationExpr) Restore(ctx *format.RestoreCtx) error {
+	// MySQL's lexer reads a ! written straight after <, = or > into the
+	// same operator token and then rejects it (a=!b, a<>!b, a<<!b), so a
+	// space must separate them.
+	if n.Op == opcode.Not2 && strings.IndexByte("<=>", ctx.LastByte()) >= 0 {
+		ctx.WritePlain(" ")
+	}
 	if err := n.Op.Restore(ctx); err != nil {
 		return err
 	}

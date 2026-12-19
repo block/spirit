@@ -13,6 +13,7 @@ import (
 )
 
 func TestMoveConnectionBudget(t *testing.T) {
+	t.Parallel()
 	r, err := NewRunner(&Move{})
 	require.NoError(t, err)
 	require.Equal(t, dbconn.DefaultMaxConnections, r.move.MaxConnections)
@@ -36,6 +37,7 @@ func TestMoveConnectionBudget(t *testing.T) {
 // reusing one handle cost one connection per worker. A handle that is both a
 // source and a target is read on both sides at once, so it costs two.
 func TestMoveSharedHandleBudget(t *testing.T) {
+	t.Parallel()
 	r, err := NewRunner(&Move{Common: flags.Common{Threads: 4, MaxConnections: 16}})
 	require.NoError(t, err)
 	db := new(sql.DB) // Identity only; this test performs no database operations.
@@ -44,14 +46,16 @@ func TestMoveSharedHandleBudget(t *testing.T) {
 	require.NoError(t, r.fitReadThreadsToPools())
 	require.Equal(t, 4, r.move.Threads, "a target handle reused three times counts once")
 
-	r.move.Threads = 8
+	r.move.Threads, r.copyThreads = 8, 8
 	r.sources = []sourceInfo{{db: db}}
 	// Each worker now holds two connections on db: 10/2 leaves room for five.
 	require.NoError(t, r.fitReadThreadsToPools())
 	require.Equal(t, 5, r.move.Threads, "a handle shared by a source and a target counts twice")
+	require.Equal(t, 8, r.copyThreads, "a copy reader reads only the source, so it holds one")
 }
 
 func TestMoveTableStatisticsReserve(t *testing.T) {
+	t.Parallel()
 	r, err := NewRunner(&Move{Common: flags.Common{Threads: 4, MaxConnections: 12}})
 	require.NoError(t, err) // Parse-time headroom fits, before table discovery.
 	r.sourceTables = make([]*table.TableInfo, 20)

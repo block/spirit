@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/table"
 )
@@ -27,6 +28,10 @@ const lockedStatementCompletionMargin = 30 * time.Second
 // server but stopped waiting for. The server may have committed
 // it: the caller must check the server state before it acts on the failure.
 var ErrStatementOutcomeUnknown = errors.New("statement outcome unknown")
+
+// TableLock implements contract.TableLock: change feeds and appliers receive it
+// through that interface.
+var _ contract.TableLock = (*TableLock)(nil)
 
 type TableLock struct {
 	db       *sql.DB // the connection pool the lock was acquired on
@@ -45,6 +50,9 @@ type TableLock struct {
 	// discard is set when the session's state could not be restored, so
 	// Close must not return it to the pool.
 	discard bool
+	// acquiredAt is when LOCK TABLES returned. Close logs how long the lock
+	// was held from then.
+	acquiredAt time.Time
 }
 
 // NewTableLock creates a new server wide lock on multiple tables.
@@ -135,18 +143,23 @@ func NewTableLockReferencing(ctx context.Context, db *sql.DB, tables, referenced
 	// We need to lock all the tables we intend to write to while we have the lock.
 	// For each table, we need to lock both the main table and its _new table.
 	logger.Warn("trying to acquire table locks", "timeout", config.LockWaitTimeout)
+	// A LOCK TABLES that is still waiting already blocks new reads and writes
+	// of these tables, so the wait is part of how long the lock blocked them.
+	requested := time.Now()
 	_, err = conn.ExecContext(ctx, lockStmt)
 	lockDone()
 	if err != nil {
-		logger.Warn("failed to acquire table lock(s)", "error", err)
+		logger.Warn("failed to acquire table lock(s)", "error", err, "wait", time.Since(requested))
 		return nil, err
 	}
 
 	// Otherwise we are successful, we still log because
 	// it's a critical function.
-	logger.Warn("table lock(s) acquired")
+	acquiredAt := time.Now()
+	logger.Warn("table lock(s) acquired", "wait", acquiredAt.Sub(requested))
 	acquired = true
 	lock := &TableLock{
+		acquiredAt:        acquiredAt,
 		db:                db,
 		lockConn:          conn,
 		lockPID:           pid,
@@ -200,7 +213,13 @@ func killTableLockBlockers(ctx, lockCtx context.Context, logger *slog.Logger, ki
 // any write to a locked table must go through this lock's own connection.
 // Callers holding locks on multiple servers (e.g. one per shard) use this
 // to match each lock to the target it belongs to.
+//
+// A nil *TableLock returns nil, so a typed nil held in a contract.TableLock
+// is detected rather than dereferenced.
 func (s *TableLock) DB() *sql.DB {
+	if s == nil {
+		return nil
+	}
 	return s.db
 }
 
@@ -224,6 +243,11 @@ func (s *TableLock) DB() *sql.DB {
 // For a lock taken with NewTableLockReferencing, the sessions that block a
 // statement on a referenced table are killed once it has waited the force-kill
 // delay.
+//
+// A statement still running after slowLockedStatementThreshold logs what the
+// locking session is doing and the metadata locks on the server, and logs them
+// again each time its running time doubles. The report logs statement digests, never a
+// statement's text.
 func (s *TableLock) ExecUnderLock(ctx context.Context, stmts ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -290,8 +314,10 @@ func (s *TableLock) execUnderLock(ctx context.Context, inspectWarnings bool, stm
 		}
 		execCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.completionTimeout)
 		stopKill := s.killReferencedBlockers(ctx, execCtx)
+		stopReport := s.reportSlowStatement(execCtx)
 		_, err := s.lockConn.ExecContext(execCtx, stmt)
 		expired := execCtx.Err() != nil
+		stopReport()
 		stopKill()
 		if err == nil && inspectWarnings {
 			// Read the diagnostics before any other statement can replace them.
@@ -361,14 +387,18 @@ func (s *TableLock) Close(ctx context.Context) error {
 	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tableUnlockTimeout)
 	defer cancel()
 	if _, err := conn.ExecContext(unlockCtx, "UNLOCK TABLES"); err != nil {
+		// Discarding the session releases its locks on the server.
+		s.logger.Warn("table lock released by discarding the session", "error", err, "held", time.Since(s.acquiredAt))
 		return errors.Join(err, discardConn(conn))
 	}
+	held := time.Since(s.acquiredAt)
 	if s.discard {
+		s.logger.Warn("table lock released", "held", held)
 		return discardConn(conn)
 	}
 	err := conn.Close()
 	if err == nil {
-		s.logger.Warn("table lock released")
+		s.logger.Warn("table lock released", "held", held)
 	}
 	return err
 }

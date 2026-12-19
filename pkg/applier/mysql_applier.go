@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/metrics"
@@ -57,6 +59,22 @@ type MySQLApplier struct {
 	pendingMutex      sync.Mutex
 	callbacksInFlight int          // claimed work whose callback has not returned yet; guarded by pendingMutex
 	nextWorkID        atomic.Int64 // Atomic counter for work IDs
+
+	// abandonedWork counts, per workID, the sibling chunklets still
+	// outstanding when a chunklet error claimed the work. Their completions
+	// arrive after the pendingWork entry is gone; this lets the coordinator
+	// recognise them as the tail of a failure it already reported instead of
+	// logging each as an anomaly. An entry is deleted when its last sibling
+	// arrives. If Apply is cancelled before it sent every chunklet of that
+	// work, the unsent ones never arrive and the entry stays: one int per
+	// failed work, for the life of the applier. Guarded by pendingMutex.
+	abandonedWork map[int64]int
+
+	// contendedAttempts counts the RetryableTransaction calls on the copy
+	// path, halves included, that gave up with lock contention and that
+	// insertChunkletRows then backed off and retried. Tests read it to prove
+	// the contention path ran.
+	contendedAttempts atomic.Int64
 
 	// Context management
 	cancelFunc context.CancelFunc
@@ -189,12 +207,13 @@ func New(targets []Target, cfg *ApplierConfig) (*MySQLApplier, error) {
 	}
 
 	return &MySQLApplier{
-		shards:      shards,
-		targets:     targets,
-		logger:      cfg.Logger,
-		metricsSink: cfg.MetricsSink,
-		unsharded:   len(shards) == 1 && shards[0].keyRange.coversAll(),
-		pendingWork: make(map[int64]*pendingWork),
+		shards:        shards,
+		targets:       targets,
+		logger:        cfg.Logger,
+		metricsSink:   cfg.MetricsSink,
+		unsharded:     len(shards) == 1 && shards[0].keyRange.coversAll(),
+		pendingWork:   make(map[int64]*pendingWork),
+		abandonedWork: make(map[int64]int),
 	}, nil
 }
 
@@ -536,7 +555,8 @@ func (a *MySQLApplier) ActiveWriteWorkers() int {
 }
 
 // Stats returns a point-in-time snapshot of the write pipeline, aggregated
-// across shards: queue depth/cap are summed, and active workers is the sum of
+// across shards: queue depth/cap are summed, the fullest shard's buffer is
+// reported alongside them, and active workers is the sum of
 // each shard's pool count — goroutines currently running, which during a shrink
 // can briefly exceed the number of quit channels the pool still tracks, since a
 // retired worker is removed from quits before it returns. The embedded mutex is
@@ -544,10 +564,15 @@ func (a *MySQLApplier) ActiveWriteWorkers() int {
 // restart; len/cap on a closed channel are safe.
 func (a *MySQLApplier) Stats() Stats {
 	a.Lock()
-	var queueDepth, queueCap int
+	var queueDepth, queueCap, fullestDepth, fullestCap int
 	for _, shard := range a.shards {
-		queueDepth += len(shard.chunkletBuffer)
-		queueCap += cap(shard.chunkletBuffer)
+		depth, capacity := len(shard.chunkletBuffer), cap(shard.chunkletBuffer)
+		queueDepth += depth
+		queueCap += capacity
+		// depth/capacity > fullestDepth/fullestCap, without dividing.
+		if capacity > 0 && (fullestCap == 0 || depth*fullestCap > fullestDepth*capacity) {
+			fullestDepth, fullestCap = depth, capacity
+		}
 	}
 	a.Unlock()
 
@@ -557,19 +582,21 @@ func (a *MySQLApplier) Stats() Stats {
 
 	t := a.timings.percentiles()
 	return Stats{
-		QueueDepth:      queueDepth,
-		QueueCap:        queueCap,
-		PendingWork:     pending,
-		ActiveWorkers:   a.ActiveWriteWorkers(),
-		RowsPerChunklet: a.splits.mean(),
-		QueueWaitP50:    t.queueWaitP50,
-		QueueWaitP90:    t.queueWaitP90,
-		BuildTimeP50:    t.buildP50,
-		BuildTimeP90:    t.buildP90,
-		WriteTimeP50:    t.writeP50,
-		WriteTimeP90:    t.writeP90,
-		HandoffP50:      t.handoffP50,
-		HandoffP90:      t.handoffP90,
+		QueueDepth:        queueDepth,
+		QueueCap:          queueCap,
+		FullestShardDepth: fullestDepth,
+		FullestShardCap:   fullestCap,
+		PendingWork:       pending,
+		ActiveWorkers:     a.ActiveWriteWorkers(),
+		RowsPerChunklet:   a.splits.mean(),
+		QueueWaitP50:      t.queueWaitP50,
+		QueueWaitP90:      t.queueWaitP90,
+		BuildTimeP50:      t.buildP50,
+		BuildTimeP90:      t.buildP90,
+		WriteTimeP50:      t.writeP50,
+		WriteTimeP90:      t.writeP90,
+		HandoffP50:        t.handoffP50,
+		HandoffP90:        t.handoffP90,
 	}
 }
 
@@ -693,9 +720,9 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 				return 0, time.Since(buildStart), fmt.Errorf("failed to convert value to datum for column %s: %w", sourceColumnNames[i], err)
 			}
 			// datum.String() returns a complete pre-escaped SQL literal
-			// (NULL, a numeric, 0x… hex, or a "..."-quoted string). Safe
-			// to concatenate into the VALUES clause as-is — see the
-			// contract on Datum.String.
+			// (NULL, a numeric, a _binary literal, or a "..."-quoted
+			// string). Safe to concatenate into the VALUES clause as-is —
+			// see the contract on Datum.String.
 			values[i] = datum.String()
 		}
 		valuesClauses = append(valuesClauses, "("+strings.Join(values, ", ")+")")
@@ -704,10 +731,9 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 	// Build the INSERT statement — target columns, with renames applied.
 	// Note: We use just the table name, not the fully qualified name, because
 	// the database connection (shard.writeDB) already determines which database to write to
-	query := fmt.Sprintf("INSERT IGNORE INTO %s (%s) VALUES %s",
+	insertPrefix := fmt.Sprintf("INSERT IGNORE INTO %s (%s) VALUES ",
 		mapping.TargetTable().QuotedTableName,
 		targetColumnList,
-		strings.Join(valuesClauses, ", "),
 	)
 
 	buildTime := time.Since(buildStart)
@@ -716,12 +742,112 @@ func (a *MySQLApplier) writeChunklet(ctx context.Context, shard *shardTarget, ch
 		"rowCount", len(chunkletData.rows), "table", mapping.TargetTable().TableName)
 
 	// Execute the batch insert on this shard's database
-	result, err := dbconn.RetryableTransaction(ctx, shard.writeDB, dbconn.IgnoreDupKeyWarnings, shard.dbConfig, query)
+	result, err := a.insertChunkletRows(ctx, shard, insertPrefix, valuesClauses, 0, nil)
 	if err != nil {
 		return 0, buildTime, fmt.Errorf("failed to execute chunklet insert on shard %d: %w", shard.shardID, err)
 	}
 
 	return result, buildTime, nil
+}
+
+// insertChunkletRows writes rows (rendered VALUES tuples) with one INSERT
+// IGNORE through RetryableTransaction, and degrades instead of failing when
+// that statement keeps losing to lock contention: a deadlock (1213) or a lock
+// wait timeout (1205).
+//
+// The contention comes from the change feed: its flushes REPLACE rows into the
+// same table, and on every UNIQUE secondary index both statements take
+// next-key locks during duplicate detection, in their own row order. A large
+// INSERT IGNORE overlaps many concurrent REPLACE batches, so it can lose
+// RetryableTransaction's MaxRetries attempts in a row. MaxRetries is not
+// raised for this: it is also the cutover attempt budget. Instead, once
+// RetryableTransaction gives up with contention, this backs off (jittered)
+// and tries again, until ctx ends. writeChunklet caps ctx at chunkTaskTimeout,
+// so a lock that is never released still fails the chunklet.
+//
+// What it tries again depends on the error:
+//
+//   - A deadlock is detected as soon as the cycle forms, so it says the
+//     statement overlapped a flush. The rows are split in half and each half
+//     is written as its own statement. A smaller statement holds fewer locks
+//     for less time, so it overlaps fewer flushes and loses less work when it
+//     is the victim. Each half starts at the shortest backoff: the flush it
+//     lost to finishes in milliseconds, so splitting, not waiting, is what
+//     makes the next attempt likely to succeed. A single row that still
+//     deadlocks is retried with a growing backoff.
+//   - A lock wait timeout means one lock stayed held for
+//     innodb_lock_wait_timeout seconds, for example a flush batch that was
+//     itself queued behind other writes. The same rows are retried after the
+//     backoff, without splitting: the halves would wait on the same lock, one
+//     full lock wait per level, and the row behind it would still not be
+//     written any sooner.
+//
+// Committing the halves separately is safe: the chunklets of one chunk already
+// commit independently, and the copier only reports the chunk complete, and so
+// only advances its checkpoint past it, once every row was written. A run
+// that fails part way re-copies the chunk, and INSERT IGNORE skips the rows
+// already there.
+//
+// contention is the contention error that made the caller split rows off
+// (nil for the whole chunklet). It is kept, and replaced by any later one, so
+// that when ctx ends the returned error names the contention that kept the
+// rows unwritten, not just the deadline.
+func (a *MySQLApplier) insertChunkletRows(ctx context.Context, shard *shardTarget, insertPrefix string, rows []string, depth int, contention error) (int64, error) {
+	for attempt := 0; ; attempt++ {
+		affected, err := dbconn.RetryableTransaction(ctx, shard.writeDB, dbconn.IgnoreDupKeyWarnings, shard.dbConfig, insertPrefix+strings.Join(rows, ", "))
+		if err == nil {
+			return affected, nil
+		}
+		if !dbconn.IsLockContentionError(err) {
+			// ctx usually ends during an attempt, mid lock wait: report the
+			// contention that kept the rows unwritten, not just the deadline.
+			if contention != nil && ctx.Err() != nil {
+				return 0, contentionGiveUp(contention, err)
+			}
+			return affected, err
+		}
+		contention = err
+		a.contendedAttempts.Add(1)
+		split := dbconn.IsDeadlockError(err) && len(rows) > 1
+		if depth == 0 && attempt == 0 {
+			a.logger.Warn("chunklet insert lost repeatedly to lock contention; backing off and retrying",
+				"shardID", shard.shardID, "rowCount", len(rows), "split", split, "error", err)
+		}
+		select {
+		case <-time.After(chunkletContentionBackoff(attempt)):
+		case <-ctx.Done():
+			return 0, contentionGiveUp(err, ctx.Err())
+		}
+		if split {
+			mid := len(rows) / 2
+			first, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[:mid], depth+1, contention)
+			if err != nil {
+				return 0, err
+			}
+			second, err := a.insertChunkletRows(ctx, shard, insertPrefix, rows[mid:], depth+1, contention)
+			if err != nil {
+				return 0, err
+			}
+			return first + second, nil
+		}
+	}
+}
+
+// contentionGiveUp is the error insertChunkletRows returns when ctx ends
+// while it is retrying contention: one line, matching errors.Is and errors.As
+// for both the contention error and the error ctx ended with.
+func contentionGiveUp(contention, err error) error {
+	return fmt.Errorf("gave up after lock contention: %w; %w", contention, err)
+}
+
+// chunkletContentionBackoff is the delay insertChunkletRows waits after the
+// attempt-th consecutive contended attempt on the same rows, before it writes
+// the halves or retries the rows: 10-20ms at first, doubling to a 1-2s
+// ceiling. The jitter keeps two contended chunklets from retrying in lockstep.
+// A var so tests can shorten it.
+var chunkletContentionBackoff = func(attempt int) time.Duration {
+	base := min(20*time.Millisecond<<min(attempt, 7), 2*time.Second)
+	return base/2 + time.Duration(rand.Int64N(int64(base/2)+1))
 }
 
 // feedbackCoordinator tracks chunklet completions from all shards and invokes callbacks when work is done.
@@ -739,6 +865,20 @@ func (a *MySQLApplier) feedbackCoordinator(ctx context.Context) {
 		a.pendingMutex.Lock()
 		pending, exists := a.pendingWork[completion.workID]
 		if !exists {
+			// A sibling of a chunklet whose error already claimed the work:
+			// the failure was reported once, through the callback, and this
+			// completion is its expected tail.
+			if remaining, abandoned := a.abandonedWork[completion.workID]; abandoned {
+				if remaining <= 1 {
+					delete(a.abandonedWork, completion.workID)
+				} else {
+					a.abandonedWork[completion.workID] = remaining - 1
+				}
+				a.pendingMutex.Unlock()
+				a.logger.Debug("feedbackCoordinator received completion for work that already failed",
+					"workID", completion.workID, "error", completion.err)
+				return
+			}
 			a.pendingMutex.Unlock()
 			// On shutdown, Apply's ctx-cancel cleanup deletes pendingWork while
 			// chunklets are still in flight; their completions then arrive here
@@ -765,6 +905,9 @@ func (a *MySQLApplier) feedbackCoordinator(ctx context.Context) {
 		//      has finished running.
 		if completion.err != nil {
 			callback := pending.callback
+			if outstanding := pending.totalChunklets - pending.completedChunklets - 1; outstanding > 0 {
+				a.abandonedWork[completion.workID] = outstanding
+			}
 			delete(a.pendingWork, completion.workID)
 			a.callbacksInFlight++
 			a.pendingMutex.Unlock()
@@ -855,16 +998,18 @@ func (a *MySQLApplier) feedbackCoordinator(ctx context.Context) {
 // every lock must belong to a shard; anything else is a caller bug (typically a
 // lock taken on a different server than this applier writes to) and is an
 // error returned before anything is executed.
-func (a *MySQLApplier) resolveShardLocks(locks []*dbconn.TableLock) (map[int]*dbconn.TableLock, error) {
+func (a *MySQLApplier) resolveShardLocks(locks []contract.TableLock) (map[int]contract.TableLock, error) {
 	if len(locks) == 0 {
 		return nil, nil
 	}
 	// Index the locks by the connection they were acquired on. Several shards
 	// may share one connection (and so one lock); two locks on one connection
 	// are ambiguous and refused.
-	lockByDB := make(map[*sql.DB]*dbconn.TableLock, len(locks))
+	lockByDB := make(map[*sql.DB]contract.TableLock, len(locks))
 	for i, lock := range locks {
-		if lock == nil {
+		// lock.DB() == nil also catches a typed nil (a nil *dbconn.TableLock
+		// held in the interface), which lock == nil does not.
+		if lock == nil || lock.DB() == nil {
 			return nil, fmt.Errorf("table lock %d is nil", i)
 		}
 		shardID := slices.IndexFunc(a.shards, func(s *shardTarget) bool { return s.writeDB == lock.DB() })
@@ -876,7 +1021,7 @@ func (a *MySQLApplier) resolveShardLocks(locks []*dbconn.TableLock) (map[int]*db
 		}
 		lockByDB[lock.DB()] = lock
 	}
-	shardLocks := make(map[int]*dbconn.TableLock, len(a.shards))
+	shardLocks := make(map[int]contract.TableLock, len(a.shards))
 	for _, shard := range a.shards {
 		lock := lockByDB[shard.writeDB]
 		if lock == nil {
@@ -902,7 +1047,7 @@ func (a *MySQLApplier) resolveShardLocks(locks []*dbconn.TableLock) (map[int]*db
 // targetTable may be nil, meaning the same name as sourceTable. A different
 // name is used by migrations (the `_new` table) and by the reverse feed of a
 // sharded-source move, which writes back to the source's retired `_old` tables.
-func (a *MySQLApplier) DeleteKeys(ctx context.Context, sourceTable, targetTable *table.TableInfo, keys [][]any, locks []*dbconn.TableLock) (int64, error) {
+func (a *MySQLApplier) DeleteKeys(ctx context.Context, sourceTable, targetTable *table.TableInfo, keys [][]any, locks []contract.TableLock) (int64, error) {
 	if len(keys) == 0 {
 		return 0, nil
 	}
@@ -989,7 +1134,7 @@ func (a *MySQLApplier) DeleteKeys(ctx context.Context, sourceTable, targetTable 
 }
 
 // UpsertRows performs an upsert (REPLACE INTO ... VALUES) synchronously,
-// distributing rows across shards. The rows are LogicalRow structs containing
+// distributing rows across shards. The rows are contract.LogicalRow structs containing
 // inline row images from the binlog. If locks is non-empty, each shard's
 // upsert is executed under the table lock that was acquired on that shard's
 // own connection (one lock per shard, matched via resolveShardLocks).
@@ -1047,7 +1192,7 @@ func (a *MySQLApplier) DeleteKeys(ctx context.Context, sourceTable, targetTable 
 //
 // The sharding column and hash always come from the mapping's SOURCE table —
 // the watched table whose row images we are routing.
-func (a *MySQLApplier) UpsertRows(ctx context.Context, mapping *table.ColumnMapping, rows []LogicalRow, locks []*dbconn.TableLock) (int64, error) {
+func (a *MySQLApplier) UpsertRows(ctx context.Context, mapping *table.ColumnMapping, rows []contract.LogicalRow, locks []contract.TableLock) (int64, error) {
 	if len(rows) == 0 {
 		return 0, nil
 	}
@@ -1067,7 +1212,7 @@ func (a *MySQLApplier) UpsertRows(ctx context.Context, mapping *table.ColumnMapp
 	sourceColumnNames, _ := mapping.ColumnsSlice()
 
 	// Group rows by shard
-	shardRows := make([][]LogicalRow, len(a.shards))
+	shardRows := make([][]contract.LogicalRow, len(a.shards))
 	if a.unsharded {
 		for _, row := range rows {
 			if !row.IsDeleted {
@@ -1118,7 +1263,7 @@ func (a *MySQLApplier) UpsertRows(ctx context.Context, mapping *table.ColumnMapp
 			shardsToCopy--
 			continue
 		}
-		go func(sid int, r []LogicalRow) {
+		go func(sid int, r []contract.LogicalRow) {
 			// Build the VALUES clause
 			valuesClauses := make([]string, 0, len(r))
 			values := make([]string, len(sourceOrdinal))
@@ -1134,9 +1279,9 @@ func (a *MySQLApplier) UpsertRows(ctx context.Context, mapping *table.ColumnMapp
 						return
 					}
 					// datum.String() returns a complete pre-escaped SQL
-					// literal (NULL, a numeric, 0x… hex, or a "..."-quoted
-					// string). Safe to concatenate into the VALUES clause
-					// as-is — see the contract on Datum.String.
+					// literal (NULL, a numeric, a _binary literal, or a
+					// "..."-quoted string). Safe to concatenate into the
+					// VALUES clause as-is — see the contract on Datum.String.
 					values[i] = datum.String()
 				}
 				valuesClauses = append(valuesClauses, "("+strings.Join(values, ", ")+")")
@@ -1202,7 +1347,7 @@ func (a *MySQLApplier) UpsertRows(ctx context.Context, mapping *table.ColumnMapp
 // shardRows by hashing each image's sharding column. A binlog row image holds
 // ALL columns, generated ones included, so the sharding column is located by
 // its ordinal in the full column list.
-func (a *MySQLApplier) routeRowImages(sourceTable *table.TableInfo, rows []LogicalRow, shardRows [][]LogicalRow) error {
+func (a *MySQLApplier) routeRowImages(sourceTable *table.TableInfo, rows []contract.LogicalRow, shardRows [][]contract.LogicalRow) error {
 	if sourceTable.ShardingColumn == "" {
 		return errors.New("ShardingColumn not configured in TableInfo")
 	}

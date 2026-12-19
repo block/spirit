@@ -45,6 +45,17 @@ type Target struct {
 	Name string
 }
 
+// Source is one distinct source server the readers read when it is not a
+// target server.
+type Source struct {
+	// DB reads the server's vCPU count.
+	DB *sql.DB
+	// Handles is how many sources (schemas) live on this server. Zero means
+	// one. A checksum worker queries every source handle at once, so they share
+	// the server's checksum read budget; a copy reader reads one per chunk.
+	Handles int
+}
+
 // Request is everything Engage needs beyond the flags.
 type Request struct {
 	// Targets holds one entry per distinct target server. Autoscaling engages
@@ -58,10 +69,26 @@ type Request struct {
 	// VCPUs reads a target's vCPU count. Nil means throttler.AuroraVCPUs; tests
 	// replace it because CI has no Aurora instance.
 	VCPUs func(context.Context, *sql.DB) (int, error)
+	// ReadSources holds one entry per distinct source server the readers read,
+	// set only when no source is also a target server (host.Disjoint). The read
+	// bounds are then capped by the sources (see capReadsBySources). Nil means
+	// the readers read a watched target server, as a migration's do, and the
+	// target bounds apply to them.
+	ReadSources []Source
+	// SourceVCPUs reads a source's vCPU count, zero when the source is not
+	// Aurora. Nil means throttler.IsAurora then throttler.AuroraVCPUs; tests
+	// replace it.
+	SourceVCPUs func(context.Context, *sql.DB) (int, error)
 	// ClientCeiling bounds derived counts by this host's CPU. Zero means
 	// autoscale.ClientCeiling().
 	ClientCeiling int
-	Logger        *slog.Logger
+	// NewHosts declares that the target servers serve nothing but this run,
+	// so each target gets at least autoscale.NewHostMinWriteThreads write
+	// workers. The write floor is the only autoscaling difference today; more
+	// are likely to follow, since a server no client depends on can be loaded
+	// harder than a serving one. Add them behind this field.
+	NewHosts bool
+	Logger   *slog.Logger
 }
 
 // Plan is the outcome of Engage. When neither Engaged nor SmallInstance is set
@@ -77,11 +104,18 @@ type Plan struct {
 	// change package's default. The thread bounds stay zero: callers size
 	// fixed pools from the flags, as they do for a disengaged plan.
 	SmallInstance bool
-	// ReadStart and MaxReadThreads bound the read side: the copier's read
-	// workers and the checksum's workers.
+	// ReadStart and MaxReadThreads bound the checksum's workers. Engage sets
+	// flags.Threads to ReadStart.
 	ReadStart, MaxReadThreads int
-	// WriteStart and MaxWriteThreads bound each target's apply workers.
-	WriteStart, MaxWriteThreads int
+	// CopyReadStart and MaxCopyReadThreads bound the copier's read workers.
+	// They differ from ReadStart and MaxReadThreads only when several targets
+	// share one server (see Derive). With one shard per server they are equal,
+	// which is why migrate and sync use one count for both.
+	CopyReadStart, MaxCopyReadThreads int
+	// WriteStart and MaxWriteThreads bound each target's apply workers, and
+	// MinWriteThreads is the fewest the controller may shed to (one, or
+	// autoscale.NewHostMinWriteThreads for new hosts).
+	WriteStart, MaxWriteThreads, MinWriteThreads int
 	// FlushConcurrency and FlushBatchSize shape each change feed's drain. They
 	// are a starting point, not autoscaled: the drain has its own AIMD
 	// controller keyed on lock contention.
@@ -98,7 +132,8 @@ func (p Plan) Copier() copier.AutoscaleConfig {
 		Enabled:        true,
 		StartThreads:   p.WriteStart,
 		MaxThreads:     p.MaxWriteThreads,
-		MaxReadThreads: p.MaxReadThreads,
+		MinThreads:     p.MinWriteThreads,
+		MaxReadThreads: p.MaxCopyReadThreads,
 	}
 }
 
@@ -112,6 +147,9 @@ type Topology struct {
 	Targets int
 	// Sources is the number of change feeds. Zero means one.
 	Sources int
+	// NewHosts declares that the servers serve nothing but the run (see
+	// Request.NewHosts).
+	NewHosts bool
 }
 
 // Derive sizes a plan from the targets' capacity. ok is false when there is
@@ -124,12 +162,23 @@ type Topology struct {
 // the degenerate case of the same rules (one server, one shard, one source),
 // so migrate, move and sync derive identical numbers for identical servers.
 //
-//   - Read side: autoscale.ReadBounds, divided by the shards on one server (a
-//     checksum reads every target for each chunk, so schemas on one server
-//     share its read budget) and capped by the client ceiling.
+//   - Checksum reads: autoscale.ReadBounds, divided by the shards on one
+//     server (a checksum reads every target for each chunk, so schemas on one
+//     server share its read budget) and capped by the client ceiling.
+//   - Copy reads: autoscale.ReadBounds capped by the client ceiling, and not
+//     divided by shards. The copier's readers read the sources only, so the
+//     checksum's reason for dividing does not apply to them. What reaches a
+//     target is bounded by its write workers, not by how many readers feed
+//     them. Dividing anyway pinned a move of 4 shards per 8-vCPU host to one
+//     reader with a ceiling of one, so the read controller could never grow
+//     it. With one shard per server the two read bounds are equal.
 //   - Write side: autoscale.WriteStart, divided the same way, with the ceiling
 //     from throttler.ResolveMaxWriteThreads. Both are capped by the client
 //     ceiling split across targets, since each target runs its own workers.
+//     On new hosts (Topology.NewHosts) no target gets fewer than
+//     autoscale.NewHostMinWriteThreads, whatever the division and the client
+//     ceiling give: one worker per target leaves the target idle between its
+//     statements.
 //   - Flush: autoscale.FlushBounds, divided by sources × shards on one server
 //     (every feed's flush fans out to the busiest server) and capped by the
 //     client ceiling split across sources, but never below
@@ -157,12 +206,18 @@ func Derive(t Topology, clientCeiling int, redoAware, commitLatencyEnabled bool)
 	sources := max(1, t.Sources)
 	clientCeiling = max(1, clientCeiling)
 
-	readStart, readMax := autoscale.ReadBounds(smallest)
-	readMax = min(max(1, readMax/shards), clientCeiling)
-	readStart = min(max(1, readStart/shards), readMax)
+	instanceReadStart, instanceReadMax := autoscale.ReadBounds(smallest)
+	readMax := min(max(1, instanceReadMax/shards), clientCeiling)
+	readStart := min(max(1, instanceReadStart/shards), readMax)
+	copyReadMax := min(instanceReadMax, clientCeiling)
+	copyReadStart := min(instanceReadStart, copyReadMax)
 
-	writeBudget := max(1, clientCeiling/targets)
-	writeStart := min(max(1, autoscale.WriteStart(smallest)/shards), writeBudget)
+	writeMin := 1
+	if t.NewHosts {
+		writeMin = autoscale.NewHostMinWriteThreads
+	}
+	writeBudget := max(writeMin, clientCeiling/targets)
+	writeStart := min(max(writeMin, autoscale.WriteStart(smallest)/shards), writeBudget)
 	writeMax := min(throttler.ResolveMaxWriteThreads(writeStart, true, redoAware, commitLatencyEnabled), writeBudget)
 
 	width, _ := autoscale.FlushBounds(smallest)
@@ -172,7 +227,8 @@ func Derive(t Topology, clientCeiling int, redoAware, commitLatencyEnabled bool)
 	return Plan{
 		Engaged:   true,
 		ReadStart: readStart, MaxReadThreads: readMax,
-		WriteStart: writeStart, MaxWriteThreads: writeMax,
+		CopyReadStart: copyReadStart, MaxCopyReadThreads: copyReadMax,
+		WriteStart: writeStart, MaxWriteThreads: writeMax, MinWriteThreads: writeMin,
 		FlushConcurrency: width, FlushBatchSize: autoscale.FlushBatchSize(width),
 	}, true
 }
@@ -200,8 +256,12 @@ func Derive(t Topology, clientCeiling int, redoAware, commitLatencyEnabled bool)
 // locked-down perf_schema or an under-granted user); a target that is simply
 // not Aurora is an ordinary configuration and logs at Info.
 //
-// Bounds are derived once, at startup, so a target instance resize needs a
-// restart to be picked up.
+// When the readers read only separate source servers (Request.ReadSources),
+// the sources also cap the read bounds: see capReadsBySources. --threads then
+// survives as the read cap of any source whose capacity is unknown.
+//
+// Bounds are derived once, at startup, so a target or source instance resize
+// needs a restart to be picked up.
 //
 // The only error is a failed vCPU read on a target already confirmed Aurora.
 func Engage(ctx context.Context, f *flags.Common, req Request) (Plan, error) {
@@ -265,7 +325,7 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 	}
 
 	redoAware := false
-	topology := Topology{Sources: req.Sources, VCPUs: vcpus}
+	topology := Topology{Sources: req.Sources, VCPUs: vcpus, NewHosts: req.NewHosts}
 	for _, target := range req.Targets {
 		log := logger
 		if target.Name != "" {
@@ -302,12 +362,21 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 	// derive a count it has no cores to run. Nothing on the target side can see
 	// that excess (its CPU and commit latency both read idle while spirit is
 	// the one saturated), so say so.
-	if uncapped, _ := Derive(topology, math.MaxInt, redoAware, commitLatencyEnabled); uncapped.ReadStart != plan.ReadStart || uncapped.WriteStart != plan.WriteStart {
+	if uncapped, _ := Derive(topology, math.MaxInt, redoAware, commitLatencyEnabled); uncapped.ReadStart != plan.ReadStart || uncapped.CopyReadStart != plan.CopyReadStart || uncapped.WriteStart != plan.WriteStart {
 		logger.Warn("thread counts capped by this host's CPU count: the target would justify more workers than spirit has cores to run them on. Give spirit more CPU to use the target's full capacity",
 			"gomaxprocs", runtime.GOMAXPROCS(0),
 			"client_ceiling", clientCeiling,
 			"read_threads", plan.ReadStart, "instance_read_threads", uncapped.ReadStart,
+			"copy_read_threads", plan.CopyReadStart, "instance_copy_read_threads", uncapped.CopyReadStart,
 			"write_threads", plan.WriteStart, "instance_write_threads", uncapped.WriteStart)
+	}
+
+	// Readers that read only the sources are bounded by the sources, not by the
+	// targets the bounds above were derived from.
+	readsHonorThreads := false
+	readsCappedBySources := len(req.ReadSources) > 0
+	if readsCappedBySources {
+		readsHonorThreads = capReadsBySources(ctx, &plan, req, configuredThreads(f), logger)
 	}
 
 	// Autoscaling has engaged, so it owns the thread counts. The alternative —
@@ -320,18 +389,29 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 	// A count other than the default was most likely set on purpose, often as
 	// a load cap on a production writer, so say loudly that it is replaced —
 	// unless the caller declared its counts a baseline (ThreadsAreBaseline).
-	if deliberateThreads(f) {
-		logger.Warn("autoscaling replaces the configured --threads/--write-threads with counts derived from the targets; pass --skip-autoscaling to keep them",
+	// Sources with no usable capacity reading keep --threads as the read cap,
+	// so only --write-threads is replaced then.
+	if deliberateThreads(f, !readsHonorThreads) {
+		logger.Warn("autoscaling replaces the configured --threads/--write-threads with derived counts; pass --skip-autoscaling to keep them",
 			"threads", f.Threads, "write_threads", f.WriteThreads,
 			"read_threads", plan.ReadStart, "max_read_threads", plan.MaxReadThreads,
 			"write_threads_per_target", plan.WriteStart, "max_write_threads_per_target", plan.MaxWriteThreads)
 	}
 	f.Threads = plan.ReadStart
 	f.WriteThreads = plan.WriteStart
-	logger.Info("autoscaling engaged: thread counts are derived from the targets; --threads and --write-threads are ignored",
+	msg := "autoscaling engaged: thread counts are derived from the targets; --threads and --write-threads are ignored"
+	switch {
+	case readsHonorThreads:
+		msg = "autoscaling engaged: write threads are derived from the targets and read threads are bounded by the sources and --threads; --write-threads is ignored"
+	case readsCappedBySources:
+		msg = "autoscaling engaged: write threads are derived from the targets and read threads are bounded by the sources; --threads and --write-threads are ignored"
+	}
+	logger.Info(msg,
 		"vcpus", topology.VCPUs, "targets", topology.Targets,
 		"read_threads", plan.ReadStart, "max_read_threads", plan.MaxReadThreads,
+		"copy_read_threads", plan.CopyReadStart, "max_copy_read_threads", plan.MaxCopyReadThreads,
 		"write_threads_per_target", plan.WriteStart, "max_write_threads_per_target", plan.MaxWriteThreads,
+		"min_write_threads_per_target", plan.MinWriteThreads, "new_hosts", topology.NewHosts,
 		"flush_concurrency", plan.FlushConcurrency, "flush_batch_size", plan.FlushBatchSize)
 	return plan, nil
 }
@@ -340,13 +420,95 @@ func engage(ctx context.Context, f *flags.Common, req Request, clientCeiling int
 // setting worth warning about when they are replaced: either count differs
 // from its default, and the caller has not declared them a baseline
 // (flags.Common.ThreadsAreBaseline). Zero is the programmatic "use the
-// default" (flags.Common.Normalize).
-func deliberateThreads(f *flags.Common) bool {
+// default" (flags.Common.Normalize). threadsReplaced is false when Threads
+// survives as a cap (capReadsBySources), so only WriteThreads counts.
+func deliberateThreads(f *flags.Common, threadsReplaced bool) bool {
 	if f.ThreadsAreBaseline {
 		return false
 	}
 	differs := func(n, def int) bool { return n != 0 && n != def }
-	return differs(f.Threads, flags.DefaultThreads) || differs(f.WriteThreads, flags.DefaultWriteThreads)
+	return (threadsReplaced && differs(f.Threads, flags.DefaultThreads)) || differs(f.WriteThreads, flags.DefaultWriteThreads)
+}
+
+// configuredThreads is the read count the caller configured: Threads, or
+// flags.DefaultThreads for the programmatic zero.
+func configuredThreads(f *flags.Common) int {
+	if f.Threads <= 0 {
+		return flags.DefaultThreads
+	}
+	return f.Threads
+}
+
+// capReadsBySources bounds plan's read pools by the servers the readers read
+// when those are not target servers (Request.ReadSources). The target-derived
+// bounds say nothing about a separate source: a large target would otherwise
+// size, and let the queue-driven read controller grow, a reader pool its
+// source was never measured for.
+//
+// Each source server has a read budget. For Aurora with at least
+// autoscale.MinVCPUs it is autoscale.ReadBounds of that server. Aurora below
+// autoscale.MinVCPUs gets autoscale.SmallInstanceThreads, as a target that
+// small does. Otherwise (a source that is not Aurora, such as a vtgate, or a
+// failed probe) the server's capacity is unknown and the budget is the
+// configured --threads, as both start and ceiling, so the readers never grow
+// past it. A failed probe warns, because an operator has something to fix (a
+// locked-down performance_schema or an under-granted user) and the readers
+// lose their room to grow until it is fixed. A copy reader reads one
+// source per chunk, so the copy is capped by the budget whole. A checksum
+// worker queries every source handle at once, so the checksum is capped by the
+// budget divided by the handles on that server (Source.Handles), floored at
+// one. The lowest bounds across the servers apply, and they only ever lower
+// the plan. It reports whether --threads is the budget of any server.
+func capReadsBySources(ctx context.Context, plan *Plan, req Request, configured int, logger *slog.Logger) bool {
+	probe := req.SourceVCPUs
+	if probe == nil {
+		probe = auroraSourceVCPUs
+	}
+	honorsThreads := false
+	for _, source := range req.ReadSources {
+		handles := max(1, source.Handles)
+		n, err := probe(ctx, source.DB)
+		var start, ceiling int
+		switch {
+		case err != nil:
+			start, ceiling = configured, configured
+			logger.Warn("could not read the source's capacity; read threads are capped by --threads and cannot grow past it",
+				"error", err.Error(), "threads", configured, "source_handles", handles)
+			honorsThreads = true
+		case n <= 0:
+			start, ceiling = configured, configured
+			logger.Info("source is not Aurora, so its capacity is unknown; read threads are capped by --threads and cannot grow past it",
+				"threads", configured, "source_handles", handles)
+			honorsThreads = true
+		case autoscale.IsSmallInstance(n):
+			start, ceiling = autoscale.SmallInstanceThreads, autoscale.SmallInstanceThreads
+			logger.Info("source is a small instance; read threads are capped at small-instance size",
+				"source_vcpus", n, "min_vcpus", autoscale.MinVCPUs, "source_handles", handles,
+				"source_max_read_threads", ceiling)
+		default:
+			start, ceiling = autoscale.ReadBounds(n)
+			logger.Info("read threads are capped by the source instance", "source_vcpus", n,
+				"source_handles", handles, "source_read_threads", start, "source_max_read_threads", ceiling)
+		}
+		plan.MaxCopyReadThreads = min(plan.MaxCopyReadThreads, ceiling)
+		plan.CopyReadStart = min(plan.CopyReadStart, start, plan.MaxCopyReadThreads)
+		plan.MaxReadThreads = min(plan.MaxReadThreads, max(1, ceiling/handles))
+		plan.ReadStart = min(plan.ReadStart, max(1, start/handles), plan.MaxReadThreads)
+	}
+	return honorsThreads
+}
+
+// auroraSourceVCPUs is the default Request.SourceVCPUs: the source's vCPU
+// count when it is Aurora, zero when it is not.
+func auroraSourceVCPUs(ctx context.Context, db *sql.DB) (int, error) {
+	if db == nil {
+		return 0, nil
+	}
+	isAurora, err := throttler.IsAurora(ctx, db)
+	if err != nil || !isAurora {
+		return 0, err
+	}
+	return throttler.AuroraVCPUs(ctx, db)
 }
 
 // smallInstance selects small-instance mode when any target, with vcpus[i] the
@@ -358,7 +520,7 @@ func smallInstance(f *flags.Common, req Request, vcpus []int, logger *slog.Logge
 		if vcpus[i] == 0 || !autoscale.IsSmallInstance(vcpus[i]) {
 			continue
 		}
-		if deliberateThreads(f) {
+		if deliberateThreads(f, true) {
 			logger.Warn("small-instance mode replaces the configured --threads/--write-threads; pass --skip-autoscaling to keep them",
 				"threads", f.Threads, "write_threads", f.WriteThreads,
 				"small_instance_threads", autoscale.SmallInstanceThreads)

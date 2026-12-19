@@ -273,7 +273,11 @@ func (a *AbstractStatement) AlgorithmInplaceConsideredSafe() error {
 			ast.AlterTableDropPartition,
 			ast.AlterTableTruncatePartition,
 			ast.AlterTableAddPartitions,
-			ast.AlterTableDropIndex:
+			ast.AlterTableDropIndex,
+			// Dropping a foreign key is in-place and metadata-only, but never
+			// INSTANT. The copy process refuses a table with foreign keys, so
+			// INPLACE is the only way Spirit can drop one.
+			ast.AlterTableDropForeignKey:
 			continue
 		case ast.AlterTableOption:
 			// A table COMMENT change is in-place and metadata-only. Note it is
@@ -619,6 +623,44 @@ func (a *AbstractStatement) AlterWithRenamedConstraints(checkRenames, foreignKey
 	return alter, unnamed, nil
 }
 
+// RequiresCopyOnServer is RequiresCopy judged on the server that holds the
+// table. It answers true for every statement RequiresCopy does, and also for
+// an ALTER TABLE that adds or drops a column, other than a VIRTUAL generated
+// one, on a table whose instant row versions have reached the limit the
+// server's version allows: 64 from MySQL 8.0.29 and before 9.0, and 255 from
+// MySQL 9.1. MySQL 9.0 is not judged, nor is a server before 8.0.29, which
+// keeps no count.
+//
+// Like RequiresCopy, a true answer is a guarantee and reason describes the
+// clause. A false answer still means only that the statement has none of the
+// clauses either function judges. The answer holds for current and
+// server.RowVersions as they were read: an earlier statement that adds or
+// drops a column on the same table uses another row version, so a caller
+// judging several statements on one table judges each after the ones before
+// it have run.
+//
+// With current nil or server.Version empty, only RequiresCopy's clauses are
+// judged.
+func (a *AbstractStatement) RequiresCopyOnServer(current *CreateTable, server Server) (requires bool, reason string) {
+	if requires, reason := a.RequiresCopy(current); requires {
+		return true, reason
+	}
+	alter, ok := a.AsAlterTable()
+	if !ok || a.AlgorithmInplaceConsideredSafe() == nil {
+		return false, ""
+	}
+	return requiresCopyOnServer(alter, current, server)
+}
+
+// UsesRowVersion reports whether the statement is an ALTER TABLE that MySQL
+// records as a new instant row version of current when it performs it as
+// INSTANT: one that adds or drops a column other than a VIRTUAL generated
+// one.
+func (a *AbstractStatement) UsesRowVersion(current *CreateTable) bool {
+	alter, ok := a.AsAlterTable()
+	return ok && current != nil && usesRowVersion(alter, current)
+}
+
 func (a *AbstractStatement) TrimAlter() string {
 	return strings.TrimSuffix(strings.TrimSpace(a.Alter), ";")
 }
@@ -734,7 +776,7 @@ func (a *AbstractStatement) ColumnCollationChange(column string, current, tableD
 		change.DeclaredAs = spelledAs
 		ct := &CreateTable{TableOptions: tableOptionsFor(defaults)}
 		ct.Columns = Columns{ct.parseColumn(colDef)}
-		binaryAttributeNormalizer{}.Normalize(ct)
+		binaryAttributeCanonicalizer{}.Canonicalize(ct)
 		redeclared := &ct.Columns[0]
 		if !redeclared.CarriesCharset() {
 			change.After = CharsetCollation{}
@@ -760,7 +802,7 @@ func (a *AbstractStatement) ColumnCollationChange(column string, current, tableD
 // StoredEnumSetMembers returns the members MySQL stores for an ENUM or SET
 // column definition in this ALTER TABLE: as written when the column's charset
 // resolves to binary, and with the trailing spaces of each stripped otherwise
-// (see enumSetMemberSpacesNormalizer). The charset resolves the way
+// (see enumSetMemberSpacesCanonicalizer). The charset resolves the way
 // ColumnCollationChange resolves it, with one difference MySQL makes: CONVERT
 // TO CHARACTER SET does not convert a column that declares the binary charset,
 // so its members keep their spaces.

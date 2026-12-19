@@ -252,12 +252,47 @@ func TestShardedApplierStats(t *testing.T) {
 	require.NoError(t, a.Apply(ctx, chunk, rows, func(int64, error) {}))
 	require.NoError(t, a.Wait(ctx))
 
-	stats = a.Stats()
+	stats = statsAfterRecord(t, a)
 	require.Zero(t, stats.QueueDepth, "shard buffers should be drained")
 	require.Zero(t, stats.PendingWork)
 	require.Positive(t, stats.ActiveWorkers)
 	require.Positive(t, stats.QueueWaitP90)
 	require.Positive(t, stats.WriteTimeP90)
+}
+
+// TestShardedApplierStatsFullestShard: the snapshot reports the fullest
+// shard's buffer alongside the summed queue, and Occupancy reads it, so a
+// queue that only one shard is filling reads as that shard's fill.
+func TestShardedApplierStatsFullestShard(t *testing.T) {
+	sourceTable, _, _, _, a := setupShardedUnderLockTest(t, "test_stats_fullest")
+	// Deliberately NOT started: no worker drains the buffers, so enqueued
+	// chunklets stay visible.
+	chunk := &table.Chunk{
+		Table:         sourceTable,
+		NewTable:      sourceTable,
+		ColumnMapping: table.NewColumnMapping(sourceTable, sourceTable, nil),
+	}
+	// user_id 2 and 4 (even) both route to shard 1; shard 2 gets nothing.
+	for i := range 3 {
+		rows := [][]any{{int64(i), int64(2 * (i + 1)), "a"}}
+		require.NoError(t, a.Apply(t.Context(), chunk, rows, func(int64, error) {}))
+	}
+
+	stats := a.Stats()
+	require.Equal(t, 3, stats.QueueDepth)
+	require.Equal(t, 2*defaultBufferSize, stats.QueueCap)
+	require.Equal(t, 3, stats.FullestShardDepth)
+	require.Equal(t, defaultBufferSize, stats.FullestShardCap)
+	require.InDelta(t, 3.0/defaultBufferSize, stats.Occupancy(), 1e-9,
+		"occupancy is the fullest shard's, not half of it")
+}
+
+func TestStatsOccupancy(t *testing.T) {
+	require.Zero(t, Stats{}.Occupancy())
+	require.InDelta(t, 0.25, Stats{QueueDepth: 32, QueueCap: 128}.Occupancy(), 1e-9,
+		"without per-shard figures it is the whole queue's")
+	require.InDelta(t, 1.0, Stats{QueueDepth: 128, QueueCap: 16384, FullestShardDepth: 128, FullestShardCap: 128}.Occupancy(), 1e-9,
+		"with them it is the fullest shard's")
 }
 
 // TestSingleTargetApplierStatsRoundTrip verifies that a completed write
@@ -310,7 +345,7 @@ func TestSingleTargetApplierStatsRoundTrip(t *testing.T) {
 	require.NoError(t, a.Apply(t.Context(), chunk, rows, func(int64, error) {}))
 	require.NoError(t, a.Wait(t.Context()))
 
-	stats := a.Stats()
+	stats := statsAfterRecord(t, a)
 	require.Zero(t, stats.QueueDepth, "buffer should be drained")
 	require.Zero(t, stats.PendingWork, "no work should be pending after Wait")
 	require.Positive(t, stats.ActiveWorkers)
@@ -376,4 +411,15 @@ func TestSplitCounterCountsAtSplitTime(t *testing.T) {
 
 	// Three narrow rows fit in one chunklet, so the mean is 3.
 	require.InDelta(t, 3.0, a.Stats().RowsPerChunklet, 0.001)
+}
+
+// statsAfterRecord returns a.Stats() once a write worker has recorded a
+// chunklet's timings. Wait returns when the chunk's completion is delivered, but
+// the worker records the timings only after it hands that completion off, so a
+// Stats read straight after Wait can still find the timing ring empty.
+func statsAfterRecord(t *testing.T, a *MySQLApplier) Stats {
+	t.Helper()
+	require.Eventually(t, func() bool { return a.Stats().WriteTimeP90 > 0 }, 10*time.Second, time.Millisecond,
+		"no write worker recorded a chunklet's timings")
+	return a.Stats()
 }

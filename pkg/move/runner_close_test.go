@@ -13,6 +13,7 @@ import (
 	"github.com/block/spirit/pkg/applier"
 	"github.com/block/spirit/pkg/change"
 	"github.com/block/spirit/pkg/checkpoint"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/flags"
 	"github.com/block/spirit/pkg/status"
 	"github.com/block/spirit/pkg/table"
@@ -40,20 +41,21 @@ import (
 // path is a no-op. The cancel function is a counter we
 // observe.
 func TestFatalErrorIsIdempotent(t *testing.T) {
+	t.Parallel()
 	var cancelCalls atomic.Int32
 	r := &Runner{
 		logger: slog.Default(),
 	}
 	r.lifecycle.SetCancel(func(error) { cancelCalls.Add(1) })
 
-	require.True(t, r.fatalError(change.FatalReasonSchemaChange), "first call must return true")
+	require.True(t, r.fatalError(contract.FatalReasonSchemaChange), "first call must return true")
 	require.Equal(t, int32(1), cancelCalls.Load(), "first call must cancel once")
 	require.Equal(t, status.ErrCleanup, r.status.Get(), "status must transition to ErrCleanup")
 
 	// Subsequent calls: status (ErrCleanup) > CutOver, so the early
 	// return kicks in. cancel must not be re-invoked.
-	require.False(t, r.fatalError(change.FatalReasonSchemaChange), "subsequent call returns false via the past-cutover guard")
-	require.False(t, r.fatalError(change.FatalReasonStreamError), "and again, regardless of reason")
+	require.False(t, r.fatalError(contract.FatalReasonSchemaChange), "subsequent call returns false via the past-cutover guard")
+	require.False(t, r.fatalError(contract.FatalReasonStreamError), "and again, regardless of reason")
 	require.Equal(t, int32(1), cancelCalls.Load(), "cancel must not be re-invoked")
 }
 
@@ -64,6 +66,7 @@ func TestFatalErrorIsIdempotent(t *testing.T) {
 // exactly once even when the racing callers all pass the pre-CutOver
 // status check. Run with -race.
 func TestFatalErrorConcurrentRace(t *testing.T) {
+	t.Parallel()
 	var cancelCalls atomic.Int32
 	r := &Runner{
 		logger: slog.Default(),
@@ -76,7 +79,7 @@ func TestFatalErrorConcurrentRace(t *testing.T) {
 	for range goroutines {
 		wg.Go(func() {
 			<-start
-			r.fatalError(change.FatalReasonSchemaChange)
+			r.fatalError(contract.FatalReasonSchemaChange)
 		})
 	}
 	close(start)
@@ -91,6 +94,7 @@ func TestFatalErrorConcurrentRace(t *testing.T) {
 // RENAME TABLE DDL is expected at that point and must not invalidate the
 // (already-irrelevant) checkpoint.
 func TestFatalErrorPastCutoverIsNoop(t *testing.T) {
+	t.Parallel()
 	var cancelCalls atomic.Int32
 	r := &Runner{
 		logger: slog.Default(),
@@ -98,7 +102,7 @@ func TestFatalErrorPastCutoverIsNoop(t *testing.T) {
 	r.lifecycle.SetCancel(func(error) { cancelCalls.Add(1) })
 	r.status.Set(status.CutOver)
 
-	require.False(t, r.fatalError(change.FatalReasonSchemaChange), "fatalError at/past cutover must return false")
+	require.False(t, r.fatalError(contract.FatalReasonSchemaChange), "fatalError at/past cutover must return false")
 	require.Equal(t, int32(0), cancelCalls.Load(), "must not cancel at/past cutover")
 	require.Equal(t, status.CutOver, r.status.Get(), "status must not transition")
 }
@@ -107,12 +111,13 @@ func TestFatalErrorPastCutoverIsNoop(t *testing.T) {
 // cancel function (early setup / test paths that bypass Run). Without the
 // nil-check it nil-derefs.
 func TestFatalErrorSafeWithoutCancelFunc(t *testing.T) {
+	t.Parallel()
 	r := &Runner{
 		logger: slog.Default(),
 		// cancel function intentionally nil
 	}
 	require.NotPanics(t, func() {
-		require.True(t, r.fatalError(change.FatalReasonStreamError))
+		require.True(t, r.fatalError(contract.FatalReasonStreamError))
 	})
 }
 
@@ -120,6 +125,7 @@ func TestFatalErrorSafeWithoutCancelFunc(t *testing.T) {
 // runner that has not been Run: the cancel function is only set by Run, so without
 // the nil-check they nil-deref.
 func TestCancelAndAbortBeforeRun(t *testing.T) {
+	t.Parallel()
 	r, err := NewRunner(&Move{})
 	require.NoError(t, err)
 	require.NotPanics(t, r.Cancel)
@@ -129,6 +135,7 @@ func TestCancelAndAbortBeforeRun(t *testing.T) {
 // TestCancelConcurrentWithRun: Cancel is how another goroutine stops a move,
 // so it must be safe to call while Run is still setting up its context.
 func TestCancelConcurrentWithRun(t *testing.T) {
+	t.Parallel()
 	r, err := NewRunner(&Move{})
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -147,6 +154,7 @@ func TestCancelConcurrentWithRun(t *testing.T) {
 // Abort its cause, so Run returns the checkpoint error rather than
 // context.Canceled.
 func TestCancelAbortAndCloseCancelTheRun(t *testing.T) {
+	t.Parallel()
 	var causes []error
 	r := &Runner{
 		logger: slog.Default(),
@@ -163,15 +171,16 @@ func TestCancelAbortAndCloseCancelTheRun(t *testing.T) {
 // context with an error naming the reason, not with a bare cancellation: Run
 // returns that cause, so the abort is reported and recorded as a failure.
 func TestFatalErrorCancelsWithCause(t *testing.T) {
+	t.Parallel()
 	var cause error
 	r := &Runner{
 		logger: slog.Default(),
 	}
 	r.lifecycle.SetCancel(func(err error) { cause = err })
-	require.True(t, r.fatalError(change.FatalReasonFlushError))
+	require.True(t, r.fatalError(contract.FatalReasonFlushError))
 	require.Error(t, cause)
 	require.NotErrorIs(t, cause, context.Canceled)
-	require.ErrorContains(t, cause, change.FatalReasonFlushError.String())
+	require.ErrorContains(t, cause, contract.FatalReasonFlushError.String())
 }
 
 // TestFatalErrorReasonCheckpointHandling pins the cause-aware checkpoint
@@ -182,6 +191,7 @@ func TestFatalErrorCancelsWithCause(t *testing.T) {
 // after its recreate attempts) must PRESERVE it, because a dead stream is
 // exactly the failure checkpoint resume recovers from.
 func TestFatalErrorReasonCheckpointHandling(t *testing.T) {
+	t.Parallel()
 	// makeRunner builds a minimal Runner whose first target holds a real
 	// checkpoint table, in a database unique to the subtest.
 	makeRunner := func(t *testing.T) (*Runner, *atomic.Int32) {
@@ -200,7 +210,7 @@ func TestFatalErrorReasonCheckpointHandling(t *testing.T) {
 
 	t.Run("SchemaChangeDropsCheckpoint", func(t *testing.T) {
 		r, cancelCalls := makeRunner(t)
-		require.True(t, r.fatalError(change.FatalReasonSchemaChange))
+		require.True(t, r.fatalError(contract.FatalReasonSchemaChange))
 		require.Equal(t, status.ErrCleanup, r.status.Get())
 		require.Equal(t, int32(1), cancelCalls.Load(), "must cancel the move")
 		require.False(t, checkpointTableExists(t, r),
@@ -209,7 +219,7 @@ func TestFatalErrorReasonCheckpointHandling(t *testing.T) {
 
 	t.Run("StreamErrorPreservesCheckpoint", func(t *testing.T) {
 		r, cancelCalls := makeRunner(t)
-		require.True(t, r.fatalError(change.FatalReasonStreamError))
+		require.True(t, r.fatalError(contract.FatalReasonStreamError))
 		require.Equal(t, status.ErrCleanup, r.status.Get())
 		require.Equal(t, int32(1), cancelCalls.Load(), "must still cancel the move")
 		require.True(t, checkpointTableExists(t, r),
@@ -218,7 +228,7 @@ func TestFatalErrorReasonCheckpointHandling(t *testing.T) {
 
 	t.Run("FlushErrorPreservesCheckpoint", func(t *testing.T) {
 		r, cancelCalls := makeRunner(t)
-		require.True(t, r.fatalError(change.FatalReasonFlushError))
+		require.True(t, r.fatalError(contract.FatalReasonFlushError))
 		require.Equal(t, status.ErrCleanup, r.status.Get())
 		require.Equal(t, int32(1), cancelCalls.Load(), "must still cancel the move")
 		require.True(t, checkpointTableExists(t, r),
@@ -227,7 +237,7 @@ func TestFatalErrorReasonCheckpointHandling(t *testing.T) {
 
 	t.Run("UnsupportedXADropsCheckpoint", func(t *testing.T) {
 		r, cancelCalls := makeRunner(t)
-		require.True(t, r.fatalError(change.FatalReasonUnsupportedXA))
+		require.True(t, r.fatalError(contract.FatalReasonUnsupportedXA))
 		require.Equal(t, status.ErrCleanup, r.status.Get())
 		require.Equal(t, int32(1), cancelCalls.Load())
 		require.False(t, checkpointTableExists(t, r),
@@ -243,6 +253,7 @@ func TestFatalErrorReasonCheckpointHandling(t *testing.T) {
 // target DBs must still be closed, and both the chunker's and the applier's
 // errors must surface in the joined result.
 func TestCloseRunsAllClosersOnError(t *testing.T) {
+	t.Parallel()
 	chunkerErr := errors.New("chunker close failed")
 	mockChunker := table.NewMockChunker("t1", 100)
 	require.NoError(t, mockChunker.Open())
@@ -290,6 +301,7 @@ func TestCloseRunsAllClosersOnError(t *testing.T) {
 // The close used to be registered only after every source had connected, so
 // sources 0..i-1 leaked their pools.
 func TestRunClosesOpenedSourcesWhenALaterSourceFailsToConnect(t *testing.T) {
+	t.Parallel()
 	srcName, _ := testutils.CreateUniqueTestDatabase(t)
 	tgtName, _ := testutils.CreateUniqueTestDatabase(t)
 	// A unique name, dropped again, so source 1 is guaranteed to fail with
@@ -316,7 +328,7 @@ func TestRunClosesOpenedSourcesWhenALaterSourceFailsToConnect(t *testing.T) {
 	require.Eventually(t, func() bool {
 		var n int
 		err := db.QueryRowContext(t.Context(),
-			"SELECT COUNT(*) FROM information_schema.processlist WHERE db = ?", srcName).Scan(&n)
+			"SELECT COUNT(*) FROM performance_schema.processlist WHERE db = ?", srcName).Scan(&n)
 		return err == nil && n == 0
 	}, 10*time.Second, 50*time.Millisecond, "the first source's connections were not closed")
 }

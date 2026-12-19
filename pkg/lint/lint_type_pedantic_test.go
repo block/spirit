@@ -363,12 +363,15 @@ func TestTypePedantic_SameName_TieEmitsInconsistentForAll(t *testing.T) {
 	require.Len(t, violations, 2)
 	tables_seen := map[string]bool{}
 	for _, v := range violations {
-		require.Contains(t, v.Message, "inconsistent across schema")
-		require.Contains(t, v.Message, `types in use: "int(11)", "int(11) unsigned"`)
+		require.Contains(t, v.Message, "and a different type in other tables")
+		require.Contains(t, v.Message, `Types in use: "int(11)", "int(11) unsigned"`)
 		require.NotNil(t, v.Context["conflicting_types"])
 		tables_seen[v.Location.Table] = true
 	}
 	require.True(t, tables_seen["orders"] && tables_seen["returns"])
+	messages := []string{violations[0].Message, violations[1].Message}
+	require.Contains(t, messages,
+		`Column "qty" has type "int(11)" in table "returns" and a different type in other tables. Types in use: "int(11)", "int(11) unsigned"`)
 }
 
 func TestTypePedantic_SameName_InlinePrimaryKeyCountsAsIndexed(t *testing.T) {
@@ -798,7 +801,7 @@ func TestTypePedantic_SameName_CollationTieEmitsForAll(t *testing.T) {
 	flagged := filterRule(newTypePedantic(t).Lint(tables, nil), "same_name_collation")
 	require.Len(t, flagged, 2)
 	for _, v := range flagged {
-		require.Contains(t, v.Message, "inconsistent across schema")
+		require.Contains(t, v.Message, "and a different collation in other tables")
 		require.Contains(t, v.Message, "different charsets",
 			"a tie is the most common mixed-charset shape; it needs the consequence too")
 		require.Contains(t, v.Message, "ERROR 1267")
@@ -1073,4 +1076,25 @@ func TestTypePedantic_InferredFK_CollationConvertsObsoleteTarget(t *testing.T) {
 	require.Equal(t, true, v.Context["convert_referenced"])
 	require.NotNil(t, v.Suggestion)
 	require.Equal(t, `Convert "customers".id to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, which replaces utf8mb4_general_ci`, *v.Suggestion)
+}
+
+func TestTypePedantic_SameName_DroppedTablesDoNotVote(t *testing.T) {
+	// Two tables use utf8mb4_bin for email and one uses the charset default.
+	// Neither collation replaces the other, so the default is the outlier. The
+	// changes drop both utf8mb4_bin tables, so the schema they leave is
+	// consistent: a dropped table neither gets a finding nor counts in the vote
+	// that decides which collation the others are compared to.
+	tables := parseTables(t,
+		`CREATE TABLE users (id BIGINT UNSIGNED PRIMARY KEY, email VARCHAR(255), KEY k (email)) DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE legacy (id BIGINT UNSIGNED PRIMARY KEY, email VARCHAR(255), KEY k (email)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+		`CREATE TABLE archive (id BIGINT UNSIGNED PRIMARY KEY, email VARCHAR(255), KEY k (email)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+	)
+	l := newTypePedantic(t)
+	before := filterRule(l.Lint(tables, nil), "same_name_collation")
+	require.Len(t, before, 1)
+	require.Equal(t, "users", before[0].Location.Table, "with no changes the two utf8mb4_bin tables outvote users")
+
+	drop, err := statement.New("DROP TABLE legacy, archive")
+	require.NoError(t, err)
+	require.Empty(t, filterRule(l.Lint(tables, drop), "same_name_collation"))
 }

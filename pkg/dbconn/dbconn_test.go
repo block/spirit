@@ -86,6 +86,7 @@ func TestLockWaitTimeouts(t *testing.T) {
 }
 
 func TestRetryableTrx(t *testing.T) {
+	t.Parallel()
 	config := NewDBConfig()
 	db, err := New(testutils.DSN(), config)
 	require.NoError(t, err)
@@ -263,6 +264,22 @@ func TestIsLockContentionError(t *testing.T) {
 	require.False(t, IsLockContentionError(context.Canceled))
 }
 
+func TestIsDeadlockError(t *testing.T) {
+	require.True(t, IsDeadlockError(&mysql.MySQLError{Number: 1213}))
+	// The shape the copy path sees: writeChunklet wraps the error
+	// RetryableTransaction returned bare.
+	require.True(t, IsDeadlockError(fmt.Errorf("failed to execute chunklet insert on shard 0: %w", &mysql.MySQLError{Number: 1213})))
+
+	// A lock wait timeout is contention but not a deadlock: the copy path
+	// retries it without splitting around it.
+	require.False(t, IsDeadlockError(&mysql.MySQLError{Number: 1205}))
+	require.False(t, IsDeadlockError(nil))
+	require.False(t, IsDeadlockError(errors.New("not a mysql error")))
+	require.False(t, IsDeadlockError(&mysql.MySQLError{Number: 1062}))
+	require.False(t, IsDeadlockError(driver.ErrBadConn))
+	require.False(t, IsDeadlockError(context.DeadlineExceeded))
+}
+
 // testRetryableTrxSurvivesKill blocks an UPDATE behind a row lock, kills it
 // with killStmtFmt ("KILL QUERY %d" or "KILL %d"), releases the lock, and
 // asserts that RetryableTransaction retries and ultimately succeeds.
@@ -351,12 +368,14 @@ func TestShouldRetryForceExecAfterKill(t *testing.T) {
 		&mysql.MySQLError{Number: parsermysql.ErrLockWaitTimeout}), true))
 }
 
-// killedSessionLingersReason is why tests that force-kill an idle MDL holder
-// skip before MySQL 8.0.29: on 8.0.28 the KILLed session intermittently never
-// exits and keeps its metadata lock GRANTED, so every ForceExec attempt ends
-// in a lock wait timeout (block/spirit#1303). The cause is not confirmed: these
-// are also the real-kill tests whose killed blocker runs on a dbconn.New pool,
-// which defaults to TLS PREFERRED, so TLS is an alternative explanation.
+// killedSessionLingersReason is why tests that KILL an idle session holding a
+// metadata lock skip before MySQL 8.0.29: on 8.0.28 the KILLed session
+// intermittently never exits and keeps its metadata lock GRANTED, so every
+// ForceExec attempt ends in a lock wait timeout, and a KILLed LOCK TABLES
+// session keeps blocking writers to its table (block/spirit#1303). The cause
+// is not confirmed: these are also the real-kill tests whose killed session
+// runs on a dbconn.New pool, which defaults to TLS PREFERRED, so TLS is an
+// alternative explanation.
 const killedSessionLingersReason = "a KILLed idle session can keep its metadata lock indefinitely"
 
 func TestForceExec(t *testing.T) {
@@ -475,6 +494,7 @@ func TestAnalyzeTable(t *testing.T) {
 // lock_wait_timeout makes ANALYZE return an Error row. That is transient,
 // not a reason to abandon a finished copy, so AnalyzeTable retries it.
 func TestAnalyzeTableOutlastsTransientLock(t *testing.T) {
+	t.Parallel()
 	dbName, scopedDB := testutils.CreateUniqueTestDatabase(t)
 	_, err := scopedDB.ExecContext(t.Context(), "CREATE TABLE t (id INT PRIMARY KEY)")
 	require.NoError(t, err)
@@ -715,4 +735,62 @@ func TestRetryableTransactionAllowsDeprecationWarning(t *testing.T) {
 	var got string
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT HEX(b) FROM test.deprecatedwarn1 WHERE a = 1").Scan(&got))
 	assert.Equal(t, "004D", got)
+}
+
+// A session opened with StrictSQLMode runs native DDL that would rewrite a
+// row as an error rather than a warning: narrowing a column over a value that
+// no longer fits, and NOT NULL over a NULL, both fail and leave the table as
+// it was. DDL that keeps every row as written still runs, including a full
+// rebuild of a table that holds and defaults to a zero date. Spirit's default
+// session, by contrast, truncates the value with only a warning.
+func TestLossyNativeDDLFailsWhenSessionRefusesDataLoss(t *testing.T) {
+	strict := NewDBConfig()
+	strict.StrictSQLMode = true
+	db, err := New(testutils.DSN(), strict)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+
+	var mode string
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT @@SESSION.sql_mode").Scan(&mode))
+	require.Equal(t, "NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION", mode)
+
+	require.NoError(t, Exec(t.Context(), db, "DROP TABLE IF EXISTS test.strictddl1"))
+	require.NoError(t, Exec(t.Context(), db,
+		"CREATE TABLE test.strictddl1 (a INT NOT NULL PRIMARY KEY, "+
+			"created DATETIME NOT NULL DEFAULT '0000-00-00 00:00:00', v VARCHAR(20), n VARCHAR(10) NULL)"))
+	require.NoError(t, Exec(t.Context(), db,
+		"INSERT INTO test.strictddl1 (a, created, v, n) VALUES (1, '0000-00-00 00:00:00', 'hello world', NULL)"))
+	tbl := table.NewTableInfo(db, "test", "strictddl1")
+	forceExec := func(alter string) error {
+		return ForceExec(t.Context(), db, []*table.TableInfo{tbl}, strict, slog.Default(), "ALTER TABLE test.strictddl1 %r", sqlescape.RawSQL(alter))
+	}
+
+	require.NoError(t, forceExec("ADD COLUMN extra INT"))
+	require.NoError(t, forceExec("ENGINE=InnoDB"))
+	require.NoError(t, forceExec("ADD INDEX v_idx (v)"))
+
+	err = forceExec("MODIFY v VARCHAR(5)")
+	mysqlErr, ok := errors.AsType[*mysql.MySQLError](err)
+	require.True(t, ok, "narrowing over a value that does not fit is not a MySQL error: %v", err)
+	assert.Equal(t, uint16(1265), mysqlErr.Number)
+
+	err = forceExec("MODIFY n VARCHAR(10) NOT NULL")
+	mysqlErr, ok = errors.AsType[*mysql.MySQLError](err)
+	require.True(t, ok, "NOT NULL over a NULL is not a MySQL error: %v", err)
+	assert.Equal(t, uint16(1138), mysqlErr.Number)
+
+	var created, v string
+	var n sql.NullString
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT CAST(created AS CHAR), v, n FROM test.strictddl1 WHERE a = 1").Scan(&created, &v, &n))
+	assert.Equal(t, "0000-00-00 00:00:00", created)
+	assert.Equal(t, "hello world", v)
+	assert.False(t, n.Valid)
+
+	lax, err := New(testutils.DSN(), NewDBConfig())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(lax)
+	require.NoError(t, Exec(t.Context(), lax, "ALTER TABLE test.strictddl1 MODIFY v VARCHAR(5)"))
+	require.NoError(t, lax.QueryRowContext(t.Context(), "SELECT v FROM test.strictddl1 WHERE a = 1").Scan(&v))
+	assert.Equal(t, "hello", v)
 }

@@ -94,7 +94,7 @@ func restoreValueExprText(expr ast.ExprNode, bareTimestampKeyword bool) any {
 
 // restoreValueExprTextWith is restoreValueExprText with extra restore flags
 // added to whichever flag set the expression's shape selects, so that a
-// normalization rule can render in the shape's own form plus, say,
+// canonicalization rule can render in the shape's own form plus, say,
 // RestoreSkipRedundantParentheses.
 func restoreValueExprTextWith(expr ast.ExprNode, bareTimestampKeyword bool, extra format.RestoreFlags) any {
 	if expr == nil {
@@ -168,7 +168,7 @@ func isTimestampFuncName(name string) bool {
 }
 
 // parseExpressionText re-parses an expression that was previously restored to
-// text, returning its AST node. Normalization rules use it to work on the tree
+// text, returning its AST node. Canonicalization rules use it to work on the tree
 // rather than on the text: the structured form is where a MySQL canonical form
 // can be reasoned about.
 //
@@ -219,7 +219,7 @@ func rewriteExpressionText(p *parser.Parser, text *string, render func(ast.ExprN
 		return false
 	}
 	// A rewriter edits nodes in place, so the node handed back is the
-	// expression it was given. Check rather than assert anyway: normalization
+	// expression it was given. Check rather than assert anyway: canonicalization
 	// runs on every parse, and leaving the text alone beats panicking if a
 	// future visitor change breaks that.
 	rewritten, ok := node.(ast.ExprNode)
@@ -311,7 +311,9 @@ func restoreExpressionText(expr ast.ExprNode) (string, bool) {
 // a bare literal parses to and which MySQL writes on every bare literal it
 // stores from a utf8mb4 session, so that a user's 'x' compares equal to the
 // _utf8mb4'x' SHOW CREATE TABLE reports for it
-// (format.RestoreStringWithoutDefaultCharset). Dropping every introducer
+// (format.RestoreStringWithoutDefaultCharset together with
+// format.RestoreStringWithoutExplicitDefaultCharset, which also drops a written
+// _utf8mb4). Dropping every introducer
 // (format.RestoreStringWithoutCharset) is reserved for literal-style
 // defaults, which MySQL converts to the column's charset and reports bare.
 //
@@ -331,11 +333,19 @@ func restoreExprText(expr ast.ExprNode, flags format.RestoreFlags) (string, bool
 		return "", false
 	}
 	var sb strings.Builder
-	rCtx := format.NewRestoreCtx(flags|format.RestoreStringWithoutDefaultCharset, &sb)
+	rCtx := format.NewRestoreCtx(canonicalRestoreFlags(flags), &sb)
 	if err := expr.Restore(rCtx); err != nil {
 		return "", false
 	}
 	return sb.String(), true
+}
+
+// canonicalRestoreFlags adds the charset policy restoreExprText applies to
+// flags. A comparison key built from anything other than restoreExprText, such
+// as a whole restored constraint, must use it so that an expression compares
+// the same way it does in every other path.
+func canonicalRestoreFlags(flags format.RestoreFlags) format.RestoreFlags {
+	return flags | format.RestoreStringWithoutDefaultCharset | format.RestoreStringWithoutExplicitDefaultCharset
 }
 
 // extractLengthFromTypeString extracts length from type string like

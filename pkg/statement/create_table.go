@@ -55,7 +55,7 @@ type Column struct {
 	GeneratedStored bool           `json:"generated_stored,omitempty"` // true = STORED, false = VIRTUAL (only meaningful when GeneratedExpr is set)
 	// DefaultAsWritten is the literal DEFAULT as the schema spelled it, kept
 	// for emission. Default holds the value MySQL stores for that literal, as
-	// the normalization rules read it (the text SHOW CREATE TABLE reports
+	// the canonicalization rules read it (the text SHOW CREATE TABLE reports
 	// where that text is exact), and Diff compares it. The two can name
 	// different values: MySQL reports a float with six significant digits, so
 	// the live `float DEFAULT 1234567` reads back as '1234570', and a MODIFY
@@ -63,10 +63,10 @@ type Column struct {
 	// one MySQL reads itself, so emitting it stores exactly what a CREATE
 	// TABLE with it would have.
 	// Nil for an expression default, which is emitted from Default, and when a
-	// rule rewrites the emitted form on purpose (charUTF8MB4DefaultNormalizer).
+	// rule rewrites the emitted form on purpose (charUTF8MB4DefaultCanonicalizer).
 	// Not compared: see columnFieldsNotCompared.
 	DefaultAsWritten *DefaultLiteral `json:"default_as_written,omitempty"`
-	Checks           []ColumnCheck   `json:"checks,omitempty"`        // Column-level CHECK constraints, in declaration order; hoisted into Constraints by columnCheckNormalizer
+	Checks           []ColumnCheck   `json:"checks,omitempty"`        // Column-level CHECK constraints, in declaration order; hoisted into Constraints by columnCheckCanonicalizer
 	SRID             *uint32         `json:"srid,omitempty"`          // SRID attribute for spatial columns
 	Invisible        bool            `json:"invisible,omitempty"`     // INVISIBLE (MySQL 8.0.23+); VISIBLE is the default and is not recorded
 	NotSecondary     bool            `json:"not_secondary,omitempty"` // NOT SECONDARY: excluded from the secondary engine
@@ -88,7 +88,7 @@ type Column struct {
 // ColumnCheck is a column-level CHECK constraint as written in a column
 // definition: `c INT [CONSTRAINT name] CHECK (expr) [NOT ENFORCED]`. A column
 // can carry any number of them. MySQL stores each as a table-level constraint,
-// which is how SHOW CREATE TABLE reports them, so columnCheckNormalizer moves
+// which is how SHOW CREATE TABLE reports them, so columnCheckCanonicalizer moves
 // them to CreateTable.Constraints at parse time and the slice is empty on a
 // parsed CreateTable.
 type ColumnCheck struct {
@@ -116,7 +116,7 @@ type Index struct {
 	Comment    *string       `json:"comment,omitempty"`
 	// KeyBlockSize is the index's own KEY_BLOCK_SIZE; nil when none is set or
 	// it equals the table's, which SHOW CREATE TABLE omits
-	// (indexDefaultsNormalizer).
+	// (indexDefaultsCanonicalizer).
 	KeyBlockSize *uint64           `json:"key_block_size,omitempty"`
 	ParserName   *string           `json:"parser_name,omitempty"`
 	Options      map[string]string `json:"options,omitempty"`
@@ -125,7 +125,7 @@ type Index struct {
 	// reports it re-serialized, and emitted as written.
 	SecondaryEngineAttribute *string `json:"secondary_engine_attribute,omitempty"`
 
-	// InlineDerived marks a UNIQUE index that indexNormalizer synthesized
+	// InlineDerived marks a UNIQUE index that indexCanonicalizer synthesized
 	// from an inline column-level UNIQUE (`c INT UNIQUE`). Its name is only a
 	// guess at the server-assigned one (the column name, suffixed on collision),
 	// so diffIndexes pairs it with an equivalent unique index on the other side
@@ -252,7 +252,7 @@ func (c *Column) CarriesCharset() bool {
 // The diff does not use this: it deliberately treats an unwritten collation as
 // a match (see charsetCollationEqual) so it never emits a MODIFY it cannot
 // prove converged. Only utf8mb4 reaches it that way: every other charset's
-// default collation is fixed, and defaultCollationNormalizer writes it in at
+// default collation is fixed, and defaultCollationCanonicalizer writes it in at
 // parse time. A linter has the opposite bias — it reports a difference it can
 // prove, and stays silent otherwise.
 func (c *Column) EffectiveCharsetCollation(table *CreateTable) (cs, collation string) {
@@ -317,7 +317,7 @@ func (c *Column) declaresNull() bool {
 // AUTO_INCREMENT attribute in the column definition. MySQL applies the
 // attributes in order — AUTO_INCREMENT implies NOT NULL and a later NULL
 // clears it — so this is the one spelling of a nullable AUTO_INCREMENT column
-// (see autoIncrementNotNullNormalizer). A column built without a Raw
+// (see autoIncrementNotNullCanonicalizer). A column built without a Raw
 // definition declares nothing.
 func (c *Column) declaresNullAfterAutoIncrement() bool {
 	if c.Raw == nil {
@@ -343,9 +343,10 @@ func (c *Column) declaresNullAfterAutoIncrement() bool {
 // reference qualified with the table's own schema reads back unqualified, so
 // an empty Schema means the table's own schema — which a parsed CREATE TABLE
 // does not know. Two references therefore compare equal unless both are
-// qualified and name different schemas (see
-// constraintsEqualIgnoreNameAndEnforcement); a desired REFERENCES db2.parent
-// is not told apart from a live REFERENCES parent, whichever schema that is.
+// qualified and name different schemas (see referencedSchemasEqual); a
+// desired REFERENCES db2.parent is not told apart from a live REFERENCES
+// parent, whichever schema that is. DiffOptions.DefaultSchema names the
+// table's schema and removes that blind spot.
 type ForeignKeyReference struct {
 	Schema   string   `json:"schema,omitempty"`
 	Table    string   `json:"table"`
@@ -394,6 +395,11 @@ type TableOptions struct {
 	// text as written; compared as JSON (engineAttributeEqual) because MySQL
 	// reports it re-serialized, and emitted as written. '' is not recorded.
 	SecondaryEngineAttribute *string `json:"secondary_engine_attribute,omitempty"`
+	// Encryption is the table's ENCRYPTION option ('Y' or 'N'; MySQL accepts
+	// either case). encryptionCanonicalizer upper-cases it and keeps an explicit
+	// 'N' distinct from an absent option; diffTableOptions (encryptionClause)
+	// decides what an absent or 'N' value means when diffing.
+	Encryption *string `json:"encryption,omitempty"`
 }
 
 // PartitionOptions represents table partitioning configuration
@@ -421,7 +427,7 @@ type PartitionDefinition struct {
 
 // PartitionStorage holds the storage options of a partition or subpartition
 // definition. A partition with named subpartitions holds none: MySQL stores
-// them on each subpartition (see partitionOptionsNormalizer).
+// them on each subpartition (see partitionOptionsCanonicalizer).
 type PartitionStorage struct {
 	DataDirectory  *string `json:"data_directory,omitempty"`
 	IndexDirectory *string `json:"index_directory,omitempty"` // InnoDB rejects it (error 1031)
@@ -730,7 +736,7 @@ func (ct *CreateTable) ToTableInfo(schemaName string) (*table.TableInfo, error) 
 
 // primaryKeyColumns returns the table's primary key columns in key order, or
 // nil when the table has no primary key. An inline column-level PRIMARY KEY has
-// already been materialized into a table-level index by primaryKeyNormalizer,
+// already been materialized into a table-level index by primaryKeyCanonicalizer,
 // so reading the PRIMARY KEY index covers both spellings.
 func (ct *CreateTable) primaryKeyColumns() []string {
 	pk := ct.getPrimaryKeyIndex()
@@ -793,12 +799,12 @@ func (ct *CreateTable) parseToStruct() {
 		ct.Partition = ct.parsePartitionOptions(ct.Raw.Partition)
 	}
 
-	// Apply the normalization rules now that every field is populated. This
-	// includes the long-standing normalizers (column-CHECK hoisting, unnamed
+	// Apply the canonicalization rules now that every field is populated. This
+	// includes the long-standing canonicalizers (column-CHECK hoisting, unnamed
 	// index naming, BINARY-attribute resolution) plus any registered by an
-	// init() in a normalize_*.go file. See normalize.go. Copy the result back
-	// onto the receiver so a rule that returns a new instance is honored.
-	*ct = *runNormalizers(ct)
+	// init() in a canonicalize_*.go file. See canonicalize.go. Copy the result
+	// back onto the receiver so a rule that returns a new instance is honored.
+	*ct = *runCanonicalizers(ct)
 }
 
 // parseColumn converts a column definition to a Column struct
@@ -829,10 +835,10 @@ func (ct *CreateTable) parseColumn(col *ast.ColumnDef) Column {
 	// (e.g. varchar(100) BINARY), which does NOT change the data type —
 	// MySQL canonicalizes it to the binary collation of the column's
 	// charset (varchar(100) COLLATE utf8mb4_bin). That case is resolved by
-	// binaryAttributeNormalizer once table options are known; converting it
+	// binaryAttributeCanonicalizer once table options are known; converting it
 	// here would emit a destructive varchar -> varbinary type change. A
 	// column that inherits a binary table default, or writes COLLATE binary,
-	// is converted by binaryCharsetNormalizer.
+	// is converted by binaryCharsetCanonicalizer.
 	if mysql.HasBinaryFlag(col.Tp.GetFlag()) && col.Tp.GetCharset() == "binary" {
 		if binType, ok := binaryTypeOf(column.Type); ok {
 			column.Type = binType
@@ -872,7 +878,7 @@ func (ct *CreateTable) parseColumn(col *ast.ColumnDef) Column {
 	// Extract charset and collation from the type itself
 	// (they may be overridden by column options later).
 	// Spatial and VECTOR types carry a synthetic "binary" charset/collation
-	// here that is not valid SQL to emit; charsetlessTypeNormalizer strips
+	// here that is not valid SQL to emit; charsetlessTypeCanonicalizer strips
 	// it — along with any the author wrote by hand — once parsing is done.
 	if charset := col.Tp.GetCharset(); charset != "" {
 		column.Charset = &charset
@@ -924,7 +930,7 @@ func (ct *CreateTable) parseColumn(col *ast.ColumnDef) Column {
 				// distinctions the characters cannot carry — the TRUE keyword
 				// against the 1 it aliases, a bit literal against a string
 				// that happens to spell one — and both emission and the
-				// normalization rules need them back.
+				// canonicalization rules need them back.
 				column.DefaultKind = classifyDefaultLiteral(defaultExpr)
 
 				if literal, isStr := stringLiteralValue(defaultExpr); isStr {
@@ -945,7 +951,7 @@ func (ct *CreateTable) parseColumn(col *ast.ColumnDef) Column {
 					column.Default = &defaultRaw
 				}
 				if !column.DefaultIsExpr {
-					// Keep the literal for emission before the normalization
+					// Keep the literal for emission before the canonicalization
 					// rules rewrite Default to MySQL's reading of it.
 					column.DefaultAsWritten = &DefaultLiteral{Text: *column.Default, Kind: column.DefaultKind}
 				}
@@ -985,7 +991,7 @@ func (ct *CreateTable) parseColumn(col *ast.ColumnDef) Column {
 			// constraints in SHOW CREATE TABLE, so this is only seen when
 			// parsing user-written statements. A column may carry several,
 			// each with its own name and enforcement; every one is kept, in
-			// order, for columnCheckNormalizer to hoist.
+			// order, for columnCheckCanonicalizer to hoist.
 			if opt.Expr != nil {
 				if exprStr, ok := restoreExpressionText(opt.Expr); ok {
 					column.Checks = append(column.Checks, ColumnCheck{
@@ -1152,7 +1158,7 @@ func (ct *CreateTable) parseConstraint(constraint *ast.Constraint) Constraint {
 			// expressions may contain case-sensitive string literals: the
 			// result is not lowercased and literals keep their quotes. The
 			// stored text is then rewritten into canonical parenthesization
-			// by expressionParenNormalizer when the normalization rules run,
+			// by expressionParenCanonicalizer when the canonicalization rules run,
 			// so MySQL's fully-parenthesized SHOW CREATE TABLE form and
 			// user-written DDL compare equal when — and only when — the
 			// expressions are structurally identical.
@@ -1347,6 +1353,10 @@ func (ct *CreateTable) parseTableOptions(options []*ast.TableOption) *TableOptio
 		case ast.TableOptionSecondaryEngineAttribute:
 			if option.StrValue != "" {
 				tableOpts.SecondaryEngineAttribute = &option.StrValue
+			}
+		case ast.TableOptionEncryption:
+			if option.StrValue != "" {
+				tableOpts.Encryption = &option.StrValue
 			}
 		case ast.TableOptionRowFormat:
 			// ROW_FORMAT=DEFAULT is the absence of a row format: MySQL stores
@@ -1679,7 +1689,7 @@ func (ct *CreateTable) parseSubPartitionDefinition(sub *ast.SubPartitionDefiniti
 	}
 
 	// Parse subpartition options. An empty COMMENT is kept: it stops the
-	// partition's comment from applying, and partitionOptionsNormalizer drops
+	// partition's comment from applying, and partitionOptionsCanonicalizer drops
 	// it after that.
 	for _, opt := range sub.Options {
 		switch {
@@ -1728,6 +1738,10 @@ func (ct *CreateTable) parseExpression(expr ast.ExprNode) any {
 // DROP and ADD.
 // If opts is nil, NewDiffOptions() defaults are used.
 func (ct *CreateTable) Diff(target *CreateTable, opts *DiffOptions) ([]*AbstractStatement, error) {
+	return ct.diff(target, opts, nil)
+}
+
+func (ct *CreateTable) diff(target *CreateTable, opts *DiffOptions, tightenedColumns *[]string) ([]*AbstractStatement, error) {
 	if opts == nil {
 		opts = NewDiffOptions()
 	}
@@ -1769,7 +1783,7 @@ func (ct *CreateTable) Diff(target *CreateTable, opts *DiffOptions) ([]*Abstract
 	rebuilt := ct.rebuiltColumns(target)
 
 	// 1. Diff columns (DROP, ADD, MODIFY)
-	columnClauses := ct.diffColumns(target, opts, rebuilt)
+	columnClauses := ct.diffColumns(target, opts, rebuilt, tightenedColumns)
 	alterClauses = append(alterClauses, columnClauses...)
 
 	// 2. Diff indexes (DROP, ADD). An index whose options alone change (same
@@ -1815,7 +1829,7 @@ func (ct *CreateTable) Diff(target *CreateTable, opts *DiffOptions) ([]*Abstract
 	// 3. Diff constraints (DROP, ADD). A foreign key added back under a name
 	// the same diff drops takes a replacement name, because MySQL rejects the
 	// same-name DROP and ADD in one ALTER (error 1826).
-	constraintClauses := ct.diffConstraints(target, rebuilt, takenNames)
+	constraintClauses := ct.diffConstraints(target, rebuilt, takenNames, opts.DefaultSchema)
 	alterClauses = append(alterClauses, constraintClauses...)
 
 	// 4. Diff table options
@@ -2028,7 +2042,7 @@ func isVirtualGenerated(col *Column) bool {
 // diffColumns compares columns and returns ALTER clauses for differences.
 // rebuilt names the columns that are dropped and added back instead of
 // modified (see rebuiltColumns).
-func (ct *CreateTable) diffColumns(target *CreateTable, opts *DiffOptions, rebuilt map[string]bool) []string {
+func (ct *CreateTable) diffColumns(target *CreateTable, opts *DiffOptions, rebuilt map[string]bool, tightenedColumns *[]string) []string {
 	var clauses []string
 
 	// Build maps for easier lookup. Keys are lowercased so identifier
@@ -2117,6 +2131,8 @@ func (ct *CreateTable) diffColumns(target *CreateTable, opts *DiffOptions, rebui
 					}
 				}
 				clauses = append(clauses, clause)
+			} else if tightenedColumns != nil && allowsNotNullRelaxation(sourceCol, &targetCol, opts) {
+				*tightenedColumns = append(*tightenedColumns, sourceCol.Name)
 			}
 		}
 
@@ -2239,7 +2255,7 @@ func (ct *CreateTable) calculateColumnPositioning(target *CreateTable, sourceCol
 }
 
 // pairInlineUniqueNames reconciles the names of unique indexes that one side
-// declared inline (`c INT UNIQUE`). indexNormalizer names such an index after
+// declared inline (`c INT UNIQUE`). indexCanonicalizer names such an index after
 // its column, which is only a guess at the name the server assigned: the live
 // table may call it c_2, or whatever an earlier definition left behind. A
 // unique index on the same column set whose name differs, when at least one
@@ -2355,7 +2371,7 @@ func (ct *CreateTable) spatialIndexesBlockingSRIDChange(target *CreateTable) map
 // absent from the source: a same-named target index is a plain ADD.
 func (ct *CreateTable) diffIndexes(target *CreateTable, rebuilt, droppedBefore, takenNames map[string]bool) (clauses []string, separateStatements [][]string, err error) {
 	// Inline column-level UNIQUE / PRIMARY KEY have already been materialized
-	// into ct.Indexes by normalization (see indexNormalizer, primaryKeyNormalizer),
+	// into ct.Indexes by canonicalization (see indexCanonicalizer, primaryKeyCanonicalizer),
 	// so both index sets can be walked directly. The lists are copied because
 	// pairInlineUniqueNames renames entries, and the caller's tables must not
 	// change under a diff.
@@ -2399,8 +2415,8 @@ func (ct *CreateTable) diffIndexes(target *CreateTable, rebuilt, droppedBefore, 
 	// Collect DROP operations and sort by name for deterministic output
 	var dropClauses []string
 
-	// The primary key is a table-level index on both sides after normalization
-	// (see primaryKeyNormalizer), so its add/drop/change falls out of the normal
+	// The primary key is a table-level index on both sides after canonicalization
+	// (see primaryKeyCanonicalizer), so its add/drop/change falls out of the normal
 	// index diff below — no inline-PK special cases are needed. pkDropAdded just
 	// guards against emitting "DROP PRIMARY KEY" twice from the source loop.
 	pkDropAdded := false
@@ -2633,7 +2649,7 @@ func replacementName(name string, taken map[string]bool) string {
 // it creates for a foreign key after the constraint when the columns have
 // none); a collision with a foreign key of another table in the schema fails
 // the ALTER with error 1826, and nothing has changed.
-func (ct *CreateTable) diffConstraints(target *CreateTable, rebuilt, takenNames map[string]bool) (clauses []string) {
+func (ct *CreateTable) diffConstraints(target *CreateTable, rebuilt, takenNames map[string]bool, defaultSchema string) (clauses []string) {
 
 	var p *parser.Parser
 	readsRebuilt := func(c *Constraint) bool {
@@ -2689,7 +2705,7 @@ func (ct *CreateTable) diffConstraints(target *CreateTable, rebuilt, takenNames 
 			if matchedTargetByExpression[constraintKey(targetConstr)] || readsRebuilt(targetConstr) {
 				continue // already paired with another source constraint, or re-added for a rebuild
 			}
-			if constraintsEqualIgnoreName(sourceConstr, targetConstr) {
+			if constraintsEqualIgnoreName(sourceConstr, targetConstr, defaultSchema) {
 				matchedSourceByExpression[constraintKey(sourceConstr)] = true
 				matchedTargetByExpression[constraintKey(targetConstr)] = true
 				break
@@ -2714,8 +2730,8 @@ func (ct *CreateTable) diffConstraints(target *CreateTable, rebuilt, takenNames 
 		}
 
 		// Drop if constraint doesn't exist in target OR if it changed
-		if rebuild || !exists || !constraintsEqual(sourceConstr, targetConstr) {
-			if !rebuild && exists && constraintsEqualExceptEnforcement(sourceConstr, targetConstr) {
+		if rebuild || !exists || !constraintsEqual(sourceConstr, targetConstr, defaultSchema) {
+			if !rebuild && exists && constraintsEqualExceptEnforcement(sourceConstr, targetConstr, defaultSchema) {
 				// Only the [NOT] ENFORCED state changed: use MySQL's targeted
 				// ALTER CHECK clause instead of DROP+ADD. Flipping to NOT
 				// ENFORCED is then metadata-only (INSTANT-capable); flipping
@@ -2753,8 +2769,8 @@ func (ct *CreateTable) diffConstraints(target *CreateTable, rebuilt, takenNames 
 		sourceConstr, existsInSource := sourceConstraints[constraintKey(&targetConstr)]
 		rebuild := droppedForRebuild[constraintKey(&targetConstr)] || readsRebuilt(&targetConstr)
 
-		if rebuild || !existsInSource || !constraintsEqual(sourceConstr, &targetConstr) {
-			if !rebuild && existsInSource && constraintsEqualExceptEnforcement(sourceConstr, &targetConstr) {
+		if rebuild || !existsInSource || !constraintsEqual(sourceConstr, &targetConstr, defaultSchema) {
+			if !rebuild && existsInSource && constraintsEqualExceptEnforcement(sourceConstr, &targetConstr, defaultSchema) {
 				continue // enforcement-only change; handled by ALTER CHECK above
 			}
 			if targetConstr.Type == "FOREIGN KEY" && droppedForeignKeys[strings.ToLower(targetConstr.Name)] {
@@ -2890,6 +2906,9 @@ func (ct *CreateTable) diffTableOptions(target *CreateTable, opts *DiffOptions) 
 	optionClause("CHECKSUM", flagText(source.Checksum), flagText(dest.Checksum), "0")
 	optionClause("DELAY_KEY_WRITE", flagText(source.DelayKeyWrite), flagText(dest.DelayKeyWrite), "0")
 	optionClause("AUTOEXTEND_SIZE", uintText(source.AutoextendSize), uintText(dest.AutoextendSize), "0")
+	if clause := encryptionClause(source.Encryption, dest.Encryption); clause != "" {
+		clauses = append(clauses, clause)
+	}
 	if !engineAttributeEqual(source.SecondaryEngineAttribute, dest.SecondaryEngineAttribute) {
 		attr := ""
 		if dest.SecondaryEngineAttribute != nil {
@@ -2899,6 +2918,29 @@ func (ct *CreateTable) diffTableOptions(target *CreateTable, opts *DiffOptions) 
 	}
 
 	return clauses
+}
+
+// encryptionClause returns the ENCRYPTION clause that takes a table with the
+// source option to one declared with the dest option, or "" when none is
+// needed. Absent and 'N' are the same state on the live side (SHOW CREATE
+// TABLE prints no ENCRYPTION for an unencrypted table on a server whose
+// default is OFF), so they compare equal; but an absent option on the declared
+// side means "not specified" and is never changed: where encryption is the
+// default an omitted option is encrypted, and planning ENCRYPTION='N' for it
+// would decrypt every such table. Only a declared 'N' decrypts, and only a
+// table that is encrypted. See encryptionCanonicalizer.
+func encryptionClause(source, dest *string) string {
+	if dest == nil {
+		return ""
+	}
+	current := "N"
+	if source != nil {
+		current = *source
+	}
+	if current == *dest {
+		return ""
+	}
+	return "ENCRYPTION='" + sqlescape.EscapeString(*dest) + "'"
 }
 
 // uintText, boolText and flagText render an optional table option value as
@@ -2926,6 +2968,10 @@ func flagText(v bool) *string {
 		return nil
 	}
 	return new("1")
+}
+
+func allowsNotNullRelaxation(validated, reference *Column, opts *DiffOptions) bool {
+	return opts.IgnoreNotNullRelaxation && !validated.Nullable && reference.Nullable
 }
 
 // columnsEqualWithContext checks if two columns are equal, considering table
@@ -2972,11 +3018,8 @@ func (ct *CreateTable) columnsEqualWithContext(a, b *Column, target *CreateTable
 	// DiffCreateTables caller means `a` is the schema under validation and `b`
 	// the reference: this forgives a validated schema that is stricter, which
 	// is the direction the option documents.
-	if a.Nullable != b.Nullable {
-		forgivenRelaxation := opts.IgnoreNotNullRelaxation && !a.Nullable && b.Nullable
-		if !forgivenRelaxation {
-			return false
-		}
+	if a.Nullable != b.Nullable && !allowsNotNullRelaxation(a, b, opts) {
+		return false
 	}
 	// Normalize default values for nullable columns:
 	// For nullable columns, nil and the NULL *keyword* are semantically
@@ -3018,7 +3061,7 @@ func (ct *CreateTable) columnsEqualWithContext(a, b *Column, target *CreateTable
 	// compare equal — the value itself is already compared above.
 	//
 	// Two spellings of one default reach here already folded to the same kind
-	// (see the normalization rules), so a kind difference at this point is a
+	// (see the canonicalization rules), so a kind difference at this point is a
 	// difference in the default itself.
 	if a.DefaultKind != b.DefaultKind && !isNumericColumnType(a.Type) {
 		return false
@@ -3034,7 +3077,7 @@ func (ct *CreateTable) columnsEqualWithContext(a, b *Column, target *CreateTable
 	// table-level UNIQUE KEY (that is what SHOW CREATE TABLE reports), and a
 	// MODIFY COLUMN cannot express uniqueness anyway (formatColumnDefinition
 	// never emits UNIQUE). Inline uniques are materialized into table-level
-	// indexes by normalization — see indexNormalizer / diffIndexes.
+	// indexes by canonicalization — see indexCanonicalizer / diffIndexes.
 	if !ptrEqual(a.Comment, b.Comment) {
 		return false
 	}

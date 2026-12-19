@@ -136,7 +136,7 @@ While the copy runs, the change source applies binlog row images to `_new`. With
 
 With `--defer-cutover`, which is read once at startup, the runner blocks before cutover while a table named `_spirit_sentinel` exists in the schema. A fresh run creates the sentinel in setup (a resume does not), and an operator drops it to release the cutover. Without `--defer-cutover` the step is skipped, even if a sentinel exists: one created by hand during the run, or left behind by another run such as a cancelled deferred migration, never holds a cutover nobody deferred (`flags.Cutover.WaitsOnSentinel`).
 
-If no sentinel exists, the step returns immediately. While waiting, a **continuous checksum** re-verifies the tables in the background, at most one pass per hour. A divergence it confirms aborts the migration rather than being repaired. Entering the wait discards the saved checksum watermark, so a run interrupted during the wait keeps its copy progress but repeats the whole initial checksum when it resumes. The wait gives up with an error after 48 hours (`sentinel.WaitLimit`). See [defer-cutover](../../docs/migrate.md#defer-cutover).
+If no sentinel exists, the step returns immediately. While waiting, a **continuous checksum** re-verifies the tables in the background, at most one pass per hour. A divergence it confirms aborts the migration rather than being repaired. Entering the wait discards the saved checksum watermark, so a run interrupted during the wait keeps its copy progress but repeats the whole initial checksum when it resumes. The wait gives up with an error after 720 hours (30 days, `sentinel.WaitLimit`). See [defer-cutover](../../docs/migrate.md#defer-cutover).
 
 ### 14. Cutover
 
@@ -197,6 +197,7 @@ Package [`pkg/check`](../check/README.md) holds the rules that decide whether Sp
 |-------|-------------|--------|
 | `PhasePreRun` | `Migration.Run`, before `Runner.Run` (see [below](#using-spirit-migration-as-a-go-package)) | `version` |
 | `PhaseStatement` | Before advisory locks and the INSTANT/INPLACE attempt | `addforeignkey`, `enumReorder`, `enumSetRemoval`, `illegalClause`, `primarykey`, `primarykeybit`, `primarykeycollationstatement`, `primarykeyexists`, `primarykeyfloat`, `setReorder`, `tableidentifier` |
+| `PhasePrivileges` | Before any statement runs, including a single `CREATE TABLE` or `DROP TABLE` that Spirit runs directly | `referencesprivilege` |
 | `PhasePreflight` | After the INSTANT/INPLACE attempt fails, before setup | `addforeignkey`, `configuration`, `dropadd`, `enumReorder`, `enumSetRemoval`, `hasforeignkeys`, `hastriggers`, `illegalClause`, `primarykey`, `privileges`, `rename`, `replica`, `setReorder`, `settings`, `tableidentifier`, `tablename`, `version` |
 | `PhasePostSetup` | After `_new` exists, before the copy | `hasforeignkeys`, `primarykeybit`, `primarykeycollation`, `primarykeyfloat`, `replicahealth` |
 | `PhaseCutover` | After the sentinel wait, before cutover | `hasforeignkeys`, `hastriggers`, `replicahealth` |
@@ -205,6 +206,7 @@ Package [`pkg/check`](../check/README.md) holds the rules that decide whether Sp
 What the checks enforce, grouped:
 
 - **Server configuration and privileges** (`version`, `configuration`, `privileges`, `replica`, `replicahealth`): MySQL 8.0+, row-based binlogs with full row images, the privileges listed in the root [README](../../README.md#requirements), and healthy, readable replicas when `--replica-dsn` is set.
+- **Statement privileges** (`referencesprivilege`): a `CREATE TABLE` with a foreign key needs `REFERENCES` on each parent table, granted globally, on the parent's database, or on the parent table. A column-level grant is not enough: MySQL refuses the foreign key without a table-level grant. A column's inline `REFERENCES` counts from MySQL 9.0, the first version that creates a foreign key from it. Table names are compared exactly when `lower_case_table_names` is 0, and ignoring case otherwise. `check.PrivilegeRefusal` exposes this phase to callers that want to know before running a statement.
 - **Settings** (`settings`): `--threads` between 1 and 64, `--replica-max-lag` between 10s and 4h.
 - **Names** (`tablename`, `tableidentifier`): non-empty, at most 64 characters, and no `.` or backtick in the schema or table name.
 - **Primary key** (`primarykey`, `primarykeyexists`, `primarykeybit`, `primarykeyfloat`, `primarykeycollation`, `primarykeycollationstatement`): the table must have a primary key, and the `ALTER` must not drop it, change its collation, or involve a `BIT` or `FLOAT` primary key column. The chunkers and the change source depend on comparing key values exactly.
@@ -213,7 +215,7 @@ What the checks enforce, grouped:
 
 Statement-phase checks use only the statement and the table's current definition, with no database connection. A failure in this phase is certain: Spirit can never run the statement. Checks that MySQL's own DDL might satisfy (`dropadd`, `rename`) are excluded from it. `check.StatementRefusal` exposes this phase to callers that want to classify a statement before running it.
 
-A check wraps its error with `refuse()` (matched by `check.ErrRefused`) when retrying cannot help. Only `hasforeignkeys` and `hastriggers` do this, so that cutover stops retrying when they fail. No flag skips a check.
+A check wraps its error with `refuse()` (matched by `check.ErrRefused`) when retrying cannot help. `hasforeignkeys` and `hastriggers` do this so that cutover stops retrying when they fail, and `referencesprivilege` does it because a missing grant does not appear on its own. No flag skips a check.
 
 To add a check, see [pkg/check](../check/README.md#adding-a-check).
 

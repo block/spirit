@@ -132,7 +132,7 @@ func TestHelperFunctions(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, ct1.getPrimaryKeyIndex())
 
-		// Table with inline primary key (column-level): normalization
+		// Table with inline primary key (column-level): canonicalization
 		// materializes it into a table-level PRIMARY KEY index.
 		ct2, err := ParseCreateTable("CREATE TABLE t2 (id INT PRIMARY KEY)")
 		require.NoError(t, err)

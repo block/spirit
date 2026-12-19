@@ -15,7 +15,7 @@ import (
 )
 
 type resumeChunker struct {
-	*testChunker
+	*table.MockChunker
 	opened       string
 	watermark    string
 	watermarkErr error
@@ -27,7 +27,7 @@ func (c *resumeChunker) GetLowWatermark() (string, error) { return c.watermark, 
 func TestFactoryVerificationResume(t *testing.T) {
 	for _, mode := range []string{"single", "lockless"} {
 		t.Run(mode, func(t *testing.T) {
-			chunker := &resumeChunker{testChunker: newTestChunker(0), watermark: "verified-prefix"}
+			chunker := &resumeChunker{MockChunker: newTestChunker(0), watermark: "verified-prefix"}
 			cfg := NewCheckerDefaultConfig()
 			cfg.Watermark = "saved-prefix"
 			cfg.Applier = &applier.MockApplier{}
@@ -58,6 +58,35 @@ func TestFactoryVerificationResume(t *testing.T) {
 	}
 }
 
+// TestFactoryResumedFirstPass: a lockless checker built at a checkpointed
+// watermark marks its first walk resumed. "{}", which a multi-table chunker
+// reports before any table has a watermark, opens every table from the
+// beginning, so the factory opens the chunker as it would with none and the
+// walk is not marked.
+func TestFactoryResumedFirstPass(t *testing.T) {
+	build := func(t *testing.T, watermark string) (*LocklessChecker, *resumeChunker) {
+		t.Helper()
+		chunker := &resumeChunker{MockChunker: table.NewMockChunker("t1", 10)}
+		cfg := NewCheckerDefaultConfig()
+		cfg.Lockless = true
+		cfg.Applier = &applier.MockApplier{}
+		cfg.Watermark = watermark
+		checker, err := NewChecker([]*sql.DB{{}}, chunker, []change.Source{&change.MockSource{}}, cfg)
+		require.NoError(t, err)
+		return checker.(*LocklessChecker), chunker
+	}
+
+	c, chunker := build(t, "saved-prefix")
+	require.Equal(t, "saved-prefix", chunker.opened)
+	require.True(t, c.walkResumed.Load())
+
+	c, chunker = build(t, "{}")
+	require.Empty(t, chunker.opened, "an empty watermark map is not opened as one")
+	_, err := chunker.Next()
+	require.NoError(t, err, "the factory opened the chunker from the beginning")
+	require.False(t, c.walkResumed.Load())
+}
+
 func TestFactoryLocklessConfigAndLifecycle(t *testing.T) {
 	chunker := newTestChunker(0)
 	feed := &change.MockSource{}
@@ -82,7 +111,7 @@ func TestFactoryLocklessConfigAndLifecycle(t *testing.T) {
 		require.False(t, checker.StartTime().IsZero())
 		require.Positive(t, checker.ExecTime())
 	}
-	require.Equal(t, 1, chunker.resets)
+	require.Equal(t, 1, chunker.ResetCount())
 	require.Equal(t, 2, feed.PeriodicFlushStarts())
 	require.Equal(t, feed.PeriodicFlushStarts(), feed.PeriodicFlushStops())
 }
@@ -339,7 +368,7 @@ func TestFactoryCheckerSelection(t *testing.T) {
 }
 
 func TestSnapshotResumeWatermarkNotReady(t *testing.T) {
-	chunker := &resumeChunker{testChunker: newTestChunker(0), watermarkErr: table.ErrWatermarkNotReady}
+	chunker := &resumeChunker{MockChunker: newTestChunker(0), watermarkErr: table.ErrWatermarkNotReady}
 	checker := &SingleChecker{chunker: chunker}
 	_, err := checker.ResumeWatermark()
 	require.ErrorIs(t, err, table.ErrWatermarkNotReady)

@@ -132,7 +132,7 @@ func TestTargetSchemaDiffNarrowNotNullRelaxation(t *testing.T) {
 
 // TestTargetSchemaDiffPublicContract pins what TargetSchemaDiff promises now
 // that it is exported: an empty diff means "the move will accept this target",
-// and the tolerated set is exactly two divergences. External callers preview a
+// and the tolerated set is exactly three divergences. External callers preview a
 // move by calling this and testing the result against "" — strata's
 // `keyspace move-tables` does, before the operator confirms — so a tolerance
 // added or removed here changes their verdict too, and a case moving between
@@ -148,6 +148,7 @@ func TestTargetSchemaDiffPublicContract(t *testing.T) {
 
 	tests := []struct {
 		name     string
+		source   string // empty means the shared source above
 		target   string
 		accepted bool
 	}{
@@ -225,7 +226,50 @@ func TestTargetSchemaDiffPublicContract(t *testing.T) {
 			accepted: false,
 		},
 		{
-			name: "target drops an index",
+			// A move defers this index on new hosts and restores it before
+			// the checksum, so a retried or resumed move must accept it.
+			name: "target lacks a deferrable secondary index",
+			target: "CREATE TABLE `corder` (\n" +
+				"  `order_id` bigint NOT NULL AUTO_INCREMENT,\n" +
+				"  `customer_id` bigint DEFAULT NULL,\n" +
+				"  `sku` varchar(128) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`order_id`)\n" +
+				") ENGINE=InnoDB",
+			accepted: true,
+		},
+		{
+			name: "target redefines an index",
+			target: "CREATE TABLE `corder` (\n" +
+				"  `order_id` bigint NOT NULL AUTO_INCREMENT,\n" +
+				"  `customer_id` bigint DEFAULT NULL,\n" +
+				"  `sku` varchar(128) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`order_id`),\n" +
+				"  KEY `idx_customer_id` (`sku`)\n" +
+				") ENGINE=InnoDB",
+			accepted: false,
+		},
+		{
+			name: "target adds an index",
+			target: "CREATE TABLE `corder` (\n" +
+				"  `order_id` bigint NOT NULL AUTO_INCREMENT,\n" +
+				"  `customer_id` bigint DEFAULT NULL,\n" +
+				"  `sku` varchar(128) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`order_id`),\n" +
+				"  KEY `idx_customer_id` (`customer_id`),\n" +
+				"  KEY `idx_sku` (`sku`)\n" +
+				") ENGINE=InnoDB",
+			accepted: false,
+		},
+		{
+			name: "target lacks a unique index",
+			source: "CREATE TABLE `corder` (\n" +
+				"  `order_id` bigint NOT NULL AUTO_INCREMENT,\n" +
+				"  `customer_id` bigint DEFAULT NULL,\n" +
+				"  `sku` varchar(128) DEFAULT NULL,\n" +
+				"  PRIMARY KEY (`order_id`),\n" +
+				"  UNIQUE KEY `uk_sku` (`sku`),\n" +
+				"  KEY `idx_customer_id` (`customer_id`)\n" +
+				") ENGINE=InnoDB",
 			target: "CREATE TABLE `corder` (\n" +
 				"  `order_id` bigint NOT NULL AUTO_INCREMENT,\n" +
 				"  `customer_id` bigint DEFAULT NULL,\n" +
@@ -238,7 +282,11 @@ func TestTargetSchemaDiffPublicContract(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			diff, err := TargetSchemaDiff("corder", source, tt.target)
+			src := source
+			if tt.source != "" {
+				src = tt.source
+			}
+			diff, err := TargetSchemaDiff("corder", src, tt.target)
 			require.NoError(t, err)
 			if tt.accepted {
 				require.Empty(t, diff, "the move must accept this target")
@@ -269,4 +317,94 @@ func TestSchemaDiffDetectsRealMismatch(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, diff, "a genuine column type mismatch must still be reported")
 	require.Contains(t, diff, "sku", "the reported diff should name the mismatched column")
+}
+
+func TestCompareTargetSchema(t *testing.T) {
+	const source = "CREATE TABLE src (id BIGINT NOT NULL PRIMARY KEY, zeta INT, alpha INT, KEY idx_alpha (alpha))"
+	tests := []struct {
+		name      string
+		source    string
+		target    string
+		tightened []string
+		deferred  bool
+		reject    bool
+	}{
+		{
+			name:   "identical",
+			source: source,
+			target: source,
+		},
+		{
+			name:      "case-insensitive columns use target spelling and sort order",
+			source:    "CREATE TABLE src (id BIGINT NOT NULL PRIMARY KEY, Alpha INT, zeta INT)",
+			target:    "CREATE TABLE dst (id BIGINT NOT NULL PRIMARY KEY, alpha INT NOT NULL, Zeta INT NOT NULL)",
+			tightened: []string{"Zeta", "alpha"},
+		},
+		{
+			name:   "implicit primary key nullability is canonicalized",
+			source: "CREATE TABLE src (id BIGINT, PRIMARY KEY (id))",
+			target: "CREATE TABLE dst (id BIGINT NOT NULL, PRIMARY KEY (id))",
+		},
+		{
+			name:     "deferred index only",
+			source:   source,
+			target:   "CREATE TABLE dst (id BIGINT NOT NULL PRIMARY KEY, zeta INT, alpha INT)",
+			deferred: true,
+		},
+		{
+			name:      "deferred index with tightened column",
+			source:    source,
+			target:    "CREATE TABLE dst (id BIGINT NOT NULL PRIMARY KEY, zeta INT, alpha INT NOT NULL)",
+			tightened: []string{"alpha"},
+			deferred:  true,
+		},
+		{
+			name:   "mismatch reports only alter",
+			source: source,
+			target: "CREATE TABLE dst (id BIGINT NOT NULL PRIMARY KEY, zeta BIGINT, alpha INT NOT NULL)",
+			reject: true,
+		},
+		{
+			name:   "loosened nullability is rejected",
+			source: "CREATE TABLE src (id BIGINT NOT NULL PRIMARY KEY, alpha INT NOT NULL)",
+			target: "CREATE TABLE dst (id BIGINT NOT NULL PRIMARY KEY, alpha INT)",
+			reject: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			comparison, err := CompareTargetSchema("t", tc.source, tc.target)
+			require.NoError(t, err)
+			alter, err := TargetSchemaDiff("t", tc.source, tc.target)
+			require.NoError(t, err)
+			require.Equal(t, alter, comparison.Alter)
+			require.Equal(t, tc.reject, comparison.Alter != "")
+			require.Equal(t, tc.tightened, comparison.TightenedColumns)
+			require.Equal(t, tc.deferred, comparison.DeferredIndexes)
+		})
+	}
+}
+
+func TestCompareTargetSchemaMalformedDDL(t *testing.T) {
+	const valid = "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY)"
+	const malformed = "CREATE TABLE t ("
+	for _, tc := range []struct {
+		name   string
+		source string
+		target string
+	}{
+		{name: "source", source: malformed, target: valid},
+		{name: "target", source: valid, target: malformed},
+		{name: "missing source", target: valid},
+		{name: "missing target", source: valid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			comparison, err := CompareTargetSchema("t", tc.source, tc.target)
+			require.Error(t, err)
+			require.Zero(t, comparison)
+			_, legacyErr := TargetSchemaDiff("t", tc.source, tc.target)
+			require.Error(t, legacyErr)
+			require.EqualError(t, err, legacyErr.Error())
+		})
+	}
 }

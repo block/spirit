@@ -64,8 +64,7 @@ func StatementRefusal(ctx context.Context, stmt, currentCreateTable string, logg
 		}
 	}
 	if checkErr := RunChecks(ctx, resources, logger, PhaseStatement); checkErr != nil {
-		var unclassified *classificationError
-		if errors.As(checkErr, &unclassified) {
+		if _, ok := errors.AsType[*classificationError](checkErr); ok {
 			return "", false, fmt.Errorf("classify statement against the current definition of table %q: %w", abs.Table, checkErr)
 		}
 		return checkErr.Error(), true, nil

@@ -11,7 +11,8 @@ import (
 )
 
 // PostState returns a deterministic post-state view of the schema: the existing
-// tables augmented with CREATE TABLE statements from changes, and existing tables
+// tables augmented with CREATE TABLE statements from changes, less the tables
+// DROP TABLE statements remove, and existing tables
 // patched with ADD/DROP/MODIFY/CHANGE COLUMN and ADD/DROP INDEX (and DROP PRIMARY
 // KEY) specs from ALTER TABLE statements. Other ALTER specs are ignored.
 //
@@ -29,6 +30,14 @@ func PostState(existing []*statement.CreateTable, changes []*statement.AbstractS
 
 	for _, change := range changes {
 		if change == nil {
+			continue
+		}
+		if change.IsDropTable() {
+			// A table the changes drop is not in the schema they leave, so no
+			// linter reports on it or counts it when comparing tables.
+			for _, name := range droppedTables(change) {
+				delete(byName, strings.ToLower(name))
+			}
 			continue
 		}
 		if change.IsCreateTable() {
@@ -462,7 +471,7 @@ func columnFromAst(colDef *ast.ColumnDef) statement.Column {
 		// COLLATE option below — the same order CreateTable.parseColumn uses,
 		// so a MODIFY/CHANGE COLUMN that converges a collation is visible to
 		// type_pedantic's collation rule. Spatial and VECTOR types carry a
-		// synthetic "binary" charset here that parseColumn's normalizer would
+		// synthetic "binary" charset here that charsetlessTypeCanonicalizer would
 		// strip; nothing reads charset for those types, so it is left alone.
 		if charset := colDef.Tp.GetCharset(); charset != "" {
 			col.Charset = &charset
@@ -598,4 +607,19 @@ func removeIndex(indexes statement.Indexes, name, typeMatch string) statement.In
 		out = append(out, idx)
 	}
 	return out
+}
+
+// droppedTables names every table a DROP TABLE statement removes. One
+// statement can drop several tables, and the statement's Table names only the
+// first.
+func droppedTables(change *statement.AbstractStatement) []string {
+	drop, ok := (*change.StmtNode).(*ast.DropTableStmt)
+	if !ok {
+		return []string{change.Table}
+	}
+	names := make([]string, 0, len(drop.Tables))
+	for _, t := range drop.Tables {
+		names = append(names, t.Name.String())
+	}
+	return names
 }

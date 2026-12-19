@@ -264,6 +264,51 @@ func TestTargetStateCheckNotNullShardKey(t *testing.T) {
 	})
 }
 
+// TestTargetStateCheckDeferredIndexes: a pre-created target that lacks only
+// the indexes a move defers (statement.RemoveSecondaryIndexes) passes, since
+// the move adds them back before its checksum. Lacking any other index, or
+// only some of the deferrable ones, still fails.
+func TestTargetStateCheckDeferredIndexes(t *testing.T) {
+	srcName, srcDB := createW3DDatabase(t)
+	tgtName, tgtDB := createW3DDatabase(t)
+	targetConfig := &mysql.Config{DBName: tgtName}
+
+	_, err := srcDB.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE %s.items (id BIGINT NOT NULL, a INT, b INT, c VARCHAR(32), PRIMARY KEY (id), KEY a_idx (a), KEY b_idx (b), UNIQUE KEY c_uniq (c))", srcName))
+	require.NoError(t, err)
+	sourceTable := table.NewTableInfo(srcDB, srcName, "items")
+	require.NoError(t, sourceTable.SetInfo(t.Context()))
+	resources := Resources{
+		Runtime:      Move,
+		Sources:      []Endpoint{{DB: srcDB, Config: &mysql.Config{DBName: srcName}}},
+		Targets:      []applier.Target{{DB: tgtDB, Config: targetConfig}},
+		SourceTables: []*table.TableInfo{sourceTable},
+	}
+
+	for _, tc := range []struct {
+		name, indexes string
+		ok            bool
+	}{
+		{"every index", ", KEY a_idx (a), KEY b_idx (b), UNIQUE KEY c_uniq (c)", true},
+		{"deferrable indexes dropped", ", UNIQUE KEY c_uniq (c)", true},
+		{"one deferrable index dropped", ", KEY b_idx (b), UNIQUE KEY c_uniq (c)", true},
+		{"deferrable index redefined", ", KEY a_idx (b), KEY b_idx (b), UNIQUE KEY c_uniq (c)", false},
+		{"unique index dropped", ", KEY a_idx (a), KEY b_idx (b)", false},
+		{"no secondary index", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tgtDB.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE %s.items (id BIGINT NOT NULL, a INT, b INT, c VARCHAR(32), PRIMARY KEY (id)%s)", tgtName, tc.indexes))
+			require.NoError(t, err)
+			defer func() { _, _ = tgtDB.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE %s.items", tgtName)) }()
+			err = targetStateCheck(t.Context(), resources, slog.Default())
+			if tc.ok {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "schema does not match")
+		})
+	}
+}
+
 // TestTargetStateCheckMisreportedEnumSetTarget checks that a pre-created
 // target is refused when it stores an ENUM member that SHOW CREATE TABLE
 // reports as '?'. Its reported definition equals that of a source whose member
@@ -333,4 +378,71 @@ func TestTargetStateCheckRejectsNullableTargetColumn(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "schema does not match")
 	require.Contains(t, err.Error(), "customer_id")
+}
+
+// TestTargetStateCheckDeferredAutoIncrementSupport: a sharded target without
+// the source's AUTO_INCREMENT may drop the index that supports it on the
+// source, and a re-run still accepts it.
+func TestTargetStateCheckDeferredAutoIncrementSupport(t *testing.T) {
+	srcName, srcDB := createW3DDatabase(t)
+	tgtName, tgtDB := createW3DDatabase(t)
+	_, err := srcDB.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE %s.items (p INT NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, a INT, PRIMARY KEY (p), KEY ai (id), KEY a_idx (a))", srcName))
+	require.NoError(t, err)
+	_, err = tgtDB.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE %s.items (p INT NOT NULL, id BIGINT NOT NULL, a INT, PRIMARY KEY (p))", tgtName))
+	require.NoError(t, err)
+	sourceTable := table.NewTableInfo(srcDB, srcName, "items")
+	require.NoError(t, sourceTable.SetInfo(t.Context()))
+	require.NoError(t, targetStateCheck(t.Context(), Resources{
+		Runtime:      Move,
+		Sources:      []Endpoint{{DB: srcDB, Config: &mysql.Config{DBName: srcName}}},
+		Targets:      []applier.Target{{DB: tgtDB, Config: &mysql.Config{DBName: tgtName}}},
+		SourceTables: []*table.TableInfo{sourceTable},
+	}, slog.Default()))
+}
+
+// TestTargetStateCheckRejectsViewUnderSourceTableName: a target view named
+// like a moved table is refused before anything is created or copied, and the
+// table behind the view is left untouched. An insertable view would otherwise
+// stand in for the destination table and pass the copier's writes through to
+// its backing table.
+func TestTargetStateCheckRejectsViewUnderSourceTableName(t *testing.T) {
+	srcName, srcDB := createW3DDatabase(t)
+	tgtName, tgtDB := createW3DDatabase(t)
+
+	_, err := srcDB.ExecContext(t.Context(),
+		fmt.Sprintf("CREATE TABLE %s.orders (id BIGINT NOT NULL, total INT NOT NULL, PRIMARY KEY (id))", srcName))
+	require.NoError(t, err)
+	_, err = srcDB.ExecContext(t.Context(), fmt.Sprintf("INSERT INTO %s.orders VALUES (1, 10), (2, 20)", srcName))
+	require.NoError(t, err)
+	sourceTable := table.NewTableInfo(srcDB, srcName, "orders")
+	require.NoError(t, sourceTable.SetInfo(t.Context()))
+
+	_, err = tgtDB.ExecContext(t.Context(),
+		fmt.Sprintf("CREATE TABLE %s.orders_backing (id BIGINT NOT NULL, total INT NOT NULL, PRIMARY KEY (id))", tgtName))
+	require.NoError(t, err)
+	_, err = tgtDB.ExecContext(t.Context(), fmt.Sprintf("INSERT INTO %s.orders_backing VALUES (100, 1000)", tgtName))
+	require.NoError(t, err)
+	testutils.RunSQLInDatabaseAsRoot(t, tgtName, `CREATE VIEW orders AS SELECT id, total FROM orders_backing`)
+
+	err = targetStateCheck(t.Context(), Resources{
+		Runtime:      Move,
+		Sources:      []Endpoint{{DB: srcDB, Config: &mysql.Config{DBName: srcName}}},
+		Targets:      []applier.Target{{DB: tgtDB, Config: &mysql.Config{DBName: tgtName}}},
+		SourceTables: []*table.TableInfo{sourceTable},
+	}, slog.Default())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "'orders' on target 0")
+	require.Contains(t, err.Error(), "is a view, not a table")
+
+	var ids []int64
+	rows, err := tgtDB.QueryContext(t.Context(), fmt.Sprintf("SELECT id FROM %s.orders_backing ORDER BY id", tgtName))
+	require.NoError(t, err)
+	defer utils.CloseAndLog(rows)
+	for rows.Next() {
+		var id int64
+		require.NoError(t, rows.Scan(&id))
+		ids = append(ids, id)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, []int64{100}, ids)
 }

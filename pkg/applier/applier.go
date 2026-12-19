@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/block/mysql"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/metrics"
 	"github.com/block/spirit/pkg/table"
@@ -59,6 +60,14 @@ var chunkTaskTimeout = time.Second * 60
 // Target represents a shard target with its database connection, configuration, and key range.
 // Key ranges are expressed as Vitess-style strings (e.g., "-80", "80-", "80-c0").
 // An empty string, "0" or "-" means all key space (unsharded).
+//
+// DB must be a session spirit's statements are valid on, as dbconn.New
+// configures it: connection charset utf8mb4 and an sql_mode without
+// NO_BACKSLASH_ESCAPES. Values are rendered as SQL literals
+// (table.Datum.String), and both backslash-escaped strings and the escaped
+// _binary'...' form of large binary values depend on these settings. Under
+// NO_BACKSLASH_ESCAPES, or a gbk/sjis/big5/cp932 connection charset, those
+// literals store different bytes, without an error.
 type Target struct {
 	DB       *sql.DB
 	Config   *mysql.Config
@@ -79,6 +88,10 @@ type ApplyCallback func(affectedRows int64, err error)
 // - Tracking pending writes
 // - Invoking callbacks when writes are complete
 type Applier interface {
+	// StreamedChangesWriter is the synchronous write path a change feed's
+	// subscription flushes through.
+	StreamedChangesWriter
+
 	// Start initializes the applier and starts its workers
 	Start(ctx context.Context) error
 
@@ -98,27 +111,6 @@ type Applier interface {
 	// approximate. See the Stats type for field semantics.
 	Stats() Stats
 
-	// DeleteKeys deletes rows by their key values synchronously. Each entry
-	// in keys is one key tuple of the original (typed) column values, in
-	// sourceTable.KeyColumns order.
-	// An empty locks slice means no under-lock flush: the delete runs on the
-	// regular write connection(s). When locks is non-empty, the delete is
-	// executed under the supplied table lock(s): one lock per target, each
-	// acquired on that target's own connection (the same *sql.DB as
-	// Target.DB). Each target's statements run under that target's lock,
-	// matched by connection identity. A missing lock for any target, or a lock
-	// that matches no target, is an error.
-	// Returns the number of rows affected and any error.
-	DeleteKeys(ctx context.Context, sourceTable, targetTable *table.TableInfo, keys [][]any, locks []*dbconn.TableLock) (int64, error)
-
-	// UpsertRows performs an upsert (REPLACE INTO ... VALUES) synchronously.
-	// The rows are LogicalRow structs containing the row images.
-	// An empty locks slice means no under-lock flush; when locks is non-empty
-	// the upsert is executed under the supplied table lock(s). See DeleteKeys
-	// for the lock contract (one lock per target).
-	// Returns the number of rows affected and any error.
-	UpsertRows(ctx context.Context, mapping *table.ColumnMapping, rows []LogicalRow, locks []*dbconn.TableLock) (int64, error)
-
 	// Wait blocks until all pending work is complete and all callbacks have been invoked
 	Wait(ctx context.Context) error
 
@@ -130,19 +122,39 @@ type Applier interface {
 	GetTargets() []Target
 }
 
-// LogicalRow represents the current state of a row in the subscription buffer.
-// This could be that it is deleted, or that it has RowImage that describes it.
-// If there is a RowImage, then it needs to be converted into the RowImage of the
-// newTable.
-type LogicalRow struct {
-	IsDeleted bool
-	RowImage  []any
+// StreamedChangesWriter writes streamed row changes to the target(s)
+// synchronously: the changes a change feed's subscription has buffered, as
+// deletes by key and upserts of full row images. It is the part of Applier a
+// subscription's flush uses; the copier's asynchronous Apply path is not part
+// of it.
+type StreamedChangesWriter interface {
+	// DeleteKeys deletes rows by their key values synchronously. Each entry
+	// in keys is one key tuple of the original (typed) column values, in
+	// sourceTable.KeyColumns order.
+	// An empty locks slice means no under-lock flush: the delete runs on the
+	// regular write connection(s). When locks is non-empty, the delete is
+	// executed under the supplied table lock(s): one lock per target, each
+	// acquired on that target's own connection (the same *sql.DB as
+	// Target.DB). Each target's statements run under that target's lock,
+	// matched by connection identity. A missing lock for any target, or a lock
+	// that matches no target, is an error.
+	// Returns the number of rows affected and any error.
+	DeleteKeys(ctx context.Context, sourceTable, targetTable *table.TableInfo, keys [][]any, locks []contract.TableLock) (int64, error)
+
+	// UpsertRows performs an upsert (REPLACE INTO ... VALUES) synchronously.
+	// The rows are contract.LogicalRow structs containing the row images.
+	// An empty locks slice means no under-lock flush; when locks is non-empty
+	// the upsert is executed under the supplied table lock(s). See DeleteKeys
+	// for the lock contract (one lock per target).
+	// Returns the number of rows affected and any error.
+	UpsertRows(ctx context.Context, mapping *table.ColumnMapping, rows []contract.LogicalRow, locks []contract.TableLock) (int64, error)
 }
 
 // deleteKeysInClause renders key value tuples into the element list of a
 // `(keycols) IN (...)` clause. Values go through table.Datum so binary
-// keys are hex-encoded; a quoted non-UTF-8 literal would trip MySQL's
-// utf8mb4 warning (block/spirit#948). String keys in a charset other than
+// keys render as _binary 0x... literals (a key is at most 3072 bytes, far
+// below table.EscapedBinaryMinBytes); a plain quoted non-UTF-8 literal would
+// trip MySQL's utf8mb4 warning (block/spirit#948). String keys in a charset other than
 // utf8mb4 are emitted with their charset introducer, so a latin1 key
 // matches its own row rather than the one its bytes spell in utf8mb4. Single-column keys render as a bare
 // literal, composite keys as a parenthesized tuple.
@@ -228,8 +240,12 @@ type rowData struct {
 // Returns a slice of row batches where each batch respects both chunkletMaxRows and MaxStatementSizeBytes limits.
 //
 // Note: A single row can exceed MaxStatementSizeBytes by itself. In this case, the row will be placed
-// in its own chunklet regardless of size. This is an edge case where we rely on max_allowed_packet
-// being large enough (typically 64 MiB default vs our 1 MiB threshold).
+// in its own chunklet regardless of size. This is an edge case where we rely on the server's
+// max_allowed_packet being large enough (64 MiB default vs our 1 MiB threshold). Binary values
+// of table.EscapedBinaryMinBytes or more render at about one byte per byte (Datum.String), so a
+// row the application could insert usually fits (a value made mostly of quotes or backslashes
+// still doubles under escaping), and the driver takes its limit from the server (see dbconn's
+// newDSN). A row that does not fit fails loudly, in the driver or the server.
 func splitRowsIntoChunklets(rows []rowData) [][]rowData {
 	if len(rows) == 0 {
 		return nil

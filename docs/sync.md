@@ -23,6 +23,39 @@ changes until the process is signalled. On a clean shutdown it drains the
 outstanding changes and records a checkpoint; a re-run resumes from that
 checkpoint rather than re-copying from scratch.
 
+The checkpoint also records how far verification has got, and whether a pass
+has been clean yet, so a re-run resumes the verification instead of starting
+it again:
+
+- Before the first clean pass, a re-run continues the initial verification,
+  which repairs what it finds, from where the last run stopped.
+- After it, a re-run continues continuous verification from where the last
+  run stopped, and reports the earlier clean pass as its own, so the sync is
+  not set back to unverified by a restart. Continuous verification does not
+  repair: a divergence it finds stops the sync and records that the next run
+  must verify, and repair, from the beginning.
+
+The rows below the recorded point were observed equal, and the resumed change
+feed replays every change made since, including changes made while the sync
+was stopped, so they stay verified.
+
+That argument covers changes that reach the target through the sync, and only
+those. What a resume does not do:
+
+- It does not read the recorded prefix again, so a target row changed out of
+  band (by something other than the sync) below that point is not found
+  until the next pass that starts at the beginning of the table. After the
+  first clean pass that is the next continuous pass; how long that takes
+  depends on the size of the tables and the pass interval.
+- A restart after the first clean pass does not repair. If the target has
+  diverged, the sync stops instead, and the run after that verifies and
+  repairs from the beginning.
+- The copy is not run again: a resumed verification means the copy had
+  finished, and the change feed keeps the copied rows current.
+
+If the recorded point cannot be used, for example because a table's key has
+changed, the run verifies, and repairs, from the beginning.
+
 ## How it differs from `move`
 
 | | `move` | `sync` |
@@ -137,8 +170,18 @@ monitor pool. That monitoring, and the throttling it drives, runs with
 `--skip-autoscaling` too (see [max-commit-latency](#max-commit-latency)); the
 flag only removes thread-count scaling. Source load is not measured.
 
-During the initial copy, the shared copier controller adjusts read and write
-workers using target load and the applier queue. After copying, the continuous
+During the initial copy, the shared copier controller adjusts write workers
+using target load and the applier queue, and read workers using the applier
+queue alone: a reader reads only the source, which the target load does not
+measure. While the target is throttled, the readers are paused, and their
+count holds. When the source and target are one server, the read workers
+follow its load as in `migrate`. Otherwise the source also bounds the read
+workers, copy and checksum alike: an Aurora source with at least four vCPUs
+caps them at its own read bounds (a quarter to half of its vCPUs), an Aurora
+source below four vCPUs caps them at one, and a source whose capacity is
+unknown (not Aurora, for example a Vitess vtgate, or a failed probe, which is
+logged as a warning) caps them at `--threads`, which they then start at most
+and never grow past. These caps only lower the target-derived bounds. After copying, the continuous
 checksum controller adjusts concurrent checks using target load and change-feed
 backlog. Target overload pauses new checks, while in-flight repairs finish.
 A write controller also remains active for the initial verification's repairs.
@@ -173,6 +216,7 @@ observe its load but do not share a single worker budget.
 - [defer-secondary-indexes](#defer-secondary-indexes)
 - [force](#force)
 - [checkpoint-max-age](#checkpoint-max-age)
+- [require-pq-tls](#require-pq-tls)
 - [tls-ca](#tls-ca)
 - [tls-mode](#tls-mode)
 
@@ -208,9 +252,11 @@ users should not need to change it.
 - Type: Integer
 - Default value: `4`
 
-How many chunks to copy in parallel from the source during the initial copy.
+How many chunks to copy in parallel from the source during the initial copy, and how many checksum workers to run.
 
 Replaced on an Aurora target, by autoscaling or, below 4 vCPUs, by small-instance mode. Set `--skip-autoscaling` to keep it.
+
+When autoscaling engages and the source is a separate server whose capacity is unknown (not Aurora, for example a Vitess vtgate, or its Aurora probe failed), `--threads` caps the read threads instead: they start at most at `--threads` and never grow past it. An Aurora source below four vCPUs runs one reader whatever `--threads` says. See [Autoscaling](#autoscaling).
 
 ### write-threads
 
@@ -256,8 +302,10 @@ Bulk-loading a table with fewer indexes is faster and lighter on temporary space
 regular secondary indexes are deferred — `PRIMARY`, `UNIQUE`, `FULLTEXT` and
 `SPATIAL` indexes are kept on the initial `CREATE`. If no retained primary or
 unique key starts with the `AUTO_INCREMENT` column, one regular supporting
-index is also kept, preferring the fewest key parts. This mirrors
-[`move --defer-secondary-indexes`](move.md#defer-secondary-indexes).
+index is also kept, preferring the fewest key parts. Every regular index a
+foreign key can use (its leading columns are the foreign key's columns, in
+order) is kept too. This mirrors
+the index deferral of [`move` on new target hosts](move.md#new-target-hosts).
 
 Use it only when the target is **not yet serving reads**: the tables briefly
 lack their secondary indexes during the copy, so queries against the target in
@@ -293,6 +341,13 @@ refusal of target triggers and events (see [Schema objects](#schema-objects)).
 The maximum age of a checkpoint before Sync refuses to resume from it. A checkpoint's age is the time since it was last written, which for a stopped sync is how long it has been stopped. Catching up that much change stream can be slower than re-copying, and the source may have purged the binary logs in the meantime.
 
 Like [move](move.md#checkpoint-max-age), and unlike [migrate](migrate.md#checkpoint-max-age), Sync does **not** fall back to a fresh copy on its own: the target already holds data. The sync fails with a `checkpoint is too old to safely resume` error. To proceed, either re-run with a larger `--checkpoint-max-age`, or re-run with [`--force`](#force), which treats the checkpoint as unresumable and re-copies.
+
+### require-pq-tls
+
+- Type: Boolean
+- Default value: `false`
+
+Refuses every source and target connection Spirit opens, SQL and binary log alike, that does not negotiate a post-quantum TLS key exchange. A `requirePQTLS=true` in the source DSN applies the same requirement to every source connection, the binary log stream included, and one in the target DSN to every target connection. Either also needs `--tls-mode REQUIRED` (RDS host, without `--tls-ca`), `VERIFY_CA` or `VERIFY_IDENTITY`, because the binary log connection takes its TLS from `--tls-mode`, not from the DSN's `tls=`. A target `*sql.DB` a library caller passes in `Target` is used as given, so the caller is responsible for opening it with the requirement. Shared with `migrate`; see [migrate's require-pq-tls](migrate.md#require-pq-tls).
 
 ### tls-ca
 

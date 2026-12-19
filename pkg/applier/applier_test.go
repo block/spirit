@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/block/mysql"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/testutils"
@@ -395,15 +396,23 @@ func TestApplierTimeoutScope(t *testing.T) {
 		}
 	}
 
+	// One attempt is enough to show a write outlives chunkTaskTimeout: the
+	// 1s lock wait is already longer than the 500ms bound. The default three
+	// attempts would only make each unbounded write take 3s.
+	oneAttempt := func() *ApplierConfig {
+		cfg := NewApplierDefaultConfig()
+		cfg.DBConfig.MaxRetries = 1
+		return cfg
+	}
 	appliers := []struct {
 		name string
 		new  func() (Applier, error)
 	}{
 		{"single", func() (Applier, error) {
-			return New([]Target{{DB: targetDB}}, NewApplierDefaultConfig())
+			return New([]Target{{DB: targetDB}}, oneAttempt())
 		}},
 		{"sharded", func() (Applier, error) {
-			return New([]Target{{DB: targetDB, KeyRange: "-"}}, NewApplierDefaultConfig())
+			return New([]Target{{DB: targetDB, KeyRange: "-"}}, oneAttempt())
 		}},
 	}
 	for _, tc := range appliers {
@@ -429,7 +438,7 @@ func TestApplierTimeoutScope(t *testing.T) {
 
 			t.Run("UpsertRows is not bounded", func(t *testing.T) {
 				err := within(t, 30*time.Second, func() error {
-					_, err := applier.UpsertRows(ctx, mapping, []LogicalRow{{RowImage: []any{int64(1), "Bob"}}}, nil)
+					_, err := applier.UpsertRows(ctx, mapping, []contract.LogicalRow{{RowImage: []any{int64(1), "Bob"}}}, nil)
 					return err
 				})
 				require.NotErrorIs(t, err, context.DeadlineExceeded)

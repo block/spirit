@@ -34,10 +34,13 @@ This is the handler a runner wires to every change feed it starts. On the first 
 
 1. Moves the run to `status.ErrCleanup`.
 2. Logs the advice for the operator.
-3. Drops the checkpoint, unless the reason leaves the checkpoint resumable (`change.FatalReason.PreservesCheckpoint`).
-4. Cancels the run with a `status.FatalAbort` cause.
+3. Marks the run's `Lifecycle` with a `status.FatalAbort` cause (`Lifecycle.MarkFatal`).
+4. Drops the checkpoint, unless the reason leaves the checkpoint resumable (`contract.FatalReason.PreservesCheckpoint`).
+5. Cancels the run with the cause.
 
-Once the run has reached cutover, `Trip` does nothing. The runner supplies its noun, its checkpoint drop and its cancel function in a `FatalTarget`.
+The mark comes before the drop. A phase, such as the continuous checksum at the sentinel, can fail on the missing checkpoint table, and `Run` can return, before the cancel lands. `Run`'s error still names the cause, because `end` reads the mark.
+
+Once the run has reached cutover, `Trip` does nothing. The runner supplies its noun, its checkpoint drop and its `Lifecycle` in a `FatalTarget`.
 
 Datasync does not use `FatalGate`. It has no cutover, it always keeps its checkpoint, and it records the cause itself (`recordFatal`).
 
@@ -57,7 +60,7 @@ defer end(&retErr)
 
 `end` does three things, in this order:
 
-1. It replaces a `context.Canceled` result with the fatal-abort cause (`status.AbortCause`).
+1. When the run was aborted, it puts the fatal-abort cause in the result (`status.WithFatalCause`). The cause is the first one `MarkFatal` or `Cancel` recorded, or else the one the context was cancelled with. The cause replaces a plain `context.Canceled` result. Any other error is kept, with the cause joined in front of it: a phase can fail on a side effect of the abort, such as the dropped checkpoint table, and that error must not hide the cause.
 2. It records the evidence that the error carries.
 3. It cancels the context.
 
@@ -85,7 +88,7 @@ This runs the cutover's attempt loop for migration and move. It does the followi
 
 What happens after a failed attempt is the runner's. Its `StopFunc` is passed that attempt's error only, never the history, and returns a verdict: retry, succeeded (the runner proved the cutover committed) or failed (with an optional error appended after the history, such as `status.ErrOwnershipAmbiguous`). The runner also supplies what a cancel returns and what running out of attempts returns. Migration uses both to check whether a rename whose outcome was unknown committed after all. Move uses the defaults: the history joined with the context's error, and the history.
 
-The loop does not cover move's rename retries under the source locks (`renameRetryWait`). Those happen inside one attempt, after the traffic switch, and must not release the locks.
+The loop does not cover move's rename retries under the source locks (`CutOver.renameRetryWait`). Those happen inside one attempt, after the traffic switch, and must not release the locks.
 
 ## What does not live here (yet)
 

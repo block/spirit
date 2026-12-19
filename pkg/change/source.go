@@ -2,18 +2,11 @@ package change
 
 import (
 	"context"
-	"errors"
 	"time"
 
-	"github.com/block/spirit/pkg/dbconn"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/table"
 )
-
-// ErrPositionNotFound is returned by StartFromPosition when the
-// underlying source can no longer resume from the requested opaque
-// position — most commonly because the binlog file has been purged on
-// a MySQL source. Wrapped with %w so callers can errors.Is against it.
-var ErrPositionNotFound = errors.New("change.Source: cannot resume from position; it is no longer available on the source")
 
 // Source is the abstraction spirit uses to consume a stream of row
 // changes from a source database. It exists so spirit's replication
@@ -49,7 +42,14 @@ type Source interface {
 	// newTable, chunker) and registers it. ROW events matching the
 	// registered (schema, table) pair are pushed to the subscription's
 	// HasChanged. Must be called before Start / StartFromPosition.
-	AddSubscription(currentTable, newTable *table.TableInfo, chunker table.MappedChunker) error
+	//
+	// currentTable is required. newTable is nil for a move-flow
+	// subscription, which has no distinct destination table; a nil
+	// *table.TableInfo counts as nil. The built-in sources need the MySQL
+	// detail a *table.TableInfo carries (binlog decoding, column types),
+	// so they return an error for any other contract.Table implementation
+	// (see table.AsTableInfo). The check runs here, before any event.
+	AddSubscription(currentTable, newTable contract.Table, chunker table.MappedChunker) error
 
 	// Start begins streaming from the current source head and spawns the
 	// reader goroutine. Returns once the reader is running; the stream
@@ -63,7 +63,7 @@ type Source interface {
 	// returned by Position(), then begins streaming as if Start had
 	// been called. Implementations validate the position is still
 	// resumable (e.g. MySQL: the binlog file has not been purged); an
-	// unresumable position is returned wrapped with ErrPositionNotFound.
+	// unresumable position is returned wrapped with contract.ErrPositionNotFound.
 	StartFromPosition(ctx context.Context, pos string) error
 
 	// Position returns the latest safe-to-resume position as an opaque
@@ -107,7 +107,7 @@ type Source interface {
 	// migrations; one per shard for sharded moves) — the applier
 	// executes each target's statements under that target's own lock,
 	// since LOCK TABLES blocks writes from every other connection.
-	FlushUnderTableLock(ctx context.Context, locks []*dbconn.TableLock) error
+	FlushUnderTableLock(ctx context.Context, locks []contract.TableLock) error
 
 	// BlockWait blocks until all events received from the underlying
 	// stream up to call-time have been delivered to their subscriptions.
@@ -165,20 +165,6 @@ type Source interface {
 	// "have all received events been applied?".
 	AllChangesFlushed() bool
 
-	// VerifyRowAtNextChange waits for the next change to a row matching watch,
-	// parks the reader at that event, flushes so the target holds its image,
-	// and calls verify with it. The reader is unparked before returning,
-	// whatever the outcome. See park.go for what this is for and why the image
-	// a change carries is a sound basis for comparison.
-	//
-	// It returns ErrRowRewritten if a further change to the same row was
-	// admitted before verify could run — the image handed over would no longer
-	// be what the target holds — ErrFlushIncomplete if the flush could not
-	// land it, and ctx.Err() if no change arrived in time. A row that is
-	// genuinely hot produces one almost immediately; a row that does not is
-	// not the case this exists for.
-	VerifyRowAtNextChange(ctx context.Context, watch RowWatch, verify RowVerifier) error
-
 	// FeedStats reports what the runner's status block prints for this feed:
 	// rotation and park counters, the shape and timing of the last flush, and
 	// how far the reader has buffered. StatusRow merges it across feeds.
@@ -189,7 +175,7 @@ type Source interface {
 	// but that traded a compile error for a status block that silently goes
 	// blank — and a source that cannot say when it last flushed is one an
 	// operator cannot tell apart from a stalled one.
-	FeedStats() FeedStats
+	FeedStats() contract.FeedStats
 
 	// Stop ends delivery of events to subscriptions. Everything else stays
 	// live: the source keeps reading and tracking its position, and Flush /
@@ -209,4 +195,41 @@ type Source interface {
 	// periodic flush loop. Subsequent StartPeriodicFlush calls are no-ops.
 	// Safe to call more than once.
 	Close()
+}
+
+// ParkableSource is a Source that can hold its reader at a chosen change. It is
+// optional: the lockless checksum asks for it with a type assertion and, from a
+// Source without it, settles no hot row — the range defers exactly as it does
+// when no change arrives in time.
+//
+// It is separate from Source because parking holds the whole stream, and what
+// that costs depends on the stream. Holding a binlog reader costs the server
+// nothing, since the binlog is kept whether or not anyone reads it. A stream
+// whose server keeps its log only until the consumer confirms it would grow
+// that log for as long as the reader is held.
+//
+// A wrapper around a Source must not implement this unconditionally: the type
+// assertion would then succeed for a wrapped Source that cannot park. The
+// opposite mistake is the easier one to make: a struct that embeds the Source
+// interface does not keep the wrapped source's parking, because
+// VerifyRowAtNextChange is not in Source's method set. It still compiles, and
+// the checksum then defers every hot range it would have settled. A wrapper
+// that should keep parking forwards VerifyRowAtNextChange only when its inner
+// source is a ParkableSource.
+type ParkableSource interface {
+	Source
+
+	// VerifyRowAtNextChange waits for the next change to a row matching watch,
+	// parks the reader at that event, flushes so the target holds its image,
+	// and calls verify with it. The reader is unparked before returning,
+	// whatever the outcome. See park.go for what this is for and why the image
+	// a change carries is a sound basis for comparison.
+	//
+	// It returns contract.ErrRowRewritten if a further change to the same row was
+	// admitted before verify could run — the image handed over would no longer
+	// be what the target holds — contract.ErrFlushIncomplete if the flush could not
+	// land it, and ctx.Err() if no change arrived in time. A row that is
+	// genuinely hot produces one almost immediately; a row that does not is
+	// not the case this exists for.
+	VerifyRowAtNextChange(ctx context.Context, watch contract.RowWatch, verify contract.RowVerifier) error
 }

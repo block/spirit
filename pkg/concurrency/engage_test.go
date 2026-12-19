@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/spirit/pkg/autoscale"
 	"github.com/block/spirit/pkg/flags"
+	"github.com/block/spirit/pkg/testutils"
 	"github.com/block/spirit/pkg/throttler"
 	"github.com/stretchr/testify/require"
 )
@@ -35,12 +36,17 @@ func TestDeriveMultiTarget(t *testing.T) {
 	require.Equal(t, heterogeneous.WriteStart/2, colocated.WriteStart)
 	require.Equal(t, heterogeneous.MaxWriteThreads/2, colocated.MaxWriteThreads)
 	require.Equal(t, heterogeneous.MaxReadThreads/2, colocated.MaxReadThreads)
+	// Copy readers read only the sources, so they do not share it.
+	require.Equal(t, heterogeneous.CopyReadStart, colocated.CopyReadStart)
+	require.Equal(t, heterogeneous.MaxCopyReadThreads, colocated.MaxCopyReadThreads)
 
 	// The client ceiling caps reads, and is split across targets for writes.
 	capped, _ := Derive(separate(128, 128), 8, true, true)
 	require.LessOrEqual(t, capped.MaxWriteThreads*2, 8)
 	require.LessOrEqual(t, capped.MaxReadThreads, 8)
 	require.LessOrEqual(t, capped.ReadStart, capped.MaxReadThreads)
+	require.LessOrEqual(t, capped.MaxCopyReadThreads, 8)
+	require.LessOrEqual(t, capped.CopyReadStart, capped.MaxCopyReadThreads)
 
 	for _, sizes := range [][]int{nil, {64, 0}, {2, 64}} {
 		_, ok := Derive(separate(sizes...), 128, true, true)
@@ -80,6 +86,8 @@ func TestDeriveSingleTargetMatchesInstanceBounds(t *testing.T) {
 			writeStart := min(autoscale.WriteStart(vcpus), clientCeiling)
 			require.Equal(t, readStart, plan.ReadStart, "vcpus=%d", vcpus)
 			require.Equal(t, max(min(readCeiling, clientCeiling), readStart), plan.MaxReadThreads, "vcpus=%d", vcpus)
+			require.Equal(t, plan.ReadStart, plan.CopyReadStart, "vcpus=%d", vcpus)
+			require.Equal(t, plan.MaxReadThreads, plan.MaxCopyReadThreads, "vcpus=%d", vcpus)
 			require.Equal(t, writeStart, plan.WriteStart, "vcpus=%d", vcpus)
 			maxWrite := throttler.ResolveMaxWriteThreads(writeStart, true, false, true)
 			if maxWrite > clientCeiling {
@@ -94,6 +102,25 @@ func TestDeriveSingleTargetMatchesInstanceBounds(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Co-located shards divide the checksum's read bounds but not the copy's.
+// 32 servers of 8 vCPUs with 4 shards each once derived one copy reader with a
+// ceiling of one, so the read controller could never add a second.
+func TestDeriveCopyReadsIgnoreShards(t *testing.T) {
+	topology := Topology{VCPUs: make([]int, 32), ShardsPerHost: 4, Targets: 128}
+	for i := range topology.VCPUs {
+		topology.VCPUs[i] = 8
+	}
+	plan, ok := Derive(topology, 160, false, true)
+	require.True(t, ok)
+	readStart, readCeiling := autoscale.ReadBounds(8)
+	require.Equal(t, 1, plan.ReadStart)
+	require.Equal(t, 1, plan.MaxReadThreads)
+	require.Equal(t, readStart, plan.CopyReadStart)
+	require.Equal(t, readCeiling, plan.MaxCopyReadThreads)
+	require.Greater(t, plan.MaxCopyReadThreads, plan.CopyReadStart, "the read controller has room to grow")
+	require.Equal(t, plan.MaxCopyReadThreads, plan.Copier().MaxReadThreads)
 }
 
 // Growth above the start needs the commit-latency backstop when a target runs
@@ -162,13 +189,13 @@ func TestDeriveFlush(t *testing.T) {
 }
 
 func TestPlanCopier(t *testing.T) {
-	plan := Plan{Engaged: true, ReadStart: 4, MaxReadThreads: 8, WriteStart: 14, MaxWriteThreads: 28}
+	plan := Plan{Engaged: true, ReadStart: 4, MaxReadThreads: 8, CopyReadStart: 6, MaxCopyReadThreads: 12, WriteStart: 14, MaxWriteThreads: 28}
 	require.Zero(t, Plan{}.Copier(), "a disengaged plan disables the copier's controllers")
 	copierConfig := plan.Copier()
 	require.True(t, copierConfig.Enabled)
 	require.Equal(t, 14, copierConfig.StartThreads)
 	require.Equal(t, 28, copierConfig.MaxThreads)
-	require.Equal(t, 8, copierConfig.MaxReadThreads)
+	require.Equal(t, 12, copierConfig.MaxReadThreads, "the copy's read ceiling, not the checksum's")
 }
 
 type loadSignal struct{ throttler.Noop }
@@ -466,4 +493,218 @@ func TestEngageBaselineThreadsDoNotWarn(t *testing.T) {
 			})
 		}
 	}
+}
+
+// On new hosts no target gets fewer than autoscale.NewHostMinWriteThreads
+// write workers, even where dividing the instance between its shards or the
+// client ceiling between the targets would give one.
+func TestDeriveNewHostsWriteFloor(t *testing.T) {
+	// 128 targets, four to each 8-vCPU server, under a 256-thread client
+	// ceiling: the division gives WriteStart(8)/4 = 1 and a budget of 2.
+	many := Topology{VCPUs: make([]int, 32), ShardsPerHost: 4, Targets: 128}
+	for i := range many.VCPUs {
+		many.VCPUs[i] = 8
+	}
+	serving, ok := Derive(many, 256, true, true)
+	require.True(t, ok)
+	require.Equal(t, 1, serving.WriteStart)
+	require.Equal(t, 1, serving.MinWriteThreads)
+
+	many.NewHosts = true
+	fresh, ok := Derive(many, 256, true, true)
+	require.True(t, ok)
+	require.Equal(t, autoscale.NewHostMinWriteThreads, fresh.WriteStart)
+	require.Equal(t, autoscale.NewHostMinWriteThreads, fresh.MinWriteThreads)
+	require.GreaterOrEqual(t, fresh.MaxWriteThreads, fresh.WriteStart)
+	require.Equal(t, autoscale.NewHostMinWriteThreads, fresh.Copier().MinThreads)
+
+	// The floor holds below the client ceiling's share too.
+	tiny := shared(16)
+	tiny.NewHosts = true
+	floored, _ := Derive(tiny, 1, true, true)
+	require.Equal(t, autoscale.NewHostMinWriteThreads, floored.WriteStart)
+	require.Equal(t, autoscale.NewHostMinWriteThreads, floored.MaxWriteThreads)
+
+	// A count the division already puts above the floor is unchanged.
+	large := separate(64)
+	plain, _ := Derive(large, 128, true, true)
+	large.NewHosts = true
+	lifted, _ := Derive(large, 128, true, true)
+	require.Equal(t, plain.WriteStart, lifted.WriteStart)
+	require.Equal(t, plain.MaxWriteThreads, lifted.MaxWriteThreads)
+}
+
+// Readers that read only the sources (Request.ReadSources) are bounded by the
+// sources: by autoscale.ReadBounds of the smallest Aurora source, or by the
+// configured --threads when a source's capacity is unknown. The bounds only
+// ever go down, and the write side is untouched.
+func TestEngageReadSources(t *testing.T) {
+	sourceDB := &sql.DB{}
+	unbounded, _ := Derive(single(64), 1024, false, true)
+	start8, ceiling8 := autoscale.ReadBounds(8)
+	cases := map[string]struct {
+		threads     int
+		sources     []Source
+		probe       func(context.Context, *sql.DB) (int, error)
+		start, max  int
+		log         string
+		threadsKept bool
+	}{
+		"no read sources":       {2, nil, vcpus(4), unbounded.ReadStart, unbounded.MaxReadThreads, "", false},
+		"source not aurora":     {2, []Source{{DB: sourceDB}}, vcpus(0), 2, 2, "level=INFO msg=\"source is not Aurora, so its capacity is unknown; read threads are capped by --threads and cannot grow past it\"", true},
+		"programmatic zero":     {0, []Source{{DB: sourceDB}}, vcpus(0), flags.DefaultThreads, flags.DefaultThreads, "capped by --threads", true},
+		"probe failed":          {2, []Source{{DB: sourceDB}}, func(context.Context, *sql.DB) (int, error) { return 0, errors.New("denied") }, 2, 2, "level=WARN msg=\"could not read the source's capacity; read threads are capped by --threads and cannot grow past it\" error=denied", true},
+		"source below MinVCPUs": {64, []Source{{DB: sourceDB}}, vcpus(autoscale.MinVCPUs - 1), autoscale.SmallInstanceThreads, autoscale.SmallInstanceThreads, "small instance", false},
+		"smaller aurora source": {2, []Source{{DB: sourceDB}}, vcpus(8), start8, ceiling8, "capped by the source instance", false},
+		"larger aurora source":  {2, []Source{{DB: sourceDB}}, vcpus(128), unbounded.ReadStart, unbounded.MaxReadThreads, "capped by the source instance", false},
+		"threads above target":  {64, []Source{{DB: sourceDB}}, vcpus(0), unbounded.ReadStart, unbounded.MaxReadThreads, "capped by --threads", true},
+		"one unknown source caps": {2, []Source{{DB: sourceDB}, {}}, func(_ context.Context, db *sql.DB) (int, error) {
+			if db == nil {
+				return 0, nil
+			}
+			return 128, nil
+		}, 2, 2, "capped by --threads", true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := &flags.Common{Threads: tc.threads, MaxCommitLatency: 100 * time.Millisecond}
+			plan, logs := engageForTest(t, f, Request{
+				Targets:     []Target{{Aurora: aurora(false)}},
+				VCPUs:       vcpus(64),
+				ReadSources: tc.sources,
+				SourceVCPUs: tc.probe,
+			})
+			require.True(t, plan.Engaged)
+			wantMax := min(tc.max, unbounded.MaxReadThreads)
+			require.Equal(t, min(tc.start, wantMax), plan.ReadStart)
+			require.Equal(t, wantMax, plan.MaxReadThreads)
+			require.Equal(t, plan.ReadStart, plan.CopyReadStart, "one shard: copy and checksum bounds agree")
+			require.Equal(t, plan.MaxReadThreads, plan.MaxCopyReadThreads)
+			require.Equal(t, plan.ReadStart, f.Threads)
+			require.Equal(t, unbounded.WriteStart, plan.WriteStart, "the write side is the targets'")
+			require.Equal(t, unbounded.MaxWriteThreads, plan.MaxWriteThreads)
+			require.Contains(t, logs, tc.log)
+			switch {
+			case tc.threadsKept:
+				require.Contains(t, logs, "read threads are bounded by the sources and --threads; --write-threads is ignored")
+			case tc.sources != nil:
+				require.Contains(t, logs, "read threads are bounded by the sources; --threads and --write-threads are ignored")
+			default:
+				require.Contains(t, logs, "thread counts are derived from the targets; --threads and --write-threads are ignored")
+			}
+		})
+	}
+}
+
+// With shards sharing a target server the checksum's read bounds are divided
+// and the copy's are not; a source cap lowers each without raising either.
+func TestEngageReadSourcesSharedTarget(t *testing.T) {
+	f := &flags.Common{Threads: 3, MaxCommitLatency: 100 * time.Millisecond}
+	plan, _ := engageForTest(t, f, Request{
+		Targets:     []Target{{Aurora: aurora(false), Shards: 4}},
+		VCPUs:       vcpus(64),
+		ReadSources: []Source{{DB: &sql.DB{}}},
+		SourceVCPUs: vcpus(0),
+	})
+	uncapped, _ := Derive(Topology{VCPUs: []int{64}, ShardsPerHost: 4, Targets: 4}, 1024, false, true)
+	require.Equal(t, min(uncapped.MaxReadThreads, 3), plan.MaxReadThreads)
+	require.Equal(t, min(uncapped.ReadStart, plan.MaxReadThreads), plan.ReadStart)
+	require.Equal(t, 3, plan.MaxCopyReadThreads)
+	require.Equal(t, 3, plan.CopyReadStart)
+}
+
+// --threads is kept as the read cap when a source's capacity is unknown, so
+// setting it is not reported as replaced; --write-threads still is.
+func TestEngageReadSourcesWarnOnlyForReplacedCounts(t *testing.T) {
+	const warning = "level=WARN msg=\"autoscaling replaces the configured --threads/--write-threads"
+	for name, tc := range map[string]struct {
+		writeThreads int
+		warns        bool
+	}{
+		"threads set":           {flags.DefaultWriteThreads, false},
+		"write threads set too": {8, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &flags.Common{Threads: 2, WriteThreads: tc.writeThreads, MaxCommitLatency: 100 * time.Millisecond}
+			_, logs := engageForTest(t, f, Request{
+				Targets:     []Target{{Aurora: aurora(false)}},
+				VCPUs:       vcpus(64),
+				ReadSources: []Source{{DB: &sql.DB{}}},
+				SourceVCPUs: vcpus(0),
+			})
+			if tc.warns {
+				require.Contains(t, logs, warning)
+			} else {
+				require.NotContains(t, logs, warning)
+			}
+		})
+	}
+}
+
+// A checksum worker queries every source handle at once, so schemas sharing a
+// source server divide its checksum budget; the copy, which reads one source
+// per chunk, keeps the budget whole. The lowest server's bounds apply.
+func TestEngageReadSourcesShareSourceServer(t *testing.T) {
+	small, large := &sql.DB{}, &sql.DB{}
+	probe := func(_ context.Context, db *sql.DB) (int, error) {
+		if db == small {
+			return 8, nil
+		}
+		return 0, nil // not Aurora: --threads is its budget
+	}
+	start8, ceiling8 := autoscale.ReadBounds(8)
+	cases := map[string]struct {
+		sources                                  []Source
+		threads                                  int
+		copyStart, copyMax, checkStart, checkMax int
+	}{
+		"aurora, two schemas":  {[]Source{{DB: small, Handles: 2}}, 64, start8, ceiling8, max(1, start8/2), ceiling8 / 2},
+		"unknown, two schemas": {[]Source{{DB: large, Handles: 2}}, 4, 4, 4, 2, 2},
+		"budget floors at one": {[]Source{{DB: large, Handles: 3}}, 2, 2, 2, 1, 1},
+		"lowest server wins":   {[]Source{{DB: small}, {DB: large, Handles: 2}}, 2, min(start8, 2), 2, 1, 1},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := &flags.Common{Threads: tc.threads, MaxCommitLatency: 100 * time.Millisecond}
+			plan, _ := engageForTest(t, f, Request{
+				Targets:     []Target{{Aurora: aurora(false)}},
+				VCPUs:       vcpus(64),
+				ReadSources: tc.sources,
+				SourceVCPUs: probe,
+			})
+			require.True(t, plan.Engaged)
+			require.Equal(t, tc.copyStart, plan.CopyReadStart)
+			require.Equal(t, tc.copyMax, plan.MaxCopyReadThreads)
+			require.Equal(t, tc.checkStart, plan.ReadStart)
+			require.Equal(t, tc.checkMax, plan.MaxReadThreads)
+		})
+	}
+}
+
+// TestAuroraSourceVCPUs covers auroraSourceVCPUs, the probe production runs;
+// every other test replaces it. The probe answers zero for anything not confirmed Aurora and passes a failed probe
+// on, so capReadsBySources can tell an unknown source from a broken one. The
+// Aurora branch needs an Aurora instance, which CI does not have.
+func TestAuroraSourceVCPUs(t *testing.T) {
+	t.Run("nil handle", func(t *testing.T) {
+		n, err := auroraSourceVCPUs(t.Context(), nil)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
+	t.Run("probe fails", func(t *testing.T) {
+		db, err := sql.Open("block-mysql", "user:pass@tcp(127.0.0.1:0)/db")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		n, err := auroraSourceVCPUs(t.Context(), db)
+		require.Error(t, err)
+		require.Zero(t, n)
+	})
+	t.Run("not aurora", func(t *testing.T) {
+		db, err := sql.Open("block-mysql", testutils.DSN())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		n, err := auroraSourceVCPUs(t.Context(), db)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
 }

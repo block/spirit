@@ -101,11 +101,29 @@ When the copier calls `Apply()` with a batch of rows (typically from one chunk),
 
 The size limit exists because MySQL's `max_allowed_packet` is typically 64 MiB by default, and 1 MiB stays well clear of it even though the estimate is rough. The row count limit provides a reasonable upper bound for tables with narrow rows. Which cap is in force cannot be read off the config — it depends on the table's width and column types.
 
-The estimate is deliberately cheap and deliberately biased low. It runs on every value of every copied row, on top of the rendering the write does anyway, so it cannot afford reflection — `utils.EstimateRenderedRowSize` (shared with the copier's chunk sizing and the change feed's flush batching and buffer accounting) is a type switch that measures `[]byte` and `string` exactly and assumes typical widths for everything else, including the `int64` and `float64` the driver returns for integer and floating-point columns. Three cases under-measure on purpose: a `[]byte` bound to a binary column renders as `0x`-hex at two characters per byte, a string grows under escaping, and an integer is assumed to be 10 digits when an `int64` can render 20. Under-measuring is covered by the ~64x headroom between the byte budget and `max_allowed_packet`; over-measuring is not free, because it shrinks every chunklet.
+The estimate is deliberately cheap and deliberately biased low. It runs on every value of every copied row, on top of the rendering the write does anyway, so it cannot afford reflection — `utils.EstimateRenderedRowSize` (shared with the copier's chunk sizing and the change feed's flush batching and buffer accounting) is a type switch that measures `[]byte` and `string` exactly and assumes typical widths for everything else, including the `int64` and `float64` the driver returns for integer and floating-point columns. Three cases under-measure on purpose: a `[]byte` bound to a binary column renders as `_binary 0x...` hex at two characters per byte below 1 MiB (`table.EscapedBinaryMinBytes`; at or above it, as an escaped `_binary'...'` literal at about one byte per byte), a string grows under escaping, and an integer is assumed to be 10 digits when an `int64` can render 20. Under-measuring is covered by the ~64x headroom between the byte budget and `max_allowed_packet`; over-measuring is not free, because it shrinks every chunklet.
 
 That is not hypothetical. The previous implementation measured `len(fmt.Sprintf("%v", v))`, and a text-protocol `Scan` into `*any` returns `[]byte` for string, temporal and `DECIMAL` columns — which `%v` renders as `[49 50 51 …]`, about four characters per byte. It over-estimated by ~2.7x, so chunklets were cut well short of the budget they were sized for, and nothing failed, because an over-estimate is safe. It also cost ~2.2µs and 12 allocations per row, which on the copy path was more than building the statement it was sizing.
 
 **Important**: A single row can exceed the byte budget by itself. In this edge case, the row will be placed in its own chunklet regardless of size, relying on `max_allowed_packet` being large enough. This is rare in practice.
+
+#### Lock contention with the change feed
+
+A chunklet is one `INSERT IGNORE` through `dbconn.RetryableTransaction`, which makes `MaxRetries` attempts. While the copy runs, the change feed's flushes `REPLACE` rows into the same table, and on every UNIQUE secondary index both statements take next-key locks during duplicate detection, each in its own row order. A large chunklet overlaps many flush batches, so it can lose all `MaxRetries` attempts to deadlocks (1213) or lock wait timeouts (1205). `MaxRetries` is not raised for this, because it is also the cutover attempt budget.
+
+Instead, when a chunklet still loses to contention after `MaxRetries` attempts, `insertChunkletRows` backs off (10–20ms at first, jittered, doubling to 1–2s) and tries again, until `chunkTaskTimeout` ends; a lock that is never released still fails the chunklet, with the contention error joined to the deadline.
+
+- On a deadlock it splits the rows in half and writes each half as its own statement, recursively. A smaller statement holds fewer locks for less time, so it overlaps fewer flushes and loses less work when InnoDB picks it as the victim. Each half starts at the shortest backoff; a single row that still deadlocks backs off further.
+- On a lock wait timeout it retries the same rows without splitting: the halves would wait on the same held lock, one full `innodb_lock_wait_timeout` per level.
+
+Committing the halves separately is safe: the chunklets of a chunk already commit independently, the copier only reports the chunk complete once every row is written, and a re-copy's `INSERT IGNORE` skips rows already there.
+
+Two consequences of retrying for up to `chunkTaskTimeout`:
+
+- A chunklet's write time includes its backoffs and retries, so `Stats().WriteTimeP90` rises under contention. The copier autoscaler (`classifyQueue`) only reads a full queue as write-limited when queue wait reaches write time, so contention makes it hold rather than add writers, which would only add contention.
+- A delayed chunklet writes rows read earlier. If the change feed has already applied a `DELETE` for one of those keys, the late `INSERT IGNORE` brings the row back. Any late copy write has this window; retrying widens it from one `MaxRetries` round to as much as `chunkTaskTimeout`. The initial checksum, which repairs what it finds, is the backstop for it, as it is for every other late copy write.
+
+When one chunklet fails, its work is reported failed through the callback and removed. Its sibling chunklets still complete; the coordinator recognises them (`abandonedWork`) and logs them at Debug rather than as completions for unknown work.
 
 ### Async vs Sync Operations
 
@@ -114,11 +132,11 @@ The applier interface provides both asynchronous and synchronous methods:
 **Asynchronous (used by the copier and the checksum's chunk repair)**:
 - `Apply(ctx, chunk, rows, callback)`: Queues rows for writing and returns immediately. The callback is invoked when all rows have been written. Emits `INSERT IGNORE INTO target (cols) VALUES (...)`, not `REPLACE` — see the checksum's [Chunk repair](../checksum/README.md#chunk-repair) for why repair depends on that.
 
-**Synchronous (used by subscription)**:
+**Synchronous (used by subscription)**: the embedded `StreamedChangesWriter` interface.
 - `DeleteKeys(ctx, sourceTable, targetTable, keys, locks)`: Deletes rows by primary key and waits for completion. Emits `DELETE FROM target WHERE (pk) IN (...)`.
 - `UpsertRows(ctx, mapping, rows, locks)`: Upserts rows using a `ColumnMapping` and waits for completion. Emits `REPLACE INTO target (cols) VALUES (...)` — see [REPLACE INTO semantics](#replace-into-semantics-and-eventual-consistency) below.
 
-`locks` is a `[]*dbconn.TableLock`. Leave it nil for ordinary flushes; under-lock writes require exactly one lock per distinct target `*sql.DB`. Targets sharing a database handle must share one lock covering all their tables; duplicate lock entries for the same handle are rejected. These synchronous methods execute on the calling flush goroutines, independently of the asynchronous copy-worker pool.
+`locks` is a `[]contract.TableLock` (a `*dbconn.TableLock` satisfies it). Leave it nil for ordinary flushes; under-lock writes require exactly one lock per distinct target `*sql.DB`. Targets sharing a database handle must share one lock covering all their tables; duplicate lock entries for the same handle are rejected. These synchronous methods execute on the calling flush goroutines, independently of the asynchronous copy-worker pool.
 
 This distinction exists because:
 - The **copier** processes large batches of rows and benefits from async processing with callbacks to advance its watermark.

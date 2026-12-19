@@ -43,7 +43,7 @@ const (
 type Common struct {
 	// Threads is the number of read workers: the copier's read side and the
 	// checksum's workers.
-	Threads int `name:"threads" help:"Number of concurrent threads for copy and checksum tasks. Replaced on Aurora (by autoscaling, or by small-instance mode below 4 vCPUs) unless --skip-autoscaling is set" optional:"" default:"4"`
+	Threads int `name:"threads" help:"Number of concurrent threads for copy and checksum tasks. Replaced on Aurora (by autoscaling, or by small-instance mode below 4 vCPUs) unless --skip-autoscaling is set. In move and sync from a separate source whose capacity is unknown (not Aurora, or its probe failed), it caps the autoscaled read threads instead, as start and ceiling; move's checksum divides it among the schemas on each source server, and sources reached through one address (such as one vtgate) count as one server" optional:"" default:"4"`
 	// WriteThreads is the number of apply (write) workers, per target.
 	WriteThreads int `name:"write-threads" help:"Number of concurrent apply (write) threads per target. Replaced on Aurora (by autoscaling, or by small-instance mode below 4 vCPUs) unless --skip-autoscaling is set" optional:"" default:"4"`
 
@@ -105,6 +105,9 @@ type Common struct {
 	// own tls= parameter takes precedence over both.
 	TLSMode            string `name:"tls-mode" help:"TLS connection mode (case insensitive): DISABLED, PREFERRED (default), REQUIRED, VERIFY_CA, VERIFY_IDENTITY" optional:""`
 	TLSCertificatePath string `name:"tls-ca" help:"Path to custom TLS CA certificate file" optional:""`
+	// RequirePQTLS refuses every connection, SQL and binlog, that does not
+	// negotiate a post-quantum TLS key exchange. See dbconn.DBConfig.RequirePQTLS.
+	RequirePQTLS bool `name:"require-pq-tls" help:"Refuse connections whose TLS handshake does not negotiate a post-quantum key exchange (X25519MLKEM768). Needs --tls-mode REQUIRED (RDS host, without --tls-ca), VERIFY_CA or VERIFY_IDENTITY" optional:"" default:"false"`
 }
 
 // Validate rejects explicitly negative thread counts and durations. Zero
@@ -194,5 +197,8 @@ func (c *Common) ApplyTo(config *dbconn.DBConfig) {
 	}
 	if c.TLSCertificatePath != "" {
 		config.TLSCertificatePath = c.TLSCertificatePath
+	}
+	if c.RequirePQTLS {
+		config.RequirePQTLS = true
 	}
 }

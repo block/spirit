@@ -281,6 +281,9 @@ func TestAlgorithmInplaceConsideredSafe(t *testing.T) {
 	require.NoError(t, test("rename index `a` to `b`"))
 	require.NoError(t, test("drop index `a`, drop index `b`"))        // Multiple DROP INDEX operations are safe
 	require.NoError(t, test("drop index `a`, rename index `b` to c")) // Mixed safe operations
+	require.NoError(t, test("drop foreign key `fk_a`"))
+	require.NoError(t, test("drop foreign key `fk_a`, drop index `fk_a`"))
+	require.Error(t, test("drop foreign key `fk_a`, add column `c` int"))
 	require.NoError(t, test("ALTER INDEX b INVISIBLE"))
 	require.NoError(t, test("ALTER INDEX b VISIBLE"))
 	require.NoError(t, test("drop partition `p1`, `p2`"))

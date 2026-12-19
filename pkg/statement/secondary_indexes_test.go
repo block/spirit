@@ -3,6 +3,7 @@ package statement
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/block/spirit/pkg/testutils"
@@ -224,6 +225,22 @@ func TestGetMissingSecondaryIndexes(t *testing.T) {
 			)`,
 			tableName:     "users",
 			expectedAlter: "ALTER TABLE `users` ADD INDEX `idx_name` (`name`)",
+		},
+		{
+			name: "Missing index shares a check constraint's name",
+			sourceCreateTable: `CREATE TABLE orders (
+				id INT PRIMARY KEY,
+				amount INT,
+				KEY positive (amount),
+				CONSTRAINT positive CHECK (amount >= 0)
+			)`,
+			targetCreateTable: `CREATE TABLE orders (
+				id INT PRIMARY KEY,
+				amount INT,
+				CONSTRAINT positive CHECK (amount >= 0)
+			)`,
+			tableName:     "orders",
+			expectedAlter: "ALTER TABLE `orders` ADD INDEX `positive` (`amount`)",
 		},
 		{
 			name: "Multiple missing indexes",
@@ -960,4 +977,146 @@ func TestMissingUnnamedSecondaryIndexes(t *testing.T) {
 	restore, err = GetMissingSecondaryIndexes(source, target, "t")
 	require.NoError(t, err)
 	require.Empty(t, restore)
+}
+
+// DropDeferrableSecondaryIndexes drops exactly the indexes
+// RemoveSecondaryIndexes leaves out: regular indexes, less the one that
+// supports AUTO_INCREMENT. UNIQUE, FULLTEXT and the primary key stay.
+func TestDropDeferrableSecondaryIndexes(t *testing.T) {
+	for _, tc := range []struct {
+		name, ddl, want string
+	}{
+		{
+			name: "regular indexes",
+			ddl:  "CREATE TABLE `t` (`id` int NOT NULL, `a` int, `b` varchar(32), `c` text, PRIMARY KEY (`id`), KEY `a_idx` (`a`), UNIQUE KEY `b_uniq` (`b`), KEY `ab_idx` (`a`,`b`), FULLTEXT KEY `c_ft` (`c`))",
+			want: "ALTER TABLE `t` DROP INDEX `a_idx`, DROP INDEX `ab_idx`",
+		},
+		{
+			name: "auto increment support kept",
+			ddl:  "CREATE TABLE `t` (`id` int NOT NULL AUTO_INCREMENT, `p` int NOT NULL, PRIMARY KEY (`p`), KEY `redundant` (`id`,`p`), KEY `ai` (`id`), KEY `extra` (`p`))",
+			want: "ALTER TABLE `t` DROP INDEX `redundant`, DROP INDEX `extra`",
+		},
+		{
+			name: "functional index",
+			ddl:  "CREATE TABLE `t` (`id` int NOT NULL, `b` varchar(32), PRIMARY KEY (`id`), KEY `fn` ((lower(`b`))))",
+			want: "ALTER TABLE `t` DROP INDEX `fn`",
+		},
+		{
+			// InnoDB refuses to drop the last index a foreign key can use
+			// (error 1553), so every candidate stays: one whose leading key
+			// parts are the foreign key's columns, in order.
+			name: "foreign key support kept",
+			ddl:  "CREATE TABLE `t` (`id` int NOT NULL, `parent_id` int, `tenant` int, `a` int, PRIMARY KEY (`id`), KEY `fk_parent` (`parent_id`), KEY `parent_a` (`parent_id`,`a`), KEY `a_parent` (`a`,`parent_id`), KEY `tp` (`tenant`,`parent_id`), CONSTRAINT `t_parent` FOREIGN KEY (`parent_id`) REFERENCES `p` (`id`), CONSTRAINT `t_tp` FOREIGN KEY (`tenant`,`parent_id`) REFERENCES `p2` (`t`,`id`))",
+			want: "ALTER TABLE `t` DROP INDEX `a_parent`",
+		},
+		{
+			name: "nothing to defer",
+			ddl:  "CREATE TABLE `t` (`id` int NOT NULL, `b` varchar(32), PRIMARY KEY (`id`), UNIQUE KEY `b_uniq` (`b`))",
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := DropDeferrableSecondaryIndexes(tc.ddl, "t")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+
+			// The table the ALTER leaves is the one RemoveSecondaryIndexes builds.
+			stripped, err := RemoveSecondaryIndexes(tc.ddl)
+			require.NoError(t, err)
+			want, err := ParseCreateTable(stripped)
+			require.NoError(t, err)
+			ct, err := ParseCreateTable(tc.ddl)
+			require.NoError(t, err)
+			kept := map[string]bool{}
+			for _, idx := range want.GetIndexes() {
+				kept[idx.Name] = true
+			}
+			for _, idx := range ct.GetIndexes() {
+				dropped := strings.Contains(got, "DROP INDEX `"+idx.Name+"`")
+				require.NotEqual(t, kept[idx.Name], dropped, "index %s", idx.Name)
+			}
+		})
+	}
+
+	_, err := DropDeferrableSecondaryIndexes("not sql", "t")
+	require.Error(t, err)
+}
+
+// TestRemoveDeferredIndexes: the source loses exactly the deferrable indexes
+// the target lacks, including one that supports AUTO_INCREMENT on the source,
+// and never a unique key.
+func TestRemoveDeferredIndexes(t *testing.T) {
+	const source = "CREATE TABLE t (p INT NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, a INT, c INT, PRIMARY KEY (p), KEY ai (id), KEY a_idx (a), UNIQUE KEY c_uniq (c))"
+	indexes := func(t *testing.T, createStmt string) []string {
+		t.Helper()
+		ct, err := ParseCreateTable(createStmt)
+		require.NoError(t, err)
+		var names []string
+		for _, index := range ct.GetIndexes() {
+			names = append(names, index.Name)
+		}
+		return names
+	}
+	for _, tc := range []struct {
+		name, target string
+		want         []string
+	}{
+		{"every index", source, []string{"PRIMARY", "ai", "a_idx", "c_uniq"}},
+		{"one deferred", "CREATE TABLE t (p INT NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, a INT, c INT, PRIMARY KEY (p), KEY ai (id), UNIQUE KEY c_uniq (c))", []string{"PRIMARY", "ai", "c_uniq"}},
+		{"auto-increment support deferred", "CREATE TABLE t (p INT NOT NULL, id BIGINT NOT NULL, a INT, c INT, PRIMARY KEY (p), UNIQUE KEY c_uniq (c))", []string{"PRIMARY", "c_uniq"}},
+		{"unique key missing", "CREATE TABLE t (p INT NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, a INT, c INT, PRIMARY KEY (p), KEY ai (id), KEY a_idx (a))", []string{"PRIMARY", "ai", "a_idx", "c_uniq"}},
+		{"deferred index shares a check constraint's name", "CREATE TABLE t (p INT NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, a INT, c INT, PRIMARY KEY (p), KEY ai (id), UNIQUE KEY c_uniq (c), CONSTRAINT a_idx CHECK (a >= 0))", []string{"PRIMARY", "ai", "c_uniq"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := RemoveDeferredIndexes(source, tc.target)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, indexes(t, got))
+		})
+	}
+}
+
+// TestRemoveSecondaryIndexesForeignKeySupport: a fresh deferred CREATE keeps
+// the index a foreign key uses, so the target table MySQL creates has the
+// source's own index rather than one it generates under the constraint's name,
+// and the drop on a pre-created table succeeds.
+func TestRemoveSecondaryIndexesForeignKeySupport(t *testing.T) {
+	_, db := testutils.CreateUniqueTestDatabase(t)
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE p (id INT NOT NULL PRIMARY KEY)")
+	require.NoError(t, err)
+	const source = "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, parent_id INT, a INT, KEY fk_parent (parent_id), KEY a_idx (a), CONSTRAINT t_parent FOREIGN KEY (parent_id) REFERENCES p (id))"
+	stripped, err := RemoveSecondaryIndexes(source)
+	require.NoError(t, err)
+	ct, err := ParseCreateTable(stripped)
+	require.NoError(t, err)
+	var names []string
+	for _, idx := range ct.GetIndexes() {
+		names = append(names, idx.Name)
+	}
+	require.ElementsMatch(t, []string{"PRIMARY", "fk_parent"}, names, "the foreign key's index is not deferred")
+
+	_, err = db.ExecContext(t.Context(), source)
+	require.NoError(t, err)
+	drop, err := DropDeferrableSecondaryIndexes(source, "t")
+	require.NoError(t, err)
+	require.Equal(t, "ALTER TABLE `t` DROP INDEX `a_idx`", drop)
+	_, err = db.ExecContext(t.Context(), drop)
+	require.NoError(t, err, "MySQL refuses to drop an index a foreign key needs (1553)")
+}
+
+// An unnamed functional index is matched by its definition. An explicit
+// utf8mb4 cast and a bare cast are the same expression to MySQL, so they must
+// match, and a latin1 cast must not.
+func TestGetMissingSecondaryIndexesCastCharsetSpelling(t *testing.T) {
+	src := "CREATE TABLE t1 (id int NOT NULL, a varchar(10), PRIMARY KEY (id), KEY ((cast(`a` as char charset utf8mb4)))) DEFAULT CHARSET=utf8mb4"
+	tgt := "CREATE TABLE t1 (id int NOT NULL, a varchar(10), PRIMARY KEY (id), KEY `fi` ((cast(`a` as char)))) DEFAULT CHARSET=utf8mb4"
+	out, err := GetMissingSecondaryIndexes(src, tgt, "t1")
+	require.NoError(t, err)
+	require.Empty(t, out)
+
+	// A different charset is a different index, and the emitted DDL keeps
+	// the source spelling.
+	latin1 := "CREATE TABLE t1 (id int NOT NULL, a varchar(10), PRIMARY KEY (id), KEY ((cast(`a` as char charset latin1)))) DEFAULT CHARSET=utf8mb4"
+	out, err = GetMissingSecondaryIndexes(latin1, tgt, "t1")
+	require.NoError(t, err)
+	require.Contains(t, out, "LATIN1")
 }

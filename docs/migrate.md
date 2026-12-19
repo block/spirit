@@ -35,6 +35,7 @@ The fallback applies only to ALTERs that add ordinary columns with independent d
 - [replica-dsn](#replica-dsn)
   - [Replica TLS Behavior](#replica-tls-behavior)
 - [replica-max-lag](#replica-max-lag)
+- [require-pq-tls](#require-pq-tls)
 - [skip-autoscaling](#skip-autoscaling)
 - [skip-drop-after-cutover](#skip-drop-after-cutover)
 - [statement](#statement)
@@ -118,7 +119,7 @@ Deferring a cutover is decided when Spirit starts, and the sentinel table only h
 
 1. **Pass `defer-cutover` at startup.** It cannot be turned on for a run that is already in progress.
 2. **Spirit creates the sentinel table.** When a migration starts fresh with `defer-cutover`, Spirit creates `_spirit_sentinel` in the same schema as the table being altered, before the row copy begins.
-3. **The cutover is held for as long as the table exists.** Spirit blocks before the cutover until the operator drops the sentinel table, then proceeds. Spirit never drops the sentinel table itself. After 48 hours of waiting it exits with an error.
+3. **The cutover is held for as long as the table exists.** Spirit blocks before the cutover until the operator drops the sentinel table, then proceeds. Spirit never drops the sentinel table itself. After 720 hours (30 days) of waiting it exits with an error.
 
 A run started without `defer-cutover` never waits on the sentinel table. Creating `_spirit_sentinel` by hand while it runs has no effect, and neither does a sentinel table left behind by an earlier deferred migration: the run cuts over without waiting.
 
@@ -403,6 +404,15 @@ This workload is exactly the right shape to execute in parallel on replicas, but
 - **`replica_preserve_commit_order = OFF`** on the **replica** — an additional 1.3–2× on top of writeset dependency tracking. **Only safe if no downstream consumer of this replica's binlog depends on source commit order** (CDC pipelines, chained replicas, Datawarehouse consumers that tail this replica rather than the source). Verify tolerance before flipping when `log_replica_updates = ON`. Available on both 8.0 and 8.4+.
 
 On managed engines such as AWS Aurora, many of these parameters are static (`pending-reboot`) at the parameter-group level — `SET GLOBAL` works at runtime, but parameter-group changes require an instance reboot to persist.
+
+### require-pq-tls
+
+- Type: Boolean
+- Default value: `false`
+
+Refuses every connection, SQL and binary log alike, whose TLS handshake does not negotiate a hybrid post-quantum key exchange (`X25519MLKEM768`). This protects session keys against an attacker who records traffic now and breaks the classical key exchange later. Amazon Aurora MySQL 3.14 supports it.
+
+It needs a [tls-mode](#tls-mode) that verifies the server: `REQUIRED` against an RDS host without [tls-ca](#tls-ca), `VERIFY_CA` or `VERIFY_IDENTITY`. Spirit refuses it with `PREFERRED` or `DISABLED`, which allow plaintext, with `REQUIRED` against other hosts, and with `REQUIRED` together with `--tls-ca`, neither of which verifies the server; use `VERIFY_CA` or `VERIFY_IDENTITY` with a custom CA. A server without post-quantum key exchange fails the first connection, SQL or binary log, with an error that says so. The requirement applies to the connections Spirit opens for `migrate`, `move` and `sync`; `lint`, `diff` and `fmt` do not take the flag.
 
 ### skip-drop-after-cutover
 

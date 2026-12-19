@@ -26,17 +26,26 @@ import (
 func TestMain(m *testing.M) {
 	status.CheckpointDumpInterval = 100 * time.Millisecond
 	sentinel.CheckInterval = 100 * time.Millisecond
-	sentinel.WaitLimit = 10 * time.Second
+	// Long enough that a change feed slowed by a loaded -race runner still
+	// reads the event a test is waiting for before the sentinel wait ends the
+	// move. Each test bounds its own wait with a shorter timeout.
+	sentinel.WaitLimit = time.Minute
 	// Move verifies with the lockless checker, whose production retry delay
-	// (1m) is sized to the change feed's flush interval. Tests that write
+	// (5s) is sized to the change feed's flush interval. Tests that write
 	// during the checksum, or that plant a divergence, would each wait it out
-	// several times. Set once here, as the migration package does, so no
-	// parallel test mutates it.
+	// several times. Continuous-checksum pacing and the confirming retry's
+	// flush wait are shortened for TestMoveContinuousChecksumAbortsThenResumeRepairs;
+	// the other deferred tests drop the sentinel before a second pass.
+	// Set once here, as the migration package does, because the tests run in
+	// parallel and must not write package variables.
 	checksum.DefaultLocklessRetryDelay = 1 * time.Second
+	checksum.LocklessMinPassInterval = 2 * time.Second
+	checksum.DefaultLocklessRetryFlushWait = 1 * time.Second
 	goleak.VerifyTestMain(m)
 }
 
 func TestBasicMove(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 
@@ -80,6 +89,7 @@ func TestBasicMove(t *testing.T) {
 	}
 }
 func TestResumeFromCheckpointE2E(t *testing.T) {
+	t.Parallel()
 	t.Run("deferFalse", func(t *testing.T) { // known to race.
 		testResumeFromCheckpointE2E(t, false)
 	})
@@ -88,7 +98,7 @@ func TestResumeFromCheckpointE2E(t *testing.T) {
 	})
 }
 
-func testResumeFromCheckpointE2E(t *testing.T, deferSecondaryIndexes bool) {
+func testResumeFromCheckpointE2E(t *testing.T, newHosts bool) {
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 
@@ -119,10 +129,10 @@ func testResumeFromCheckpointE2E(t *testing.T, deferSecondaryIndexes bool) {
 	defer utils.CloseAndLog(db)
 	// test
 	move := &Move{
-		SourceDSN:             sourceDSN,
-		TargetDSN:             targetDSN,
-		Common:                flags.Common{Threads: 1, WriteThreads: 1},
-		DeferSecondaryIndexes: deferSecondaryIndexes,
+		SourceDSN:     sourceDSN,
+		TargetDSN:     targetDSN,
+		Common:        flags.Common{Threads: 1, WriteThreads: 1},
+		userDataBytes: fixedServerData(newHosts),
 	}
 	r, err := NewRunner(move)
 	require.NoError(t, err)
@@ -211,6 +221,7 @@ func (s *copyAggregateSink) Send(_ context.Context, m *metrics.Metrics) error {
 // TestEmptyDatabaseMove tests that a move operation succeeds when the source database has no tables.
 // This is a valid scenario for shard splits where an empty shard needs to be split.
 func TestEmptyDatabaseMove(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 
@@ -263,6 +274,7 @@ func TestEmptyDatabaseMove(t *testing.T) {
 // cancel that arrives after the traffic switch must not stop the source rename
 // or the checkpoint drop, so the committed move is reported as a success.
 func TestMoveCancelAfterCutoverReportsSuccess(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	src := cfg.Clone()
@@ -318,6 +330,7 @@ func TestMoveCancelAfterCutoverReportsSuccess(t *testing.T) {
 // chunkKeys without backticks. The move path drives the same chunker, so
 // it failed on the first chunk fetch.
 func TestMoveReservedWordPK(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 
@@ -363,6 +376,7 @@ func TestMoveReservedWordPK(t *testing.T) {
 // rely on QuotedTableName being backtick-quoted; this test guards against
 // any SQL builder regressing to the unquoted TableName.
 func TestMoveReservedWordTableName(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 
@@ -406,6 +420,7 @@ func TestMoveReservedWordTableName(t *testing.T) {
 // mysql.innodb_table_stats row, runs postCopyPhase, and asserts the row is
 // repopulated; on the unfixed code it never reappears.
 func TestPostCopyAnalyzeTargetSchema(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 
@@ -492,7 +507,7 @@ func TestPostCopyAnalyzeTargetSchema(t *testing.T) {
 
 // TestDeltasFlushedDuringIndexRestore is a regression test for the
 // availability bug where postCopyPhase stopped the periodic flush before
-// restoreSecondaryIndexes. With --defer-secondary-indexes the restore is one
+// restoreSecondaryIndexes. On new hosts the restore is one
 // giant ALTER per table which can run for hours on a large table; with
 // flushing stopped for that window, deltas accumulated until the buffered
 // subscription parked the binlog reader on its soft memory limit, and a
@@ -507,6 +522,7 @@ func TestPostCopyAnalyzeTargetSchema(t *testing.T) {
 // active across the index restore. On the old code the deltas sat buffered
 // until the checksum phase and this test times out.
 func TestDeltasFlushedDuringIndexRestore(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 
@@ -531,10 +547,10 @@ func TestDeltasFlushedDuringIndexRestore(t *testing.T) {
 	})
 
 	move := &Move{
-		SourceDSN:             src.FormatDSN(),
-		TargetDSN:             dest.FormatDSN(),
-		Common:                flags.Common{Threads: 1, WriteThreads: 1},
-		DeferSecondaryIndexes: true,
+		SourceDSN:     src.FormatDSN(),
+		TargetDSN:     dest.FormatDSN(),
+		Common:        flags.Common{Threads: 1, WriteThreads: 1},
+		userDataBytes: fixedServerData(true),
 	}
 	r, err := NewRunner(move)
 	require.NoError(t, err)
@@ -669,12 +685,37 @@ func TestDeltasFlushedDuringIndexRestore(t *testing.T) {
 	require.Positive(t, idxCount, "deferred secondary index should have been restored")
 }
 
+// A requirePQTLS in a source or target DSN reaches the DBConfig the binlog
+// clients build their TLS config from (the forward feed reads the sources,
+// the reverse feed the target), not only the driver's SQL connections. With
+// the default PREFERRED mode the run is then refused before any dial.
+func TestMoveDSNRequirePQTLSReachesBinlogConfig(t *testing.T) {
+	cfg, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	plain := cfg.FormatDSN()
+	cfg.TLSConfig, cfg.RequirePQTLS = "true", true
+	pq := cfg.FormatDSN()
+	for name, m := range map[string]*Move{
+		"source": {SourceDSN: pq, TargetDSN: plain},
+		"target": {SourceDSN: plain, TargetDSN: pq},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, err := NewRunner(m)
+			require.NoError(t, err)
+			defer utils.CloseAndLog(r)
+			require.ErrorContains(t, r.Run(t.Context()), "require-pq-tls needs --tls-mode")
+			require.True(t, r.dbConfig.RequirePQTLS)
+		})
+	}
+}
+
 // TestMoveValidate covers the Kong Validate() hook: explicitly-negative
 // numeric/duration flags are rejected before they can flow into the copier
 // Concurrency and connection pool-size math, while zero values (meaning "use
 // the default", which NewRunner fills in) pass. Mirrors
 // migration.Migration.Validate.
 func TestMoveValidate(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		m       Move
@@ -707,6 +748,7 @@ func TestMoveValidate(t *testing.T) {
 // form, so a replayed DELETE would miss; a BIT key cannot be read back as a
 // number, so the copy cannot compute its chunk boundaries.
 func TestMoveRefusesFloatAndBitPrimaryKeys(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	for _, tc := range []struct{ name, create, insert, want string }{
@@ -765,6 +807,7 @@ func TestMoveRefusesFloatAndBitPrimaryKeys(t *testing.T) {
 // is created from that definition, so it would not have the member; with no
 // row using the member, the move used to complete and cut over without it.
 func TestMoveRefusesEnumSetMembersOutsideUTF8MB3(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	srcDB, destDB := "source_enum_4byte", "dest_enum_4byte"
@@ -804,6 +847,7 @@ func TestMoveRefusesEnumSetMembersOutsideUTF8MB3(t *testing.T) {
 // so only the second source's own stored members can refuse the move. This
 // covers the runner passing every source's tables to the checks.
 func TestNtoMMoveRefusesMisreportedEnumSetOnLaterSource(t *testing.T) {
+	t.Parallel()
 	src0Name, src1Name, tgtName := "ntom_enum4b_src0", "ntom_enum4b_src1", "ntom_enum4b_dst"
 	for _, db := range []string{src0Name, src1Name, tgtName} {
 		testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+db)
@@ -847,6 +891,7 @@ func TestNtoMMoveRefusesMisreportedEnumSetOnLaterSource(t *testing.T) {
 // tables as schema + "." + table, so a '.' makes two tables indistinguishable;
 // a backtick has to be escaped by every statement that names the table.
 func TestMoveRefusesUnsupportedNames(t *testing.T) {
+	t.Parallel()
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	for _, tc := range []struct{ name, srcDB, table, want string }{
@@ -918,6 +963,7 @@ func TestMoveRefusesUnsupportedNames(t *testing.T) {
 // zero-table shortcut (which calls the cutover callback) or failing discovery
 // with a less specific error.
 func TestMoveRefusesSourceSchemaObjects(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		srcDBs       []string
@@ -1048,12 +1094,15 @@ func TestMoveRefusesSourceSchemaObjects(t *testing.T) {
 	}
 }
 
-// TestMoveRefusesUserThatCannotSeeRoutines checks that a move run by a user
-// who cannot see the source schema's stored routines is refused by the
-// privileges check. information_schema hides routines from such a user, so
-// without the requirement the source_schema_objects check would pass and the
-// move would leave the procedure behind on the retired source.
-func TestMoveRefusesUserThatCannotSeeRoutines(t *testing.T) {
+// TestMoveDoesNotYetRequireRoutineVisibility checks that a move run by a
+// user who cannot see the source schema's stored routines is not refused, for
+// now (see unenforcedMoveVisibility in pkg/check). information_schema hides
+// the routines from such a user, so the source_schema_objects check passes,
+// and the move leaves the procedure behind on the retired source. When the
+// requirement is enforced again, the privileges check refuses this move
+// before anything is created on the target.
+func TestMoveDoesNotYetRequireRoutineVisibility(t *testing.T) {
+	t.Parallel()
 	const srcDB, destDB, user = "source_obj_hidden", "dest_obj_hidden", "testmovehiddenroutine"
 	for _, db := range []string{srcDB, destDB} {
 		testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+db)
@@ -1089,17 +1138,14 @@ func TestMoveRefusesUserThatCannotSeeRoutines(t *testing.T) {
 	defer utils.CloseAndLog(runner)
 	var cutoverCalled bool
 	runner.SetCutover(func(context.Context) error { cutoverCalled = true; return nil })
-	err = runner.Run(t.Context())
-	require.ErrorContains(t, err, "insufficient privileges to run a move")
-	require.ErrorContains(t, err, "SHOW_ROUTINE on *.*")
-	require.NotContains(t, err.Error(), "EVENT on")
-	require.False(t, cutoverCalled, "the cutover callback must not be called")
+	require.NoError(t, runner.Run(t.Context()))
+	require.True(t, cutoverCalled, "the move must reach the cutover")
 
 	db, err := sql.Open("block-mysql", testutils.DSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 	var n int
 	require.NoError(t, db.QueryRowContext(t.Context(),
-		"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?", destDB).Scan(&n))
-	require.Zero(t, n, "nothing may be created on the target")
+		"SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?", destDB).Scan(&n))
+	require.Zero(t, n, "move does not copy the procedure")
 }

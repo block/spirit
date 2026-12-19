@@ -98,6 +98,59 @@ type syncOwnedSignal struct {
 func (s *syncOwnedSignal) Open(context.Context) error { s.opens++; return s.openErr }
 func (s *syncOwnedSignal) Close() error               { s.closes++; return nil }
 
+// The sync throttles on its target while the copy readers read the source,
+// so the readers scale on the applier queue alone (IndependentReads) unless
+// the source is on the target server or either endpoint is unknown.
+func TestSyncCopyReadsIndependentOfTargetLoad(t *testing.T) {
+	target := &mysql.Config{Net: "tcp", Addr: "target-host:3306", DBName: "target"}
+	for _, tc := range []struct {
+		name           string
+		source, target *mysql.Config
+		want           bool
+	}{
+		{"source on its own server", &mysql.Config{Net: "tcp", Addr: "source-host:3306", DBName: "source"}, target, true},
+		{"source on the target server", &mysql.Config{Net: "tcp", Addr: "target-host:3306", DBName: "source"}, target, false},
+		{"target endpoint unknown", &mysql.Config{Net: "tcp", Addr: "source-host:3306", DBName: "source"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewRunner(&Sync{})
+			require.NoError(t, err)
+			r.source.config = tc.source
+			r.target.Config = tc.target
+			r.auroraVCPUs = func(context.Context, *sql.DB) (int, error) { return 16, nil }
+			// The source is not Aurora, so readers that read only it are
+			// capped by --threads instead of growing to the target's bounds.
+			r.sourceVCPUs = func(context.Context, *sql.DB) (int, error) { return 0, nil }
+			require.NoError(t, r.setupAutoscaling(t.Context(), throttler.AuroraResult{Throttlers: []throttler.Throttler{&syncOwnedSignal{}}}))
+			require.True(t, r.autoscale.Enabled)
+			require.Equal(t, tc.want, r.autoscale.IndependentReads)
+			targetStart, targetCeiling := autoscale.ReadBounds(16)
+			wantStart, wantCeiling := targetStart, targetCeiling
+			if tc.want {
+				wantStart, wantCeiling = min(targetStart, flags.DefaultThreads), min(targetCeiling, flags.DefaultThreads)
+			}
+			require.Equal(t, wantStart, r.sync.Threads)
+			require.Equal(t, wantCeiling, r.autoscale.MaxReadThreads)
+		})
+	}
+}
+
+// A sync from a separate Aurora source sizes its readers from the source when
+// the source is the smaller server.
+func TestSyncCopyReadsBoundedBySourceInstance(t *testing.T) {
+	r, err := NewRunner(&Sync{})
+	require.NoError(t, err)
+	r.source.config = &mysql.Config{Net: "tcp", Addr: "source-host:3306", DBName: "source"}
+	r.target.Config = &mysql.Config{Net: "tcp", Addr: "target-host:3306", DBName: "target"}
+	r.auroraVCPUs = func(context.Context, *sql.DB) (int, error) { return 64, nil }
+	r.sourceVCPUs = func(context.Context, *sql.DB) (int, error) { return 8, nil }
+	require.NoError(t, r.setupAutoscaling(t.Context(), throttler.AuroraResult{Throttlers: []throttler.Throttler{&syncOwnedSignal{}}}))
+	start, ceiling := autoscale.ReadBounds(8)
+	require.Equal(t, start, r.sync.Threads)
+	require.Equal(t, ceiling, r.autoscale.MaxReadThreads)
+	require.Equal(t, autoscale.WriteStart(64), r.sync.WriteThreads, "the write side is the target's")
+}
+
 func TestSyncAutoscaleMonitorOwnership(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {

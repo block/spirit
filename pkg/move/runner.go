@@ -1,6 +1,7 @@
 package move
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -22,8 +23,10 @@ import (
 	"github.com/block/spirit/pkg/checkpoint"
 	"github.com/block/spirit/pkg/checksum"
 	"github.com/block/spirit/pkg/concurrency"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/copier"
 	"github.com/block/spirit/pkg/dbconn"
+	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/host"
 	"github.com/block/spirit/pkg/metrics"
 	"github.com/block/spirit/pkg/runtime"
@@ -48,8 +51,12 @@ const minChecksumPhaseReserve = 6
 // cutover (see run). As in migration.
 const postCutoverCleanupTimeout = 2 * time.Minute
 
+// defaultTableStatUpdateInterval is how often the source tables' statistics
+// are refreshed during the copy. Tests shorten it per Runner
+// (tunables.tableStatUpdateInterval).
+const defaultTableStatUpdateInterval = 5 * time.Minute
+
 var (
-	tableStatUpdateInterval = 5 * time.Minute
 	// checkpointTableName is deliberately distinct from migration's shared
 	// _spirit_checkpoint and datasync's _spirit_sync_checkpoint. A table with
 	// this name can only have been created by a move, which is what lets
@@ -101,7 +108,46 @@ func targetKey(t applier.Target) string {
 	return t.Config.Addr + "/" + t.Config.DBName + "/" + t.KeyRange
 }
 
+// tunables are waits and a hook that tests shorten or install on one Runner.
+// They are fields rather than package variables so that parallel tests do not
+// race on them. A zero value selects the production default.
+type tunables struct {
+	// renameRetryWait is the pause between rename attempts under table locks,
+	// forward and reverse (defaultRenameRetryWait).
+	renameRetryWait time.Duration
+	// reverseWindowPollInterval is how often the reverse window checks for a
+	// revert request, feed death or the deadline
+	// (defaultReverseWindowPollInterval).
+	reverseWindowPollInterval time.Duration
+	// reverseFeedFlushInterval is the reverse feed's periodic flush interval
+	// (defaultReverseFeedFlushInterval).
+	reverseFeedFlushInterval time.Duration
+	// reverseFeedProgressInterval is how often the reverse window logs the
+	// reverse feed's progress (defaultReverseFeedProgressInterval).
+	reverseFeedProgressInterval time.Duration
+	// reverseCutoverInitialBackoff and reverseCutoverMaxBackoff bound the
+	// wait between reverse cutover attempts
+	// (defaultReverseCutoverInitialBackoff, defaultReverseCutoverMaxBackoff).
+	reverseCutoverInitialBackoff time.Duration
+	reverseCutoverMaxBackoff     time.Duration
+	// reverseFeedRestartInitialBackoff and reverseFeedRestartMaxBackoff bound
+	// the wait between attempts to restart a stopped reverse feed
+	// (defaultReverseFeedRestartInitialBackoff,
+	// defaultReverseFeedRestartMaxBackoff).
+	reverseFeedRestartInitialBackoff time.Duration
+	reverseFeedRestartMaxBackoff     time.Duration
+	// tableStatUpdateInterval is how often the source tables' statistics are
+	// refreshed during the copy (defaultTableStatUpdateInterval).
+	tableStatUpdateInterval time.Duration
+	// reverseCutoverUnderLockHook, when non-nil, runs at the start of each
+	// reverse cutover attempt's work under the target locks, bounded by the
+	// cutover lock timeout, so a test can stall or fail an attempt there.
+	reverseCutoverUnderLockHook func(ctx context.Context) error
+}
+
 type Runner struct {
+	// tunables holds the test-shortened waits; see tunables.
+	tunables            tunables
 	move                *Move
 	reverseWriteThreads int // Configured count, unaffected by forward autoscaling.
 
@@ -116,16 +162,33 @@ type Runner struct {
 	throttler  runtime.SharedThrottler
 	monitorDBs []*sql.DB
 	autoscale  copier.AutoscaleConfig
+	// copyThreads is the copier's starting read-worker count, and
+	// maxChecksumThreads the checksum's read ceiling. move.Threads is the
+	// checksum's starting count. Under autoscaling the copier's bounds
+	// (copyThreads, autoscale.MaxReadThreads) are not divided by the shards
+	// sharing a target server, and the checksum's are; see
+	// concurrency.Plan.CopyReadStart. Otherwise both sides use move.Threads.
+	copyThreads, maxChecksumThreads int
 	// flushConcurrency and flushBatchSize shape each forward feed's drain.
 	// Zero leaves the change package's defaults; autoscaling derives them
 	// from the targets (moveFlushBounds).
 	flushConcurrency, flushBatchSize int
+	// newHosts is set when detectNewHosts measured that every target server
+	// serves nothing but this move. It defers the secondary indexes and keeps
+	// more writers per target (concurrency.Request.NewHosts).
+	newHosts bool
 	// buildAurora and auroraVCPUs are the instance probes setupThrottling runs.
 	// NewRunner sets buildAurora to throttler.BuildAurora; a nil auroraVCPUs is
 	// throttler.AuroraVCPUs (concurrency.Request.VCPUs). Tests replace them,
 	// because CI has no Aurora to probe.
 	buildAurora func(context.Context, throttler.AuroraSetup) (throttler.AuroraResult, error)
 	auroraVCPUs func(context.Context, *sql.DB) (int, error)
+	// sourceVCPUs reads a source's vCPU count when the readers read only the
+	// sources; nil is concurrency.Request.SourceVCPUs' default. Tests replace it.
+	sourceVCPUs func(context.Context, *sql.DB) (int, error)
+	// userDataBytes is detectNewHosts' measurement: Move.userDataBytes when
+	// a test set it, otherwise dbconn.UserDataBytes.
+	userDataBytes func(context.Context, *sql.DB, func(schema, table string) bool) (int64, error)
 
 	applier     applier.Applier
 	chunkerMu   sync.RWMutex // Publishes copyChunker to concurrent Progress callers.
@@ -137,6 +200,13 @@ type Runner struct {
 	copier            copier.Copier
 	checker           checksum.Checker
 	checksumWatermark string
+	// copyComplete is set on a resume whose checkpoint proves the copy
+	// finished (see resumeFromCheckpoint). Run then skips the copy, the
+	// resume skips deleteRecopyRange, and DumpCheckpoint keeps writing the
+	// resumed checksum watermark until the checksum phase writes its own.
+	// The checkpoint loop reads it while setup may still change it, so it is
+	// atomic.
+	copyComplete atomic.Bool
 
 	// lastCheckpoint is when the checkpoint was last persisted and the
 	// position(s) it saved, reported together on the ckpt row of the status
@@ -202,6 +272,9 @@ type Runner struct {
 	// (stopWatchTask) so the reverse window is the sole writer of the checkpoint
 	// row.
 	bgCancel context.CancelFunc
+	// stopStats stops the source tables' statistics updates and waits for
+	// them to exit. Set in startBackgroundRoutines; see stopStatisticsUpdates.
+	stopStats func()
 }
 
 var (
@@ -221,6 +294,10 @@ func NewRunner(m *Move) (*Runner, error) {
 		logger:              slog.Default(),
 		metricsSink:         &metrics.NoopSink{},
 		buildAurora:         throttler.BuildAurora,
+		userDataBytes:       dbconn.UserDataBytes,
+	}
+	if m.userDataBytes != nil {
+		r.userDataBytes = m.userDataBytes
 	}
 	return r, nil
 }
@@ -306,11 +383,10 @@ func (r *Runner) getTables(ctx context.Context, src *sourceInfo) ([]*table.Table
 	// Base tables only: a view has no rows of its own to copy. Views are
 	// refused by the source_schema_objects check, which names them; listing
 	// one here would fail first, on its missing primary key.
-	rows, err := src.db.QueryContext(ctx, "SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'")
+	tableNames, err := table.ListBaseTables(ctx, src.db)
 	if err != nil {
 		return nil, err
 	}
-	defer utils.CloseAndLog(rows)
 
 	// Build a map of source tables if filtering is requested
 	if len(r.move.SourceTables) > 0 {
@@ -320,12 +396,8 @@ func (r *Runner) getTables(ctx context.Context, src *sourceInfo) ([]*table.Table
 		}
 	}
 
-	var tableName, tableType string
 	tables := make([]*table.TableInfo, 0)
-	for rows.Next() {
-		if err := rows.Scan(&tableName, &tableType); err != nil {
-			return nil, err
-		}
+	for _, tableName := range tableNames {
 		if strings.HasPrefix(tableName, "_spirit_") {
 			// Skip Spirit-internal artifacts: this move's checkpoint
 			// (checkpointTableName) and sentinel (sentinel.TableName), and also
@@ -369,13 +441,16 @@ func (r *Runner) getTables(ctx context.Context, src *sourceInfo) ([]*table.Table
 	if r.sourceTableMap != nil && len(tables) != len(r.move.SourceTables) {
 		return nil, errors.New("could not find all SourceTables in the source database")
 	}
-	return tables, rows.Err()
+	return tables, nil
 }
 
 // createTargetTables creates tables on all targets.
-// If DeferSecondaryIndexes is enabled, tables are created without secondary indexes.
+// On new hosts (newHosts), tables are created without secondary indexes.
 // Secondary indexes will be added later by restoreSecondaryIndexes() before cutover.
-// This function skips tables that already exist (they were validated by checkTargetEmpty).
+// A table that already exists (pre-created, and validated empty and matching
+// the source by the target_state check) is not created; on new hosts its
+// deferrable secondary indexes are dropped instead, so it is copied into the
+// same way as a table the move creates.
 func (r *Runner) createTargetTables(ctx context.Context) error {
 	// All sources have identical schemas (enforced by the source_schema_consistency
 	// check at PhasePostSetup), so use sources[0] for SHOW CREATE TABLE.
@@ -387,10 +462,10 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 			return err
 		}
 
-		// If DeferSecondaryIndexes is enabled, remove secondary indexes from CREATE TABLE
+		// On new hosts, remove secondary indexes from CREATE TABLE
 		// We don't have to track what these indexes were: we'll just recreate them later
 		// from the source table.
-		if r.move.DeferSecondaryIndexes {
+		if r.newHosts {
 			var err error
 			createStmt, err = statement.RemoveSecondaryIndexes(createStmt)
 			if err != nil {
@@ -407,11 +482,16 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 				target.Config.DBName, t.TableName).Scan(&tableExists)
 
 			if err == nil {
-				// Table already exists, skip creation (it was validated by checkTargetEmpty)
+				// Table already exists, skip creation (it was validated by the target_state check)
 				r.logger.Info("skipping table creation, already exists",
 					"table", t.TableName,
 					"target", i,
 					"database", target.Config.DBName)
+				if r.newHosts {
+					if err := r.deferExistingIndexes(ctx, i, t.TableName); err != nil {
+						return err
+					}
+				}
 				continue
 			} else if err != sql.ErrNoRows {
 				// Unexpected error
@@ -426,10 +506,41 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 				"table", t.TableName,
 				"target", i,
 				"database", target.Config.DBName,
-				"deferred_indexes", r.move.DeferSecondaryIndexes,
+				"deferred_indexes", r.newHosts,
 			)
 		}
 	}
+	return nil
+}
+
+// deferExistingIndexes drops the deferrable secondary indexes from a target
+// table that already exists when a fresh move starts
+// (statement.DropDeferrableSecondaryIndexes), such as one pre-created by a
+// declarative schema workflow. restoreSecondaryIndexes adds them back from
+// the source before the checksum, and the target_state check accepts the
+// table without them if the move stops before its first checkpoint. A resume
+// never calls it (see resumeFromCheckpoint).
+func (r *Runner) deferExistingIndexes(ctx context.Context, targetIndex int, tableName string) error {
+	target := r.targets[targetIndex]
+	var name, createStmt string
+	if err := target.DB.QueryRowContext(ctx, "SHOW CREATE TABLE "+sqlescape.EscapeIdentifier(tableName)).Scan(&name, &createStmt); err != nil {
+		return fmt.Errorf("failed to read table %s on target %d: %w", tableName, targetIndex, err)
+	}
+	alter, err := statement.DropDeferrableSecondaryIndexes(createStmt, tableName)
+	if err != nil {
+		return fmt.Errorf("failed to defer the secondary indexes of table %s on target %d: %w", tableName, targetIndex, err)
+	}
+	if alter == "" {
+		return nil
+	}
+	if _, err := target.DB.ExecContext(ctx, alter); err != nil {
+		return fmt.Errorf("failed to defer the secondary indexes of table %s on target %d: %w", tableName, targetIndex, err)
+	}
+	r.logger.Info("deferred the secondary indexes of an existing target table",
+		"table", tableName,
+		"target", targetIndex,
+		"database", target.Config.DBName,
+		"statement", alter)
 	return nil
 }
 
@@ -486,6 +597,25 @@ func (r *Runner) resumeFromCheckpoint(ctx context.Context) error {
 	// All definitive validation has passed before changing runner or target state.
 	copierWatermark := rec.CopierWatermark
 	r.checksumWatermark = rec.ChecksumWatermark
+	// A checksum watermark proves the copy finished. DumpCheckpoint writes
+	// one only from the checksum phase, and before that phase Run turns off
+	// the watermark optimization and flushes every feed. From then on the
+	// feeds apply every change, none is discarded as above the copier's
+	// position, so every change before the checkpointed position is on the
+	// targets and replaying from it is complete. deleteRecopyRange guards
+	// against changes that optimization discarded, so it and the copy have
+	// nothing left to do: the resume goes straight to the post-copy phase,
+	// whose initial checksum still verifies and repairs.
+	//
+	// A run that never resumed writes no checksum watermark before the
+	// checksum phase (restoreSecondaryIndexes, ANALYZE TABLE) or during the
+	// sentinel wait, and a resume from there still deletes and recopies. A
+	// checkpoint field that marks the copy complete would cover those, at the
+	// cost of changing the checkpoint format. A resume that skipped the copy
+	// carries its checksum watermark through those steps instead (see
+	// DumpCheckpoint), so stopping it again before its checksum starts keeps
+	// the skip.
+	r.copyComplete.Store(r.checksumWatermark != "")
 
 	// Build each source's change source in the coordinate scheme its
 	// checkpointed position was written in (a GTID set resumes through the
@@ -499,52 +629,26 @@ func (r *Runner) resumeFromCheckpoint(ctx context.Context) error {
 		return err
 	}
 
-	// Verify columns match between source and target for all tables.
-	for _, src := range r.sourceTables {
-		for i, target := range r.targets {
-			targetTable := table.NewTableInfo(target.DB, target.Config.DBName, src.TableName)
-			if err := targetTable.SetInfo(ctx); err != nil {
-				return fmt.Errorf("failed to get table info for target %d table %s: %w", i, src.TableName, err)
-			}
-			if !slices.Equal(src.Columns, targetTable.Columns) {
-				return fmt.Errorf("source and target table structures do not match for table '%s' on target %d", src.TableName, i)
-			}
-		}
-	}
+	// The target tables' schemas were already compared with the source's by
+	// the resume_state check (decideResume), which diffs the full CREATE TABLE,
+	// column order included, on every target. Repeating a names-only check
+	// here cost one SetInfo (ANALYZE TABLE and several queries) per table per
+	// target, serially: minutes of silence on a resume with many targets.
 
 	// Create a copier that reads from the multi chunker and uses the shared applier.
-	r.copier, err = copier.NewCopier(r.copyChunker, &copier.CopierConfig{
-		Concurrency: r.move.Threads,
-		Logger:      r.logger,
-		Throttler:   r.throttler.Get(),
-		Autoscale:   r.autoscale,
-		MetricsSink: r.metricsSink,
-		Applier:     r.applier, // Use the shared applier
-	})
+	r.copier, err = copier.NewCopier(r.copyChunker, r.copierConfig())
 	if err != nil {
 		return err
 	}
 
-	// With multiple sources, a persisted checksum watermark cannot be trusted.
-	// deleteRecopyRange (below) runs every (source, table) DELETE against
-	// every target, and same-named tables from different sources interleave in
-	// the target tables — so one source's DELETE also removes OTHER sources'
-	// rows below their own watermarks. Those rows are not recopied (each
-	// source's chunker resumes from its own watermark); only a checksum pass
-	// that runs from the very beginning detects and repairs the hole. Resuming
-	// the checksum at a watermark would skip re-verifying exactly the range
-	// where the hole sits, so discard it and force a full pass.
-	//
-	// With a single source the watermark is kept: deletes are per-table, and
-	// each table's delete range coincides exactly with its recopy range (both
-	// start at the watermark chunk's lower bound), so nothing below the
-	// checksum watermark can have been deleted without being recopied.
-	if len(r.sources) > 1 && r.checksumWatermark != "" {
-		r.logger.Info("discarding persisted checksum watermark: multi-source resume requires a full checksum pass",
-			"reason", "deleteRecopyRange may remove rows below other sources' watermarks; only a from-scratch checksum re-verifies and repairs them",
-			"sources", len(r.sources))
-		r.checksumWatermark = ""
-	}
+	// A checksum watermark and deleteRecopyRange never meet: the resume
+	// deletes only when the checkpoint has no checksum watermark, and then
+	// the initial checksum runs a full pass. That matters with several
+	// sources, because deleteRecopyRange runs every (source, table) DELETE
+	// against every target and same-named tables from different sources
+	// interleave there: one source's DELETE also removes other sources' rows
+	// below their own watermarks, which their chunkers do not recopy. Only a
+	// checksum pass from the beginning repairs that.
 
 	// Delete rows at/above the copier's resume position (the watermark
 	// chunk's lower bound) from all target tables before resuming, so that
@@ -557,12 +661,28 @@ func (r *Runner) resumeFromCheckpoint(ctx context.Context) error {
 	// resume position: the copier re-copies the deleted range from the
 	// current source snapshot (so rows deleted on the source stay gone), and
 	// the checksum will verify. See deleteRecopyRange for the races.
-	if err := r.deleteRecopyRange(ctx, copierWatermark); err != nil {
+	if r.copyComplete.Load() {
+		r.logger.Info("resuming after the copy finished: skipping the recopy and its delete",
+			"reason", "the checkpoint has a checksum watermark, which is written only after the copy completed")
+	} else if err := r.deleteRecopyRange(ctx, copierWatermark); err != nil {
 		return err
 	}
 
+	// Opened at the watermark even after the copy, so that DumpCheckpoint
+	// reads the same copier watermark back and keeps writing checkpoints.
 	if err := r.copyChunker.OpenAtWatermark(copierWatermark); err != nil {
 		return err
+	}
+	// A resume after the copy marks the reopened chunkers read before the
+	// feeds start below. Left open at the watermark, they treat every key at
+	// or above it as not yet copied: the feeds' first change to such a key
+	// logs that the above-high-watermark discard is suppressed, although this
+	// run never turns the optimization on, and Progress reports the tables as
+	// not copied. Marking them read keeps the watermark unchanged.
+	if r.copyComplete.Load() {
+		if err := r.copyChunker.MarkRead(); err != nil {
+			return err
+		}
 	}
 
 	// Open each source's change feed at its checkpointed position.
@@ -631,6 +751,7 @@ func (r *Runner) setupDiscovery(ctx context.Context) error {
 // lock before it can destroy the first run's target data.
 func (r *Runner) setupUnderLocks(ctx context.Context) error {
 	var err error
+	r.newHosts = r.detectNewHosts(ctx)
 	if err := r.setupThrottling(ctx); err != nil {
 		return err
 	}
@@ -679,6 +800,7 @@ func (r *Runner) setupUnderLocks(ctx context.Context) error {
 			// leak stale checkpoint state into newCopy.
 			r.checksumWatermark = ""
 			r.copyRowsAtResume = 0
+			r.copyComplete.Store(false)
 		case resumeFreshOwned:
 			r.logger.Warn("target holds an empty checkpoint table: a prior move attempt stopped before writing its first checkpoint; wiping target tables and starting fresh")
 		case resumeNone:
@@ -745,6 +867,50 @@ func (r *Runner) setupThrottling(ctx context.Context) error {
 	return r.applyAuroraResults(ctx, groups, results)
 }
 
+// detectNewHosts reports whether every target server is a new host: it holds
+// less than dbconn.NewHostDataLimit bytes outside the tables this move writes
+// (dbconn.UserDataBytes). The move's own tables are left out so a
+// resumed move, whose targets hold the rows copied so far, reaches the same
+// answer as the fresh one. A server that cannot be measured is not a new
+// host: the move then runs as it would into a serving host.
+//
+// The measurement covers only the tables the target user can see. A user
+// granted only some schemas does not see the others, so a server that holds
+// data only in schemas the user was not granted counts as a new host. Target
+// users are usually granted only the schemas they write to, so this is
+// accepted.
+func (r *Runner) detectNewHosts(ctx context.Context) bool {
+	own := make(map[string]bool, len(r.sourceTables))
+	for _, t := range r.sourceTables {
+		own[t.TableName] = true
+	}
+	var total int64
+	for _, group := range r.targetHosts() {
+		schemas := make(map[string]bool, len(group.Indices))
+		for _, i := range group.Indices {
+			schemas[r.targets[i].Config.DBName] = true
+		}
+		target := r.targets[group.Indices[0]]
+		bytes, err := r.userDataBytes(ctx, target.DB, func(schema, table string) bool {
+			return schemas[schema] && own[table]
+		})
+		log := r.logger.With("target", targetKey(target))
+		switch {
+		case err != nil:
+			log.Warn("could not measure the target server's data; treating it as a serving host", "error", err.Error())
+			return false
+		case bytes >= dbconn.NewHostDataLimit:
+			log.Info("the target server already holds data; treating it as a serving host",
+				"bytes", bytes, "limit", dbconn.NewHostDataLimit)
+			return false
+		}
+		total += bytes
+	}
+	r.logger.Info("every target server is a new host: deferring secondary indexes and allowing more load on the targets",
+		"hosts", len(r.targetHosts()), "bytes", total, "limit_per_host", dbconn.NewHostDataLimit)
+	return true
+}
+
 // applyAuroraResults installs the targets' combined load signal and then
 // sizes autoscaling from the same results. It takes ownership of every
 // result's throttlers and monitor pool, including on failure.
@@ -789,17 +955,53 @@ func (r *Runner) setupAutoscaling(ctx context.Context, groups []host.Group, resu
 			})
 		}
 	}
-	plan, err := concurrency.Engage(ctx, &r.move.Common, concurrency.Request{
-		Targets: targets,
-		Sources: len(r.sources),
-		VCPUs:   r.auroraVCPUs,
-		Logger:  r.logger,
-	})
-	if err != nil || (!plan.Engaged && !plan.SmallInstance) {
+	// The throttler watches the targets and the copy readers read the
+	// sources, so the readers scale on the applier queue alone, and are bounded
+	// by the sources rather than the targets, unless a source is also a target
+	// server.
+	sourceConfigs := make([]*mysql.Config, len(r.sources))
+	for i := range r.sources {
+		sourceConfigs[i] = r.sources[i].config
+	}
+	targetConfigs := make([]*mysql.Config, len(r.targets))
+	for i, target := range r.targets {
+		targetConfigs[i] = target.Config
+	}
+	independentReads := host.Disjoint(sourceConfigs, targetConfigs)
+	req := concurrency.Request{
+		Targets:     targets,
+		Sources:     len(r.sources),
+		VCPUs:       r.auroraVCPUs,
+		SourceVCPUs: r.sourceVCPUs,
+		NewHosts:    r.newHosts,
+		Logger:      r.logger,
+	}
+	if independentReads {
+		// Disjoint has already refused a nil config, so every source groups.
+		// Schemas on one source server share its checksum read budget.
+		for _, group := range host.GroupConfigs(sourceConfigs) {
+			req.ReadSources = append(req.ReadSources, concurrency.Source{
+				DB:      r.sources[group.Indices[0]].db,
+				Handles: len(group.Indices),
+			})
+		}
+	}
+	plan, err := concurrency.Engage(ctx, &r.move.Common, req)
+	if err != nil {
 		return err
+	}
+	// Small-instance mode sets the thread counts in the flags, so the copier
+	// takes its start from them like a disengaged plan does.
+	r.copyThreads, r.maxChecksumThreads = r.move.Threads, r.move.Threads
+	if !plan.Engaged && !plan.SmallInstance {
+		return nil
 	}
 	// Small-instance mode sets only the flush shape: plan.Copier() is zero.
 	r.autoscale = plan.Copier()
+	if plan.Engaged {
+		r.copyThreads, r.maxChecksumThreads = plan.CopyReadStart, plan.MaxReadThreads
+	}
+	r.autoscale.IndependentReads = independentReads
 	r.flushConcurrency, r.flushBatchSize = plan.FlushConcurrency, plan.FlushBatchSize
 	return nil
 }
@@ -836,7 +1038,7 @@ func (r *Runner) fitReadThreadsToPools() error {
 	// changing the fixed pool budget inherited from --max-connections.
 	ceiling := r.move.Threads
 	if r.autoscale.Enabled {
-		ceiling = max(r.move.Threads, r.autoscale.MaxReadThreads)
+		ceiling = max(r.move.Threads, r.maxChecksumThreads)
 	}
 	// Preserve at least one reader, matching migration; advisory control-plane
 	// queries may queue when the requested budget cannot cover all headroom.
@@ -845,10 +1047,46 @@ func (r *Runner) fitReadThreadsToPools() error {
 		r.logger.Info("fitting read threads to the connection pool", "threads", start, "max_connections", r.move.MaxConnections, "reserved", reserve)
 	}
 	if r.autoscale.Enabled {
-		r.autoscale.MaxReadThreads = ceiling
+		r.maxChecksumThreads = ceiling
 	}
 	r.move.Threads = start
+
+	// A copy reader holds one connection, on its chunk's source pool: unlike a
+	// checksum worker it never reads a target.
+	copyCeiling := r.copyThreads
+	if r.autoscale.Enabled {
+		copyCeiling = max(r.copyThreads, r.autoscale.MaxReadThreads)
+	}
+	copyStart, copyCeiling := dbconn.ReadBoundsForPool(r.copyThreads, copyCeiling, r.move.MaxConnections, reserve, 1)
+	if copyStart != r.copyThreads {
+		r.logger.Info("fitting copy read threads to the connection pool", "threads", copyStart, "max_connections", r.move.MaxConnections, "reserved", reserve)
+	}
+	if r.autoscale.Enabled {
+		r.autoscale.MaxReadThreads = copyCeiling
+	}
+	r.copyThreads = copyStart
 	return nil
+}
+
+// copierConfig is the configuration both copier constructions use (a fresh
+// copy and a resume), so the copy's read bounds reach them the same way.
+// Extracted so that wiring can be asserted without running a copy.
+func (r *Runner) copierConfig() *copier.CopierConfig {
+	return &copier.CopierConfig{
+		Concurrency: r.copyThreads,
+		Logger:      r.logger,
+		Throttler:   r.throttler.Get(),
+		Autoscale:   r.autoscale,
+		MetricsSink: r.metricsSink,
+		Applier:     r.applier, // Use the shared applier
+	}
+}
+
+// checksumAutoscale is the checksum's scaling config. Its ceiling is the
+// checksum's own, not the copy's (autoscale.MaxReadThreads), because shards
+// sharing a server divide only the checksum's read bounds.
+func (r *Runner) checksumAutoscale() checksum.AutoscaleConfig {
+	return checksum.AutoscaleConfig{Enabled: r.autoscale.Enabled, MaxThreads: r.maxChecksumThreads}
 }
 
 // resumeDecision is decideResume's verdict on a target that failed the
@@ -915,7 +1153,7 @@ func (r *Runner) decideResume(ctx context.Context) (resumeDecision, error) {
 func (r *Runner) wipeTargets(ctx context.Context) error {
 	for i := range r.targets {
 		for _, t := range r.sourceTables {
-			if err := dbconn.Exec(ctx, r.targets[i].DB, "DROP TABLE IF EXISTS %n", t.TableName); err != nil {
+			if err := dbconn.ExecKillOnCancel(ctx, r.targets[i].DB, r.logger, "DROP TABLE IF EXISTS %n", t.TableName); err != nil {
 				return fmt.Errorf("drop target table %q on target %d: %w", t.TableName, i, err)
 			}
 		}
@@ -929,15 +1167,27 @@ func (r *Runner) wipeTargets(ctx context.Context) error {
 // cutover itself — must clear those first so the retire RENAME cannot collide
 // with a leftover. Safe because only a revert ever creates a _revert table.
 func (r *Runner) dropStaleRevertTables(ctx context.Context) error {
-	for i := range r.targets {
-		for _, t := range r.sourceTables {
-			revertName := check.RevertRetiredName(t.TableName)
-			if err := dbconn.Exec(ctx, r.targets[i].DB, "DROP TABLE IF EXISTS %n", revertName); err != nil {
-				return fmt.Errorf("drop stale revert table %q on target %d: %w", revertName, i, err)
-			}
-		}
+	if len(r.sourceTables) == 0 {
+		return nil
 	}
-	return nil
+	names := make([]string, 0, len(r.sourceTables))
+	for _, t := range r.sourceTables {
+		names = append(names, sqlescape.MustEscapeSQL("%n", check.RevertRetiredName(t.TableName)))
+	}
+	// One statement per target, and the targets at the same time: with many
+	// targets, one DROP per table per target adds up to a long wait before a
+	// reverse cutover can lock anything.
+	stmt := "DROP TABLE IF EXISTS " + strings.Join(names, ", ")
+	g, gctx := errgroup.WithContext(ctx)
+	for i := range r.targets {
+		g.Go(func() error {
+			if _, err := r.targets[i].DB.ExecContext(gctx, stmt); err != nil {
+				return fmt.Errorf("drop stale revert tables on target %d: %w", i, err)
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 // maybeResumeReverseWindow takes over the run when a prior attempt reached the
@@ -1147,14 +1397,7 @@ func (r *Runner) newCopy(ctx context.Context) error {
 
 	// Create a copier that reads from the multi chunker and uses the shared applier.
 	var err error
-	r.copier, err = copier.NewCopier(r.copyChunker, &copier.CopierConfig{
-		Concurrency: r.move.Threads,
-		Logger:      r.logger,
-		Throttler:   r.throttler.Get(),
-		Autoscale:   r.autoscale,
-		MetricsSink: r.metricsSink,
-		Applier:     r.applier, // Use the shared applier
-	})
+	r.copier, err = copier.NewCopier(r.copyChunker, r.copierConfig())
 	if err != nil {
 		return err
 	}
@@ -1282,6 +1525,13 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 	sourceDSNs := r.move.SourceDSNs
 	if len(sourceDSNs) == 0 {
 		sourceDSNs = []string{r.move.SourceDSN}
+	}
+	// A DSN's own requirePQTLS is enforced by the driver on its SQL
+	// connections, but the binlog clients (the forward feed reads the sources,
+	// the reverse feed the target) take their TLS config from r.dbConfig, so
+	// carry it there before any connection or client is built.
+	if slices.ContainsFunc(slices.Concat(sourceDSNs, []string{r.move.TargetDSN}), dbconn.DSNRequiresPQTLS) {
+		r.dbConfig.RequirePQTLS = true
 	}
 
 	// Open connections to all sources. The close is registered before the
@@ -1461,13 +1711,19 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 	}
 
 	r.startBackgroundRoutines(ctx)
-	if err := r.setWatermarkOptimizationAll(ctx, true); err != nil {
-		return err
+	defer r.stopStatisticsUpdates()
+	// A resume after the copy never turns the watermark optimization on: the
+	// copier does not run, so no key is above its position and every change
+	// must be applied.
+	if !r.copyComplete.Load() {
+		if err := r.setWatermarkOptimizationAll(ctx, true); err != nil {
+			return err
+		}
+		if err := r.runCopy(ctx); err != nil {
+			return err
+		}
 	}
-
-	if err := r.runCopy(ctx); err != nil {
-		return err
-	}
+	r.stopStatisticsUpdates()
 
 	// Disable both watermark optimizations so that all changes can be flushed.
 	// For non-memory-comparable PKs this also drains the buffered map and
@@ -1536,6 +1792,8 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 		if err != nil {
 			return err
 		}
+		cutover.SetLockTimeout(r.move.CutoverLockTimeout)
+		cutover.renameRetryWait = cmp.Or(r.tunables.renameRetryWait, defaultRenameRetryWait)
 		if r.cutoverResultFunc != nil || r.cutoverFunc != nil {
 			cutover.SetCutoverWithResult(r.runForwardCutoverCallback)
 		}
@@ -1627,14 +1885,21 @@ func (r *Runner) startBackgroundRoutines(ctx context.Context) {
 	// Start routines in table and replication packages to
 	// Continuously update the min/max and estimated rows
 	// and to flush the binary log position periodically.
-	// These will both be stopped when the copier finishes
-	// and checksum starts, although the PeriodicFlush
-	// will be restarted again after.
+	// The statistics updates are stopped when the copier
+	// finishes (see stopStatisticsUpdates).
+	statsCtx, statsCancel := context.WithCancel(ctx)
+	var stats sync.WaitGroup
 	for i := range r.sources {
 		for _, tbl := range r.sources[i].tables {
-			go tbl.AutoUpdateStatistics(ctx, tableStatUpdateInterval, r.logger)
+			stats.Go(func() {
+				tbl.AutoUpdateStatistics(statsCtx, cmp.Or(r.tunables.tableStatUpdateInterval, defaultTableStatUpdateInterval), r.logger)
+			})
 		}
 		r.sources[i].replClient.StartPeriodicFlush(ctx, change.DefaultFlushInterval)
+	}
+	r.stopStats = func() {
+		statsCancel()
+		stats.Wait()
 	}
 
 	// Start go routines for checkpointing and dumping status. The returned
@@ -1645,6 +1910,23 @@ func (r *Runner) startBackgroundRoutines(ctx context.Context) {
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	r.bgCancel = bgCancel
 	r.watchTaskWait = status.WatchTask(bgCtx, r, r.logger)
+}
+
+// stopStatisticsUpdates stops the source tables' statistics updates and waits
+// for them to exit. Idempotent. Run stops them once the copy completes, as
+// migration does when its checksum starts. The optimistic chunker refreshes
+// stale statistics itself when it reaches the end of a table; the composite
+// chunker does not, so its progress after the copy is against the estimate
+// the copy ended with. The forward cutover renames the source tables away,
+// and in reverse-window mode Run does not return until the window closes, so
+// updates left running would fail against the renamed tables for the whole
+// window. Run also defers a call, so that on an early return no update is
+// still running when it closes the source pools.
+func (r *Runner) stopStatisticsUpdates() {
+	if r.stopStats != nil {
+		r.stopStats()
+		r.stopStats = nil
+	}
 }
 
 // stopWatchTask stops the background status/checkpoint dumper and waits for it
@@ -1680,9 +1962,9 @@ func (r *Runner) assertNoRevertMarker(ctx context.Context, phase string) error {
 
 // fatalError is the callback provided to the replication client.
 // It is called when a DDL change is detected on a subscribed table
-// (change.FatalReasonSchemaChange), when a fatal stream error occurs
-// (change.FatalReasonStreamError), or when the periodic flush fails to apply
-// changes (change.FatalReasonFlushError). The replication client may perform
+// (contract.FatalReasonSchemaChange), when a fatal stream error occurs
+// (contract.FatalReasonStreamError), or when the periodic flush fails to apply
+// changes (contract.FatalReasonFlushError). The replication client may perform
 // its own logging either before or after invoking this callback, and DDL
 // logging may be skipped entirely if this callback returns false.
 //
@@ -1695,7 +1977,7 @@ func (r *Runner) assertNoRevertMarker(ctx context.Context, phase string) error {
 // The policy (cutover guard, checkpoint invalidation, abort cause) is shared
 // with migration: see runtime.FatalGate.Trip. fatalError is safe to call
 // concurrently — every source's repl client is wired to this same callback.
-func (r *Runner) fatalError(reason change.FatalReason) bool {
+func (r *Runner) fatalError(reason contract.FatalReason) bool {
 	return r.fatal.Trip(reason, runtime.FatalTarget{
 		Noun:    "move",
 		Tracker: &r.status,
@@ -1708,7 +1990,7 @@ func (r *Runner) fatalError(reason change.FatalReason) bool {
 			}
 			return r.checkpointTbl().Drop(ctx)
 		},
-		Cancel: r.lifecycle.Cancel,
+		Lifecycle: &r.lifecycle,
 	})
 }
 
@@ -1757,8 +2039,13 @@ func (r *Runner) runChecks(ctx context.Context, scope check.Phase, exclude ...st
 }
 
 // restoreSecondaryIndexes restores any secondary indexes that were deferred during table creation.
-// This function is always called (regardless of DeferSecondaryIndexes flag) to handle
-// checkpoint resume scenarios. It uses statement.GetMissingSecondaryIndexes to compare source and target
+// This function is always called (on serving hosts too) to handle
+// checkpoint resume scenarios. A resume keeps whichever indexes the target
+// has and never drops any: a checkpoint has no checksum watermark during the
+// copy, while this function runs, after it finishes until the checksum
+// records one, and during the sentinel wait (which clears it), so a resume
+// cannot tell a copy in progress from indexes already restored.
+// It uses statement.GetMissingSecondaryIndexes to compare source and target
 // schemas and generate a single ALTER TABLE statement for all missing indexes per table.
 // Targets are processed in parallel, grouped by hostname to avoid overloading any single MySQL instance.
 func (r *Runner) restoreSecondaryIndexes(ctx context.Context) error {
@@ -1770,19 +2057,47 @@ func (r *Runner) restoreSecondaryIndexes(ctx context.Context) error {
 		"hostCount", len(hostGroups),
 		"targetCount", len(r.targets))
 
-	// Process each host group in parallel using errgroup
-	g, gctx := errgroup.WithContext(ctx)
-	for _, group := range hostGroups {
-		g.Go(func() error {
-			return r.restoreIndexesForTargets(gctx, group.Host.String(), group.Indices)
-		})
-	}
-
-	// Wait for all host groups to complete
-	if err := g.Wait(); err != nil {
+	if err := host.Each(ctx, hostGroups, func(ctx context.Context, group host.Group) error {
+		return r.restoreIndexesForTargets(ctx, group.Host.String(), group.Indices)
+	}); err != nil {
 		return err
 	}
 	r.logger.Info("Completed restoring all secondary indexes")
+	return nil
+}
+
+// analyzeTargetTables runs ANALYZE TABLE on every moved table of every target.
+// The target servers are analyzed at the same time, and the targets that
+// share a server one after another, like restoreSecondaryIndexes: a move with
+// many shards issues one statement per table per shard, so running them all
+// in one sequence made this phase scale with the shard count rather than with
+// the shards on one server.
+func (r *Runner) analyzeTargetTables(ctx context.Context) error {
+	hosts := r.targetHosts()
+	r.logger.Info("Running ANALYZE TABLE",
+		"tables", len(r.sourceTables),
+		"targets", len(r.targets),
+		"hosts", len(hosts),
+	)
+	started := time.Now()
+	if err := host.Each(ctx, hosts, func(ctx context.Context, group host.Group) error {
+		for _, i := range group.Indices {
+			for _, tbl := range r.sourceTables {
+				// Unqualified on the target's DB: the source schema does not
+				// exist on a cross-cluster target (and breaks through a
+				// vtgate). See dbconn.AnalyzeTable.
+				// The servers run at once, so the target goes in the retry and
+				// non-OK warnings too, not only in the final error.
+				if err := dbconn.AnalyzeTable(ctx, r.targets[i].DB, r.logger.With("target", i), "", tbl.TableName); err != nil {
+					return fmt.Errorf("failed to analyze table %s on target %d: %w", tbl.TableName, i, err)
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	r.logger.Info("Completed ANALYZE TABLE on every target", "duration", time.Since(started))
 	return nil
 }
 
@@ -1861,7 +2176,7 @@ func (r *Runner) restoreIndexesForTargets(ctx context.Context, host string, targ
 // before cutover.
 func (r *Runner) postCopyPhase(ctx context.Context) error {
 	// Flush all pending events, but leave the periodic flush running until
-	// just before the checksum. With --defer-secondary-indexes,
+	// just before the checksum. On new hosts,
 	// restoreSecondaryIndexes issues one giant ALTER per table that can run
 	// for hours, and both it and ANALYZE TABLE permit concurrent DML on the
 	// target: adding a regular secondary index is online (INPLACE) DDL in
@@ -1879,7 +2194,7 @@ func (r *Runner) postCopyPhase(ctx context.Context) error {
 	}
 
 	// Restore secondary indexes if they were deferred during table creation.
-	// This is always called (not conditional on DeferSecondaryIndexes) to handle
+	// This is always called (not only on new hosts) to handle
 	// checkpoint resume scenarios where indexes may have been deferred in a previous run.
 	if err := r.status.DoContext(ctx, status.RestoreSecondaryIndexes, func() error {
 		return r.restoreSecondaryIndexes(ctx)
@@ -1892,18 +2207,7 @@ func (r *Runner) postCopyPhase(ctx context.Context) error {
 	// is at elevated risk because the batch loading can cause statistics
 	// to be out of date.
 	if err := r.status.DoContext(ctx, status.AnalyzeTable, func() error {
-		r.logger.Info("Running ANALYZE TABLE")
-		for _, target := range r.targets {
-			for _, tbl := range r.sourceTables {
-				// Unqualified on target.DB: the old code qualified with the source
-				// schema, which doesn't exist on a cross-cluster target (and breaks
-				// through a vtgate). See dbconn.AnalyzeTable.
-				if err := dbconn.AnalyzeTable(ctx, target.DB, r.logger, "", tbl.TableName); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return r.analyzeTargetTables(ctx)
 	}); err != nil {
 		return err
 	}
@@ -1913,11 +2217,12 @@ func (r *Runner) postCopyPhase(ctx context.Context) error {
 	// when it finishes), so ours must not be running alongside it.
 	r.stopPeriodicFlushAll()
 
-	// On resume from checkpoint, r.checksumWatermark carries verification
+	// On resume from checkpoint, the checksum watermark carries verification
 	// evidence from a previous run, and the factory opens the chunker there.
 	// The chunker is not closed here: the sentinel wait reuses r.checker (and
 	// so this chunker) for continuous verification. Close owns it.
-	if r.checksumWatermark == "" {
+	checksumWatermark := r.checksumResumeWatermark()
+	if checksumWatermark == "" {
 		if err := r.checksumChunker.Open(); err != nil {
 			return err
 		}
@@ -1936,13 +2241,13 @@ func (r *Runner) postCopyPhase(ctx context.Context) error {
 	// initial checksum) and reports in RunContinuous (the sentinel wait).
 	r.checker, err = checksum.NewChecker(sourceDBs, r.checksumChunker, feeds, &checksum.CheckerConfig{
 		Lockless:    true,
-		Watermark:   r.checksumWatermark,
+		Watermark:   checksumWatermark,
 		Concurrency: r.move.Threads,
 		DBConfig:    r.dbConfig,
 		Logger:      r.logger,
 		Applier:     r.applier,
 		Throttler:   r.throttler.Get(),
-		Autoscale:   checksum.AutoscaleConfig{Enabled: r.autoscale.Enabled, MaxThreads: r.autoscale.MaxReadThreads},
+		Autoscale:   r.checksumAutoscale(),
 		MetricsSink: r.metricsSink,
 	})
 	if err != nil {
@@ -2034,6 +2339,30 @@ func (r *Runner) copyTables() []status.TableProgress {
 	copyChunker := r.copyChunker
 	r.chunkerMu.RUnlock()
 	return status.TablesFromChunker(copyChunker)
+}
+
+// checksumResumeWatermark is the checksum watermark the initial checksum
+// opens at: the checkpoint's, or "" for a full pass.
+//
+// With several sources it is always "". Their feeds resume from positions
+// checkpointed independently, so replaying one source's changes can remove a
+// row another source already finished writing: a REPLACE that claims a
+// secondary UNIQUE value the other source's row holds on the target deletes
+// that row, and the other feed has no later event that restores it. The row
+// may sit below the checksum watermark, where only a full pass finds and
+// repairs it. With one source every such conflict is resolved by a later
+// event of the same feed, which the replay also applies.
+//
+// r.checksumWatermark itself is kept: it is what proves the copy finished,
+// and DumpCheckpoint writes it back until the checksum phase starts.
+func (r *Runner) checksumResumeWatermark() string {
+	if len(r.sources) > 1 && r.checksumWatermark != "" {
+		r.logger.Info("multi-source resume: running a full checksum pass instead of resuming at the checksum watermark",
+			"reason", "replaying independently checkpointed feeds can remove a row of another source below the watermark",
+			"sources", len(r.sources))
+		return ""
+	}
+	return r.checksumWatermark
 }
 
 // snapshot captures what Status and Progress report on, for the given state.
@@ -2139,13 +2468,23 @@ func (r *Runner) DumpCheckpoint(ctx context.Context) error {
 	// background checker starts, including the gap between invalidating the
 	// watermark and RunContinuous marking the checker continuous, so a restart
 	// during the sentinel wait rechecks the whole range.
+	//
+	// A resume that skipped the copy writes back the checksum watermark it
+	// resumed from until its checksum phase starts. That watermark is still
+	// evidence: the chunks below it were verified, the optimization stays off,
+	// and the position written with it is the feeds' current one, so every
+	// change since is replayed. Without it, stopping again during the index
+	// restore or ANALYZE TABLE would fall back to the delete and recopy.
 	var checksumWatermark string
-	if state := r.status.Get(); state >= status.Checksum && state < status.WaitingOnSentinelTable && r.checker != nil {
+	switch state := r.status.Get(); {
+	case state >= status.Checksum && state < status.WaitingOnSentinelTable && r.checker != nil:
 		wm, wmErr := r.checker.ResumeWatermark()
 		if wmErr != nil {
 			return status.ErrWatermarkNotReady
 		}
 		checksumWatermark = wm
+	case state < status.Checksum && r.copyComplete.Load():
+		checksumWatermark = r.checksumWatermark
 	}
 	// Debug, not Info: the status block's ckpt row reports it instead —
 	// see pkg/migration's DumpCheckpoint (#329).
@@ -2265,6 +2604,15 @@ func (r *Runner) flushAllReplClients(ctx context.Context) error {
 // Deleting already-copied rows inside the watermark chunk is safe — the
 // copier re-copies that range from the current source snapshot before the
 // checksum and cutover, and binlog replay converges concurrent changes.
+//
+// For a table with a watermark, the range is usually about as many rows as
+// the copy wrote since the last checkpoint. A table that was not ready when
+// the checkpoint was written is emptied on every target, and with several
+// sources a DELETE can also remove other sources' rows (see below). The
+// resume waits for all of it with no status reports and no change feed
+// running. Like restoreSecondaryIndexes, the
+// target servers are deleted from at the same time, and the targets that
+// share a server one after another.
 func (r *Runner) deleteRecopyRange(ctx context.Context, copierWatermark string) error {
 	// The checkpoint watermark format depends on how many chunkers the copy
 	// chunker wraps: a single (source, table) pair stores that chunker's own
@@ -2280,6 +2628,12 @@ func (r *Runner) deleteRecopyRange(ctx context.Context, copierWatermark string) 
 	if err != nil {
 		return fmt.Errorf("failed to parse copier watermark: %w", err)
 	}
+	type recopyDelete struct {
+		table     *table.TableInfo
+		watermark string
+		stmt      string
+	}
+	deletes := make([]recopyDelete, 0, len(allTables))
 	for _, src := range allTables {
 		// A table without a watermark entry was not ready when the
 		// checkpoint was written. On resume the chunker restarts it from
@@ -2300,29 +2654,50 @@ func (r *Runner) deleteRecopyRange(ctx context.Context, copierWatermark string) 
 		// own watermark. Those rows are NOT recopied (each source's chunker
 		// resumes from its own watermark), so this is only safe because the
 		// initial checksum (which repairs) then runs a FULL pass that
-		// detects and repairs the missing rows before cutover — enforced by
-		// resumeFromCheckpoint discarding any persisted checksum watermark
-		// when there is more than one source. Deleting too little would
-		// leave phantom rows, which is the race this function exists to
-		// prevent.
-		for i, target := range r.targets {
-			deleteStmt := fmt.Sprintf("DELETE FROM %s WHERE %s",
-				src.QuotedTableName, recopyClause)
-			result, err := target.DB.ExecContext(ctx, deleteStmt)
-			if err != nil {
-				return fmt.Errorf("failed to delete the recopy range on target %d table %s: %w", i, src.TableName, err)
-			}
-			rowsDeleted, _ := result.RowsAffected()
-			if rowsDeleted > 0 {
-				r.logger.Info("deleted rows at/above the copier resume position from target",
-					"target", i,
-					"table", src.TableName,
-					"rowsDeleted", rowsDeleted,
-					"watermark", watermark,
-				)
+		// detects and repairs the missing rows before cutover. That pass is
+		// full because this function runs only when the checkpoint has no
+		// checksum watermark: one with a checksum watermark sets
+		// copyComplete, and resumeFromCheckpoint skips this delete. Deleting
+		// too little would leave phantom rows, which is the race this
+		// function exists to prevent.
+		deletes = append(deletes, recopyDelete{
+			table:     src,
+			watermark: watermark,
+			stmt:      fmt.Sprintf("DELETE FROM %s WHERE %s", src.QuotedTableName, recopyClause),
+		})
+	}
+
+	hosts := r.targetHosts()
+	r.logger.Info("deleting rows at/above the copier resume position from every target",
+		"tables", len(deletes),
+		"targets", len(r.targets),
+		"hosts", len(hosts),
+	)
+	started := time.Now()
+	if err := host.Each(ctx, hosts, func(ctx context.Context, group host.Group) error {
+		for _, i := range group.Indices {
+			for _, d := range deletes {
+				result, err := r.targets[i].DB.ExecContext(ctx, d.stmt)
+				if err != nil {
+					return fmt.Errorf("failed to delete the recopy range on target %d table %s: %w", i, d.table.TableName, err)
+				}
+				rowsDeleted, _ := result.RowsAffected()
+				if rowsDeleted > 0 {
+					r.logger.Info("deleted rows at/above the copier resume position from target",
+						"target", i,
+						"table", d.table.TableName,
+						"rowsDeleted", rowsDeleted,
+						"watermark", d.watermark,
+					)
+				}
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
+	r.logger.Info("deleted rows at/above the copier resume position from every target",
+		"duration", time.Since(started))
 	return nil
 }
 

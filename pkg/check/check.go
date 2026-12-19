@@ -37,11 +37,13 @@ const (
 	Move
 	// Sync is a continuous sync of a schema (pkg/datasync).
 	Sync
+	// Archive moves the rows a query matches out of a table (pkg/archive).
+	Archive
 )
 
 // Phase is when in a run a check runs. A check registers for every phase it
 // runs in.
-type Phase uint8
+type Phase uint16
 
 const (
 	PhasePreRun    Phase = 1 << 0
@@ -88,7 +90,8 @@ const (
 	// connection (existing foreign keys, triggers, privileges, ...) are not in
 	// this phase either: they run at preflight, and the foreign key and
 	// trigger checks run again before and during the cutover, to catch one
-	// created while the migration runs.
+	// created while the migration runs. A caller with a connection learns the
+	// foreign key and trigger refusals ahead of an apply through PhaseTable.
 	//
 	// A caller that reports these refusals somewhere other than its own logs
 	// judges the text by reading the checks that produce it, and a check added
@@ -113,6 +116,30 @@ const (
 	// on every source, after the final flush and before the traffic switch
 	// and the source rename. A refusal leaves the source live.
 	PhaseCutoverLocked Phase = 1 << 7
+	// PhaseTable marks checks a caller can run ahead of an apply, against the
+	// server, to learn that the copy process refuses the table as it stands:
+	// it is either end of a foreign key, or it has triggers. They are the
+	// connected counterpart of PhaseStatement, which decides from the
+	// statement alone. Callers run them via TableRefusal, which supplies one
+	// source connection and the table's schema and name; a check tagged with
+	// this phase must tolerate every other Resources field being unset.
+	//
+	// A failure here is certain only for the copy process. Spirit attempts
+	// MySQL's native DDL for a single-table change before its preflight
+	// checks, and an ALTER that MySQL completes that way, such as an instant
+	// ADD COLUMN, succeeds on a table these checks refuse. A caller may act on
+	// a failure by running the statement some other way, but must not report
+	// it as a promise that Spirit fails the statement.
+	PhaseTable Phase = 1 << 8
+	// PhasePrivileges marks checks of the privileges a statement needs beyond
+	// the ones the privileges check requires of every run, such as REFERENCES
+	// on the table a new foreign key references. MySQL checks a privilege
+	// however the statement runs, so a failure here is certain on every path,
+	// native DDL included. Callers run them via PrivilegeRefusal, which
+	// supplies one connection, its schema and the statement; a check tagged
+	// with this phase must tolerate every other Resources field being unset.
+	// The migration runner runs this phase before it runs any statement.
+	PhasePrivileges Phase = 1 << 9
 )
 
 // Endpoint is one MySQL server a run reads from or writes to, at one schema.
@@ -156,6 +183,7 @@ type Credentials struct {
 	Password           string
 	TLSMode            string
 	TLSCertificatePath string
+	RequirePQTLS       bool
 }
 
 // Resources is what a run gives its checks. Runtime is required; which of the
@@ -232,7 +260,7 @@ func RunChecks(ctx context.Context, r Resources, logger *slog.Logger, phase Phas
 		return errors.New("check: Resources.Runtime is not set")
 	}
 	if !r.Runtime.valid() {
-		return fmt.Errorf("check: Resources.Runtime %d is not exactly one of Migration, Move or Sync", r.Runtime)
+		return fmt.Errorf("check: Resources.Runtime %d is not exactly one of Migration, Move, Sync or Archive", r.Runtime)
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -307,10 +335,10 @@ func (e Endpoint) schema() string {
 	return e.Config.DBName
 }
 
-// sourceError attributes err to source i. A migration has a single source, so
+// sourceError attributes err to source i. A migration or an archive has a single source, so
 // its errors are returned unchanged; a move names the source.
 func (r Resources) sourceError(i int, err error) error {
-	if r.Runtime == Migration {
+	if r.Runtime == Migration || r.Runtime == Archive {
 		return err
 	}
 	return fmt.Errorf("source %d: %w", i, err)
@@ -323,7 +351,7 @@ func (r Resources) tableError(table string, err error) error {
 
 // valid reports whether rt is exactly one of the runtimes.
 func (rt Runtime) valid() bool {
-	return rt == Migration || rt == Move || rt == Sync
+	return rt == Migration || rt == Move || rt == Sync || rt == Archive
 }
 
 // noun names the runtime's operation in an error message ("run a migration").
@@ -335,6 +363,8 @@ func (rt Runtime) noun() string {
 		return "move"
 	case Sync:
 		return "sync"
+	case Archive:
+		return "archive"
 	}
 	return "spirit operation"
 }
@@ -348,6 +378,8 @@ func (rt Runtime) participle() string {
 		return "moved"
 	case Sync:
 		return "synced"
+	case Archive:
+		return "archived"
 	}
 	return "processed"
 }

@@ -26,15 +26,116 @@ func RemoveSecondaryIndexesForComparison(createStmt string) (string, error) {
 	return removeSecondaryIndexes(createStmt, false)
 }
 
+// DropDeferrableSecondaryIndexes returns the ALTER TABLE that drops from
+// tableName the indexes RemoveSecondaryIndexes would leave out of createStmt,
+// or "" if there are none. It defers the indexes of a table that already
+// exists, such as one pre-created by a declarative schema workflow, the same
+// way RemoveSecondaryIndexes defers them for a table about to be created.
+// createStmt should come from SHOW CREATE TABLE, which names every index.
+func DropDeferrableSecondaryIndexes(createStmt, tableName string) (string, error) {
+	ct, err := ParseCreateTable(createStmt)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse CREATE TABLE: %w", err)
+	}
+	var clauses []string
+	for _, constraint := range deferrableIndexes(ct, true) {
+		if constraint.Name == "" {
+			return "", fmt.Errorf("cannot drop an unnamed index from %s", tableName)
+		}
+		clauses = append(clauses, "DROP INDEX "+sqlescape.EscapeIdentifier(constraint.Name))
+	}
+	if len(clauses) == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("ALTER TABLE %s %s", sqlescape.EscapeIdentifier(tableName), strings.Join(clauses, ", ")), nil
+}
+
+// RemoveDeferredIndexes returns sourceCreate without the deferrable secondary
+// indexes that targetCreate lacks: the source as a target whose indexes were
+// deferred should look, however many of them it has gained back. An index
+// counts as deferrable without regard to AUTO_INCREMENT support (as in
+// RemoveSecondaryIndexesForComparison): a sharded target may not carry the
+// source's AUTO_INCREMENT, and so may have dropped the index that supports
+// it, while MySQL refuses a table whose AUTO_INCREMENT column leads no index.
+// PRIMARY, UNIQUE, FULLTEXT and SPATIAL indexes are never removed, and an index
+// the target has under a source index's name is compared as it is. Only the
+// target's indexes count toward that name match, not its CHECK or FOREIGN KEY
+// constraints.
+func RemoveDeferredIndexes(sourceCreate, targetCreate string) (string, error) {
+	target, err := ParseCreateTable(targetCreate)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse target CREATE TABLE: %w", err)
+	}
+	present := make(map[string]bool)
+	for _, constraint := range target.Raw.Constraints {
+		if isIndex(constraint) {
+			present[strings.ToLower(constraint.Name)] = true
+		}
+	}
+	source, err := ParseCreateTable(sourceCreate)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse source CREATE TABLE: %w", err)
+	}
+	missing := make(map[*ast.Constraint]bool)
+	for _, constraint := range deferrableIndexes(source, false) {
+		if constraint.Name != "" && !present[strings.ToLower(constraint.Name)] {
+			missing[constraint] = true
+		}
+	}
+	if len(missing) == 0 {
+		return sourceCreate, nil
+	}
+	kept := make([]*ast.Constraint, 0, len(source.Raw.Constraints))
+	for _, constraint := range source.Raw.Constraints {
+		if !missing[constraint] {
+			kept = append(kept, constraint)
+		}
+	}
+	source.Raw.Constraints = kept
+	var sb strings.Builder
+	if err := source.Raw.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)); err != nil {
+		return "", fmt.Errorf("failed to restore CREATE TABLE: %w", err)
+	}
+	return sb.String(), nil
+}
+
 func removeSecondaryIndexes(createStmt string, preserveAutoIncrement bool) (string, error) {
 	ct, err := ParseCreateTable(createStmt)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse CREATE TABLE: %w", err)
 	}
+	deferred := make(map[*ast.Constraint]bool)
+	for _, constraint := range deferrableIndexes(ct, preserveAutoIncrement) {
+		deferred[constraint] = true
+	}
+	filteredConstraints := make([]*ast.Constraint, 0)
+	for _, constraint := range ct.Raw.Constraints {
+		if !deferred[constraint] {
+			filteredConstraints = append(filteredConstraints, constraint)
+		}
+	}
 
+	// Update the AST with filtered constraints
+	ct.Raw.Constraints = filteredConstraints
+
+	// Restore the modified AST back to SQL
+	var sb strings.Builder
+	rCtx := format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)
+	if err := ct.Raw.Restore(rCtx); err != nil {
+		return "", fmt.Errorf("failed to restore CREATE TABLE: %w", err)
+	}
+
+	return sb.String(), nil
+}
+
+// deferrableIndexes returns ct's regular (non-UNIQUE, non-FULLTEXT,
+// non-SPATIAL) indexes in declaration order, less the one kept to support an
+// AUTO_INCREMENT column when preserveAutoIncrement is set, and less every one
+// that can support a foreign key.
+func deferrableIndexes(ct *CreateTable, preserveAutoIncrement bool) []*ast.Constraint {
 	// InnoDB requires AUTO_INCREMENT to lead an index. Retained primary
 	// and unique keys can satisfy it; otherwise keep one supporting regular
-	// index. ParseCreateTable normalizes inline PRIMARY KEY and UNIQUE clauses.
+	// index. ParseCreateTable canonicalizes inline PRIMARY KEY and UNIQUE clauses.
 	needsIndex := make(map[string]bool)
 	for _, column := range ct.GetColumns() {
 		if preserveAutoIncrement && column.AutoInc {
@@ -61,29 +162,46 @@ func removeSecondaryIndexes(createStmt string, preserveAutoIncrement bool) (stri
 			support[name] = constraint
 		}
 	}
-	filteredConstraints := make([]*ast.Constraint, 0)
+	var deferrable []*ast.Constraint
 	for _, constraint := range ct.Raw.Constraints {
-		switch constraint.Tp { //nolint:exhaustive
-		case ast.ConstraintKey, ast.ConstraintIndex:
-			if len(constraint.Keys) > 0 && constraint.Keys[0].Column != nil && support[strings.ToLower(constraint.Keys[0].Column.Name.O)] == constraint {
-				filteredConstraints = append(filteredConstraints, constraint)
+		if constraint.Tp != ast.ConstraintKey && constraint.Tp != ast.ConstraintIndex {
+			continue
+		}
+		if len(constraint.Keys) > 0 && constraint.Keys[0].Column != nil && support[strings.ToLower(constraint.Keys[0].Column.Name.O)] == constraint {
+			continue
+		}
+		if supportsForeignKey(ct, constraint) {
+			continue
+		}
+		deferrable = append(deferrable, constraint)
+	}
+	return deferrable
+}
+
+// supportsForeignKey reports whether index could be the index one of ct's
+// foreign keys uses: its leading key parts are that foreign key's columns, in
+// order. InnoDB requires such an index and refuses to drop the last one
+// (error 1553), so none of them is deferred. Keeping every candidate, not only
+// the one MySQL would pick, is the conservative choice: it never leaves a
+// foreign key without an index.
+func supportsForeignKey(ct *CreateTable, index *ast.Constraint) bool {
+	for _, fk := range ct.Raw.Constraints {
+		if fk.Tp != ast.ConstraintForeignKey || len(fk.Keys) == 0 || len(index.Keys) < len(fk.Keys) {
+			continue
+		}
+		matches := true
+		for i, key := range fk.Keys {
+			part := index.Keys[i]
+			if key.Column == nil || part.Column == nil || !strings.EqualFold(key.Column.Name.O, part.Column.Name.O) {
+				matches = false
+				break
 			}
-		default:
-			filteredConstraints = append(filteredConstraints, constraint)
+		}
+		if matches {
+			return true
 		}
 	}
-
-	// Update the AST with filtered constraints
-	ct.Raw.Constraints = filteredConstraints
-
-	// Restore the modified AST back to SQL
-	var sb strings.Builder
-	rCtx := format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)
-	if err := ct.Raw.Restore(rCtx); err != nil {
-		return "", fmt.Errorf("failed to restore CREATE TABLE: %w", err)
-	}
-
-	return sb.String(), nil
+	return false
 }
 
 // GetMissingSecondaryIndexes compares two CREATE TABLE statements (source and target)
@@ -107,7 +225,7 @@ func GetMissingSecondaryIndexes(sourceCreateTable, targetCreateTable, tableName 
 	targetDefinitions := make(map[string]bool)
 	for _, constraint := range targetCT.Raw.Constraints {
 		// Skip PRIMARY KEY, but include all other index types
-		if constraint.Tp == ast.ConstraintPrimaryKey {
+		if constraint.Tp == ast.ConstraintPrimaryKey || !isIndex(constraint) {
 			continue
 		}
 		if constraint.Name != "" {
@@ -129,13 +247,7 @@ func GetMissingSecondaryIndexes(sourceCreateTable, targetCreateTable, tableName 
 			continue
 		}
 		// Include: UNIQUE, FULLTEXT, SPATIAL, and regular INDEX
-		if constraint.Tp != ast.ConstraintKey &&
-			constraint.Tp != ast.ConstraintIndex &&
-			constraint.Tp != ast.ConstraintUniq &&
-			constraint.Tp != ast.ConstraintUniqKey &&
-			constraint.Tp != ast.ConstraintUniqIndex &&
-			constraint.Tp != ast.ConstraintFulltext &&
-			constraint.Tp != ast.ConstraintSpatial {
+		if !isIndex(constraint) {
 			continue
 		}
 
@@ -251,6 +363,21 @@ func GetMissingSecondaryIndexes(sourceCreateTable, targetCreateTable, tableName 
 
 // unnamedIndexDefinition compares unnamed indexes by their full definition,
 // including key order, expressions, prefix lengths, and options.
+// isIndex reports whether constraint is an index. A CHECK or FOREIGN KEY
+// constraint is not, and its name is in a separate namespace from index
+// names: a table may have KEY positive (amount) and CONSTRAINT positive
+// CHECK (amount >= 0), so a constraint's name must never stand in for an
+// index's.
+func isIndex(constraint *ast.Constraint) bool {
+	switch constraint.Tp { //nolint:exhaustive
+	case ast.ConstraintPrimaryKey, ast.ConstraintKey, ast.ConstraintIndex,
+		ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex,
+		ast.ConstraintFulltext, ast.ConstraintSpatial:
+		return true
+	}
+	return false
+}
+
 func unnamedIndexDefinition(constraint *ast.Constraint) (string, error) {
 	bare := *constraint
 	bare.Name = ""
@@ -260,8 +387,11 @@ func unnamedIndexDefinition(constraint *ast.Constraint) (string, error) {
 	case ast.ConstraintUniq, ast.ConstraintUniqKey:
 		bare.Tp = ast.ConstraintUniqIndex
 	}
+	// This text is only a comparison key, never emitted, so it is restored with
+	// the canonicalization flags: an explicit utf8mb4 cast in a key part and a
+	// bare cast are one expression to MySQL.
 	var sb strings.Builder
-	if err := bare.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)); err != nil {
+	if err := bare.Restore(format.NewRestoreCtx(canonicalRestoreFlags(format.DefaultRestoreFlags), &sb)); err != nil {
 		return "", fmt.Errorf("failed to restore index definition: %w", err)
 	}
 	return sb.String(), nil

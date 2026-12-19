@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 )
 
@@ -50,8 +51,8 @@ type compositeWatermark struct {
 }
 
 var (
-	_ MappedChunker    = &chunkerComposite{}
-	_ BufferedKeyNoter = &chunkerComposite{}
+	_ MappedChunker             = &chunkerComposite{}
+	_ contract.BufferedKeyNoter = &chunkerComposite{}
 )
 
 func (t *chunkerComposite) additionalConditionsSQL(whereSent bool) string {
@@ -435,6 +436,20 @@ func (t *chunkerComposite) IsRead() bool {
 	return t.finalChunkSent
 }
 
+// MarkRead satisfies Chunker. See the interface docs.
+func (t *chunkerComposite) MarkRead() error {
+	t.Lock()
+	defer t.Unlock()
+	if !t.isOpen {
+		return ErrChunkerNotOpen
+	}
+	if t.inflightChunks > 0 {
+		return fmt.Errorf("cannot mark %s read: %d chunks are in flight", t.Ti.QuotedTableName, t.inflightChunks)
+	}
+	t.finalChunkSent = true
+	return nil
+}
+
 // Progress returns the current progress of the chunker
 // It is up the implementation to determine how it
 // wants to do that. For the composite chunker we use
@@ -610,7 +625,7 @@ func (t *chunkerComposite) KeyBelowLowWatermark(key0 any) bool {
 	return below
 }
 
-// KeyNotYetDispatched satisfies MappedChunker. See the interface docs.
+// KeyNotYetDispatched satisfies contract.KeyWatermarks. See the interface docs.
 func (t *chunkerComposite) KeyNotYetDispatched(key0 any) bool {
 	t.Lock()
 	defer t.Unlock()
@@ -635,7 +650,7 @@ func (t *chunkerComposite) KeyNotYetDispatched(key0 any) bool {
 	return above
 }
 
-// NoteBufferedKey satisfies BufferedKeyNoter. See the interface docs.
+// NoteBufferedKey satisfies contract.BufferedKeyNoter. See the interface docs.
 func (t *chunkerComposite) NoteBufferedKey(key0 any) {
 	t.Lock()
 	defer t.Unlock()

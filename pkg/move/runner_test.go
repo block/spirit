@@ -16,9 +16,8 @@ import (
 
 	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/applier"
-	"github.com/block/spirit/pkg/autoscale"
-	"github.com/block/spirit/pkg/change"
 	"github.com/block/spirit/pkg/checkpoint"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/flags"
 	"github.com/block/spirit/pkg/metrics"
@@ -46,11 +45,16 @@ func TestMoveTargetChunkSizeDefault(t *testing.T) {
 // writes, exercising both deferred and non-deferred secondary indexes and
 // reproducing the "not all changes flushed" error seen during cutover.
 func TestMoveWithConcurrentWrites(t *testing.T) {
-	testMoveWithConcurrentWrites(t, false)
-	testMoveWithConcurrentWrites(t, true)
+	t.Parallel()
+	for _, newHosts := range []bool{false, true} {
+		t.Run(fmt.Sprintf("newHosts=%t", newHosts), func(t *testing.T) {
+			t.Parallel()
+			testMoveWithConcurrentWrites(t, newHosts)
+		})
+	}
 }
 
-func testMoveWithConcurrentWrites(t *testing.T, deferSecondaryIndexes bool) {
+func testMoveWithConcurrentWrites(t *testing.T, newHosts bool) {
 	// Unique (per-process) database names: the move treats any DDL in its
 	// source schema as a schema change and cancels itself, so a fixed name
 	// lets a concurrent `go test` against the same server kill this run by
@@ -62,7 +66,7 @@ func testMoveWithConcurrentWrites(t *testing.T, deferSecondaryIndexes bool) {
 	targetDSN := testutils.DSNForDatabase(targetName)
 
 	// Setup source database with a table similar to the load test
-	t.Logf("Creating source table for deferSecondaryIndexes=%v", deferSecondaryIndexes)
+	t.Logf("Creating source table for newHosts=%v", newHosts)
 	testutils.RunSQLInDatabase(t, sourceName, `CREATE TABLE xfers (
 		id INT NOT NULL PRIMARY KEY AUTO_INCREMENT,
 		x_token VARCHAR(36) NOT NULL,
@@ -111,10 +115,10 @@ func testMoveWithConcurrentWrites(t *testing.T, deferSecondaryIndexes bool) {
 
 	// Run the move operation
 	move := &Move{
-		SourceDSN:             sourceDSN,
-		TargetDSN:             targetDSN,
-		Common:                flags.Common{Threads: 2, WriteThreads: 2},
-		DeferSecondaryIndexes: deferSecondaryIndexes,
+		SourceDSN:     sourceDSN,
+		TargetDSN:     targetDSN,
+		Common:        flags.Common{Threads: 2, WriteThreads: 2},
+		userDataBytes: fixedServerData(newHosts),
 	}
 
 	// Run move - this should succeed even with concurrent writes
@@ -210,18 +214,24 @@ func doOneWriteLoop(ctx context.Context, db *sql.DB) error {
 	return trx.Commit()
 }
 
-// TestMoveWithNewTableCreation verifies that creating a new table in the source database
-// during a move operation causes the move to be cancelled immediately via table notification.
+// TestMoveWithNewTableCreation verifies that creating a new table in the source
+// database during a move cancels the move through the change feed's DDL
+// notification.
+//
+// The CREATE TABLE is issued only once the move is parked at the sentinel
+// (DeferCutOver), so the change feed is already streaming and must read it.
+// Issued earlier, it can land before the feed's start position and never be
+// seen; the move then ends on the sentinel wait limit, which the assertions
+// below reject.
 func TestMoveWithNewTableCreation(t *testing.T) {
+	t.Parallel()
+
 	sourceDSN := testutils.DSNForDatabase("source_newtable")
 	targetDSN := testutils.DSNForDatabase("dest_newtable")
 
-	// Clean up both databases to ensure a fresh start
 	testutils.RunSQL(t, `DROP DATABASE IF EXISTS source_newtable`)
 	testutils.RunSQL(t, `DROP DATABASE IF EXISTS dest_newtable`)
 
-	// Setup source database with a table
-	t.Logf("Creating source database")
 	testutils.RunSQL(t, `CREATE DATABASE source_newtable`)
 	testutils.RunSQL(t, `CREATE TABLE source_newtable.xfers (
 		id INT NOT NULL PRIMARY KEY AUTO_INCREMENT,
@@ -245,75 +255,75 @@ func TestMoveWithNewTableCreation(t *testing.T) {
 		KEY idx_s_token (s_token),
 		KEY idx_r_token (r_token)
 	)`)
-
-	// Insert more initial data to slow down the move operation
-	// This gives us more time for the table creation to happen during the move
 	testutils.RunSQL(t, `INSERT INTO source_newtable.xfers (x_token, cents, currency, s_token, r_token, version, created_at, updated_at)
-		VALUES ('initial-1', 100, 'USD', 'sender-1', 'receiver-1', 1, NOW(), NOW())`)
+		VALUES (UUID(), 100, 'USD', UUID(), UUID(), 1, NOW(), NOW())`)
+	for range 5 {
+		testutils.RunSQL(t, `INSERT INTO source_newtable.xfers (x_token, cents, currency, s_token, r_token, version, created_at, updated_at)
+			SELECT UUID(), cents, currency, UUID(), UUID(), version, NOW(), NOW() FROM source_newtable.xfers`)
+	}
 
-	// Add many more rows to make the copy phase take longer
-	// Use a cross join to quickly generate many rows
-	//nolint: dupword
-	testutils.RunSQL(t, `INSERT INTO source_newtable.xfers (x_token, cents, currency, s_token, r_token, version, created_at, updated_at)
-		SELECT UUID(), 100, 'USD', UUID(), UUID(), 1, NOW(), NOW()
-		FROM source_newtable.xfers a
-		CROSS JOIN source_newtable.xfers b
-		LIMIT 10000`)
-
-	// Setup target database
 	testutils.RunSQL(t, `CREATE DATABASE dest_newtable`)
 
-	// Open connection to source for concurrent writes
+	// Keep DML flowing on the source, so the DDL arrives in a stream of row
+	// events rather than an idle one.
 	sourceDB, err := sql.Open("block-mysql", sourceDSN)
 	require.NoError(t, err)
 	defer utils.CloseAndLog(sourceDB)
-
-	// Start concurrent write load
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
+	writeCtx, stopWrites := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
-	var writeCount atomic.Int64
-	var errorCount atomic.Int64
-	numThreads := 2
-
-	// Start write threads
-	for range numThreads {
+	defer func() {
+		stopWrites()
+		wg.Wait()
+	}()
+	var writeCount, errorCount atomic.Int64
+	for range 2 {
 		wg.Go(func() {
-			concurrentWriteThread(ctx, sourceDB, &writeCount, &errorCount)
+			concurrentWriteThread(writeCtx, sourceDB, &writeCount, &errorCount)
 		})
 	}
 
-	// Give the writers a moment to start
-	// it has a sentinel so it will never complete accidentally
-	time.Sleep(100 * time.Millisecond)
-	move := Move{
+	runner, err := NewRunner(&Move{
 		SourceDSN: sourceDSN,
 		TargetDSN: targetDSN,
 		Common:    flags.Common{Threads: 2, WriteThreads: 2},
 		Cutover:   flags.Cutover{DeferCutOver: true},
-	}
-	wg.Go(func() {
-		err = move.Run()
-		// The error is context canceled, which is not that useful.
-		// But the problem is written to the log as:
-		// ERROR table definition changed during move operation table=source_newtable.new_table
-		// This is clear enough.
-		require.Error(t, err, "Move should fail when a new table is created")
 	})
+	require.NoError(t, err)
+	defer utils.CloseAndLog(runner)
 
-	// Give the move a moment to start
-	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runner.Run(ctx) }()
+	waitForMoveStatus(t, runner, status.WaitingOnSentinelTable, done)
 
-	// create a table which will break the move operation
+	// The change feed is streaming, so it must read this DDL and abort the move.
 	testutils.RunSQL(t, `CREATE TABLE source_newtable.new_table (
-			id INT NOT NULL PRIMARY KEY AUTO_INCREMENT,
-			data VARCHAR(255)
-		)`)
+		id INT NOT NULL PRIMARY KEY AUTO_INCREMENT,
+		data VARCHAR(255)
+	)`)
 
-	// Stop the write threads
-	cancel()
-	wg.Wait()
+	// The sentinel wait limit bounds Run, so this timeout is only a backstop.
+	// When it fires, give Run a bounded time to honour the cancel before
+	// failing, so the deferred Close does not race a still-running Run.
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(2 * time.Minute):
+		cancel()
+		select {
+		case err := <-done:
+			t.Fatalf("move did not return after a new table was created in the source schema; it returned %v only once cancelled", err)
+		case <-time.After(30 * time.Second):
+			t.Fatal("move did not return after a new table was created in the source schema, nor within 30s of being cancelled")
+		}
+	}
+
+	// Only the DDL notification raises the schema-change reason, so requiring
+	// it rejects every other way the move can end (sentinel timeout, cancel).
+	require.Error(t, runErr)
+	require.NotErrorIs(t, runErr, context.Canceled)
+	require.ErrorContains(t, runErr, "fatal change feed condition ("+contract.FatalReasonSchemaChange.String()+")")
 }
 
 // TestMoveFailsGracefullyWithMinimalRBR verifies that a move operation fails
@@ -328,13 +338,7 @@ func TestMoveWithNewTableCreation(t *testing.T) {
 // through the UPDATE or through the sentinel wait limit, and the assertions
 // below reject the latter. See https://github.com/block/spirit/issues/1344.
 func TestMoveFailsGracefullyWithMinimalRBR(t *testing.T) {
-	// TestMain shrinks sentinel.WaitLimit to 10s for this package. Give the
-	// change feed a minute to read the event instead, so a slow feed (for
-	// example a streamer recreate on a loaded -race runner) cannot fail the
-	// test on a sentinel timeout.
-	oldWaitLimit := sentinel.WaitLimit
-	sentinel.WaitLimit = time.Minute
-	t.Cleanup(func() { sentinel.WaitLimit = oldWaitLimit })
+	t.Parallel()
 
 	sourceDSN := testutils.DSNForDatabase("source_minrbr")
 	targetDSN := testutils.DSNForDatabase("dest_minrbr")
@@ -404,8 +408,8 @@ func TestMoveFailsGracefullyWithMinimalRBR(t *testing.T) {
 	case <-time.After(2 * time.Minute):
 		cancel()
 		select {
-		case <-done:
-			t.Fatal("move did not return after a minimal RBR event was committed")
+		case err := <-done:
+			t.Fatalf("move did not return after a minimal RBR event was committed; it returned %v only once cancelled", err)
 		case <-time.After(30 * time.Second):
 			t.Fatal("move did not return after a minimal RBR event was committed, nor within 30s of being cancelled")
 		}
@@ -417,7 +421,7 @@ func TestMoveFailsGracefullyWithMinimalRBR(t *testing.T) {
 	// sentinel timeout) cannot pass the test.
 	require.Error(t, runErr)
 	require.NotErrorIs(t, runErr, context.Canceled)
-	require.ErrorContains(t, runErr, "fatal change feed condition ("+change.FatalReasonStreamError.String()+")")
+	require.ErrorContains(t, runErr, "fatal change feed condition ("+contract.FatalReasonStreamError.String()+")")
 	// The stream-error reason is shared with other rows-event failures: with
 	// the minimal-image check removed, the event still aborts the move because
 	// its after-image has no primary key. The returned error does not carry
@@ -478,6 +482,7 @@ func (s *errorLogState) snapshot() []string {
 // optimization can discard its replayed binlog DELETE because the key is
 // above the post-crash source max) and be resurrected at cutover.
 func TestMoveResumeDeletesRecopyRange(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_resume_wm"
 	dstDB := "dest_resume_wm"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -592,6 +597,7 @@ func TestMoveResumeDeletesRecopyRange(t *testing.T) {
 // fails and points at --force, and --force wipes the target tables + checkpoint
 // and copies fresh.
 func TestMoveForceWipesUnresumableTarget(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_force_wipe"
 	dstDB := "dest_force_wipe"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -660,6 +666,7 @@ func TestMoveForceWipesUnresumableTarget(t *testing.T) {
 // unrelated data. (This is the case that regressed when move keyed ownership on
 // the shared _spirit_checkpoint name.)
 func TestMoveRetryBeforeFirstCheckpointStartsFresh(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_empty_ckpt_retry"
 	dstDB := "dest_empty_ckpt_retry"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -729,6 +736,7 @@ func TestMoveRetryBeforeFirstCheckpointStartsFresh(t *testing.T) {
 // target tables (and on the resume path deleted rows above the checkpointed
 // watermark) — and only then failed on the lock.
 func TestConcurrentMoveDoesNotWipeTarget(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_concurrent_lock"
 	dstDB := "dest_concurrent_lock"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -792,7 +800,14 @@ func TestConcurrentMoveDoesNotWipeTarget(t *testing.T) {
 // the move checksum is the correctness gate for divergence in that phase.
 // FIFO preserves event order when Go key equality differs from MySQL's CI
 // collation ("A" and "a" identify the same row in MySQL).
+//
+// It is also the end-to-end test that, with --defer-cutover, dropping the
+// sentinel releases the cutover rather than cancelling the move: the sentinel
+// lives on targets[0], so the drop is a target-side DDL the source feed must
+// ignore, and this is a move-all move (no table list), whose source feed
+// cancels on any source DDL.
 func TestMoveWithVarcharPK(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_varcharpk"
 	dstDB := "dest_varcharpk"
 
@@ -997,6 +1012,7 @@ func checkpointAndStop(t *testing.T, move *Move) {
 // attempt failed with "resume validation passed but checkpoint resume
 // failed" and the move could never recover from its checkpoint.
 func TestResumeFromCheckpointMultiTableE2E(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_resume_multi"
 	dstDB := "dest_resume_multi"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -1071,6 +1087,7 @@ func TestResumeFromCheckpointMultiTableE2E(t *testing.T) {
 // zero-value chunk and produced "DELETE FROM t WHERE ()" (MySQL error 1064)
 // on every resume attempt.
 func TestResumeFromCheckpointCompositePKE2E(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_resume_comp"
 	dstDB := "dest_resume_comp"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -1148,11 +1165,13 @@ func watermarkChunkJSON(lower, upper int) string {
 // deleteRecopyRange runs every (source, table) pair's DELETE against every
 // target, so one source's DELETE can remove the other source's already-copied
 // rows below its own watermark; the full initial checksum pass must repair
-// them before cutover (the persisted-checksum-watermark half of that bug is
-// pinned by TestMultiSourceResumeDiscardsChecksumWatermark). This test
+// them before cutover. That pass runs from the beginning because a checkpoint
+// with a checksum watermark skips the delete altogether
+// (TestMultiSourceResumeAfterCopySkipsRecopyDelete). This test
 // asserts the end state: after a stop + resume, every row from both sources
 // is present on the target.
 func TestMultiSourceResumeFromCheckpointE2E(t *testing.T) {
+	t.Parallel()
 	srcAName, srcADB := testutils.CreateUniqueTestDatabase(t)
 	srcBName, srcBDB := testutils.CreateUniqueTestDatabase(t)
 	tgtName, tgtDB := testutils.CreateUniqueTestDatabase(t)
@@ -1207,30 +1226,19 @@ func TestMultiSourceResumeFromCheckpointE2E(t *testing.T) {
 	require.Equal(t, srcBCount, tgtEven, "all of source B's (even) rows must be on the target")
 }
 
-// TestMultiSourceResumeDiscardsChecksumWatermark reproduces the multi-source
-// resume data-loss hole end-to-end and pins the fix: a persisted (non-empty)
-// checksum watermark must be DISCARDED when resuming a move with more than
-// one source.
+// TestMultiSourceResumeAfterCopySkipsRecopyDelete: a checkpoint with a
+// checksum watermark was written after the copy, so the resume neither
+// deletes nor recopies, and the checkpoint keeps the checksum watermark as
+// proof that the copy finished. That the initial checksum still runs a full
+// pass with several sources is TestMultiSourceResumeAfterCopyRunsFullChecksum.
 //
-// The hole: on resume, deleteRecopyRange runs each (source, table) pair's
-// "DELETE ... WHERE id >= <that source's watermark lower bound>" on every
-// target. Same-named tables from different sources interleave in the target
-// table, so the source with the LOWER watermark deletes the other source's
-// rows between the two watermarks — rows the other source's chunker (which
-// resumes from its own, higher watermark) never recopies. Only a checksum
-// pass that runs from the very beginning detects and repairs the hole; a
-// checksum resumed at a persisted watermark skips exactly that range and the
-// move cuts over with rows silently missing.
-//
-// The test crafts the checkpoint row into the worst case: skewed copier
-// watermarks (source A resumes at id 100 and deletes at/above it, source B
-// resumes at id 31 and deletes at/above it) and a checksum watermark above
-// every row — exactly what a checkpoint dumped during the sentinel wait
-// persists after a clean initial checksum pass. Without the fix the move
-// completes with source A's odd ids 31..99 missing from the target; with the
-// fix the watermark is discarded, the full checksum pass repairs the hole,
-// and every row is present.
-func TestMultiSourceResumeDiscardsChecksumWatermark(t *testing.T) {
+// The checkpoint is crafted into the case that once lost data: skewed copier
+// watermarks (source A at id 100, source B at id 31), whose per-source
+// DELETEs would remove each other's interleaved rows, and a checksum
+// watermark above every row. With the delete skipped the hole never opens:
+// the checksum finds no difference.
+func TestMultiSourceResumeAfterCopySkipsRecopyDelete(t *testing.T) {
+	t.Parallel()
 	srcAName, _ := testutils.CreateUniqueTestDatabase(t)
 	srcBName, _ := testutils.CreateUniqueTestDatabase(t)
 	tgtName, tgtDB := testutils.CreateUniqueTestDatabase(t)
@@ -1290,13 +1298,21 @@ func TestMultiSourceResumeDiscardsChecksumWatermark(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.Run(t.Context()))
 	require.True(t, r.usedResumeFromCheckpoint.Load(), "the move must resume from the checkpoint, not start over")
-	require.Empty(t, r.checksumWatermark,
-		"a multi-source resume must discard the persisted checksum watermark and run a full checksum pass")
+	require.True(t, r.copyComplete.Load(), "a checksum watermark must mark the copy complete")
+	require.Equal(t, string(checksumWM), r.checksumWatermark,
+		"the checkpoint's checksum watermark is kept as proof that the copy finished")
+	require.Equal(t, r.copyRowsAtResume, r.copyChunker.RowsCopied(), "the resumed move must not copy any rows")
+	require.Zero(t, r.checker.DifferencesFound(),
+		"nothing was deleted, so the full pass must find no difference to repair")
+	for _, tbl := range r.Progress().Tables {
+		require.True(t, tbl.IsComplete, "a resume after the copy reports %s as copied", tbl.TableName)
+	}
 	require.NoError(t, r.Close())
 
-	// All 200 rows must be present. Without the fix, source A's odd ids
-	// 31..99 (35 rows) are deleted by source B's DELETE (id >= 31) and never
-	// restored — source A's own chunker resumes at id 100.
+	// All 200 rows must be present. Had the delete run, source B's DELETE
+	// (id >= 31) would have removed source A's odd ids 31..99; the full pass
+	// would have repaired them, which the zero-difference check above rules
+	// out.
 	var tgtOdd, tgtEven int
 	require.NoError(t, tgtDB.QueryRowContext(t.Context(),
 		"SELECT COUNT(*) FROM users WHERE id % 2 = 1").Scan(&tgtOdd))
@@ -1314,6 +1330,7 @@ func TestMultiSourceResumeDiscardsChecksumWatermark(t *testing.T) {
 // lower bound) — no other source's DELETE can remove rows below this
 // source's watermark.
 func TestSingleSourceResumeKeepsChecksumWatermark(t *testing.T) {
+	t.Parallel()
 	srcName, srcDB := testutils.CreateUniqueTestDatabase(t)
 	tgtName, tgtDB := testutils.CreateUniqueTestDatabase(t)
 
@@ -1363,6 +1380,198 @@ func TestSingleSourceResumeKeepsChecksumWatermark(t *testing.T) {
 	require.Equal(t, srcCount, tgtCount)
 }
 
+// TestMultiSourceResumeAfterCopyRunsFullChecksum: with several sources, a
+// resume after the copy still skips the copy but runs the initial checksum
+// from the beginning, ignoring the checkpoint's checksum watermark (see
+// checksumResumeWatermark). A target row changed while the move was stopped,
+// with no change event to correct it, stands in for a row removed by another
+// source's replay; it sits below the checksum watermark, so only a full pass
+// repairs it.
+func TestMultiSourceResumeAfterCopyRunsFullChecksum(t *testing.T) {
+	t.Parallel()
+	srcAName, _ := testutils.CreateUniqueTestDatabase(t)
+	srcBName, srcBDB := testutils.CreateUniqueTestDatabase(t)
+	tgtName, tgtDB := testutils.CreateUniqueTestDatabase(t)
+	for _, dbName := range []string{srcAName, srcBName} {
+		testutils.RunSQLInDatabase(t, dbName, `CREATE TABLE users (
+			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			name VARCHAR(255) NOT NULL
+		)`)
+	}
+	seedUsersRange(t, srcAName, 1, 199)
+	seedUsersRange(t, srcBName, 2, 200)
+
+	move := &Move{
+		SourceDSNs:   []string{testutils.DSNForDatabase(srcAName), testutils.DSNForDatabase(srcBName)},
+		TargetDSN:    testutils.DSNForDatabase(tgtName),
+		Common:       flags.Common{Threads: 1, WriteThreads: 1},
+		SourceTables: []string{"users"},
+	}
+	checkpointAndStop(t, move)
+
+	srcACfg, err := mysql.ParseDSN(testutils.DSNForDatabase(srcAName))
+	require.NoError(t, err)
+	srcBCfg, err := mysql.ParseDSN(testutils.DSNForDatabase(srcBName))
+	require.NoError(t, err)
+	qnA := srcACfg.Addr + "." + srcAName + ".users"
+	qnB := srcBCfg.Addr + "." + srcBName + ".users"
+	// A checksum watermark above every row (max id is 200).
+	checksumWM, err := json.Marshal(map[string]string{
+		qnA: watermarkChunkJSON(290, 300),
+		qnB: watermarkChunkJSON(290, 300),
+	})
+	require.NoError(t, err)
+	_, err = tgtDB.ExecContext(t.Context(),
+		"UPDATE _spirit_move_checkpoint SET checksum_watermark = ?", string(checksumWM))
+	require.NoError(t, err)
+	// Source B's row 2, removed from the target behind the feed's back.
+	_, err = tgtDB.ExecContext(t.Context(), "DELETE FROM users WHERE id = 2")
+	require.NoError(t, err)
+
+	move.Threads = 4
+	r, err := NewRunner(move)
+	require.NoError(t, err)
+	require.NoError(t, r.Run(t.Context()))
+	require.True(t, r.usedResumeFromCheckpoint.Load(), "the move must resume from the checkpoint, not start over")
+	require.True(t, r.copyComplete.Load(), "a checksum watermark must mark the copy complete")
+	require.Equal(t, r.copyRowsAtResume, r.copyChunker.RowsCopied(), "the resumed move must not copy any rows")
+	require.NoError(t, r.Close())
+
+	var name string
+	require.NoError(t, tgtDB.QueryRowContext(t.Context(), "SELECT name FROM users WHERE id = 2").Scan(&name),
+		"only a full checksum pass restores a row below the checksum watermark")
+	var srcName string
+	require.NoError(t, srcBDB.QueryRowContext(t.Context(), "SELECT name FROM users_old WHERE id = 2").Scan(&srcName))
+	require.Equal(t, srcName, name)
+}
+
+// TestResumeAfterCopyAppliesChangesWithoutRecopy: a move stopped after its
+// copy, with a checksum watermark in its checkpoint, resumes without
+// deleting or recopying, and the change feed alone carries every source
+// change made while it was stopped onto the target. The changes include
+// deleting rows inside the range a recopy would have covered, which is what
+// deleteRecopyRange exists for: with the watermark optimization never turned
+// on, those deletes are applied rather than discarded.
+//
+// The checksum watermark sits above every changed key, so the initial
+// checksum verifies none of them and cannot repair a change the feed failed
+// to apply: the end state is the feed's work alone.
+func TestResumeAfterCopyAppliesChangesWithoutRecopy(t *testing.T) {
+	t.Parallel()
+	srcName, srcDB := testutils.CreateUniqueTestDatabase(t)
+	tgtName, tgtDB := testutils.CreateUniqueTestDatabase(t)
+
+	testutils.RunSQLInDatabase(t, srcName, `CREATE TABLE users (
+		id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		name VARCHAR(255) NOT NULL
+	)`)
+	// Enough rows that the copier watermark is ready when the checkpoint is
+	// dumped (the optimistic chunker needs a few chunks).
+	seedUsersRange(t, srcName, 1, 2399) // 1200 rows
+
+	move := &Move{
+		SourceDSN: testutils.DSNForDatabase(srcName),
+		TargetDSN: testutils.DSNForDatabase(tgtName),
+		Common:    flags.Common{Threads: 1, WriteThreads: 1},
+	}
+	checkpointAndStop(t, move)
+
+	// A checksum watermark above every key: a move stopped at the end of its
+	// initial checksum. With one (source, table) pair the checksum chunker is
+	// the optimistic chunker itself, so the watermark is raw chunk JSON.
+	res, err := tgtDB.ExecContext(t.Context(),
+		"UPDATE _spirit_move_checkpoint SET checksum_watermark = ?", watermarkChunkJSON(3101, 3151))
+	require.NoError(t, err)
+	rowsAffected, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, rowsAffected, "exactly one checkpoint row should have been crafted")
+	var copierWM string
+	require.NoError(t, tgtDB.QueryRowContext(t.Context(),
+		"SELECT copier_watermark FROM _spirit_move_checkpoint").Scan(&copierWM))
+
+	// Change the source while the move is stopped: delete rows at the end of
+	// the table (inside the recopy range), update and delete rows below it,
+	// and insert new rows.
+	testutils.RunSQLInDatabase(t, srcName, "DELETE FROM users WHERE id >= 2301")
+	testutils.RunSQLInDatabase(t, srcName, "DELETE FROM users WHERE id BETWEEN 101 AND 199")
+	testutils.RunSQLInDatabase(t, srcName, "UPDATE users SET name = 'changed' WHERE id <= 99")
+	seedUsersRange(t, srcName, 3001, 3099)
+
+	move.Threads = 4
+	r, err := NewRunner(move)
+	require.NoError(t, err)
+	logs := &lockedBuffer{}
+	r.SetLogger(slog.New(slog.NewTextHandler(logs, nil)))
+	require.NoError(t, r.Run(t.Context()))
+	require.True(t, r.usedResumeFromCheckpoint.Load(), "the move must resume from the checkpoint, not start over")
+	require.True(t, r.copyComplete.Load(), "a checksum watermark must mark the copy complete")
+	require.Equal(t, r.copyRowsAtResume, r.copyChunker.RowsCopied(), "the resumed move must not copy any rows")
+	// The copy chunker is marked read before the feed starts, so the
+	// replayed inserts above the copier watermark are not reported as keys
+	// the copier has not reached.
+	require.Contains(t, logs.String(), "resuming after the copy finished")
+	require.NotContains(t, logs.String(), "change stream admitted a key the copier has not reached")
+	wm, err := r.copyChunker.GetLowWatermark()
+	require.NoError(t, err)
+	require.Equal(t, copierWM, wm, "the copier watermark must be written back unchanged, so checkpoints keep being written")
+	require.NoError(t, r.Close())
+
+	// The move cut over, so the source table is now users_old.
+	checksumRows := func(db *sql.DB, tbl string) (int, string) {
+		var count int
+		var sum string
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			"SELECT COUNT(*), COALESCE(BIT_XOR(CRC32(CONCAT(id, ':', name))), 0) FROM "+tbl).Scan(&count, &sum))
+		return count, sum
+	}
+	srcCount, srcSum := checksumRows(srcDB, "users_old")
+	tgtCount, tgtSum := checksumRows(tgtDB, "users")
+	require.Equal(t, 1200-50-50+50, srcCount)
+	require.Equal(t, srcCount, tgtCount, "the target must have exactly the source's rows")
+	require.Equal(t, srcSum, tgtSum, "the target rows must match the source's")
+}
+
+// TestResumeAfterCopyKeepsChecksumWatermark: a move that resumed after its
+// copy writes the checksum watermark it resumed from back into every
+// checkpoint until its own checksum starts, so being stopped again during
+// the index restore or ANALYZE TABLE still skips the delete and recopy.
+func TestResumeAfterCopyKeepsChecksumWatermark(t *testing.T) {
+	t.Parallel()
+	srcName, _ := testutils.CreateUniqueTestDatabase(t)
+	tgtName, tgtDB := testutils.CreateUniqueTestDatabase(t)
+
+	testutils.RunSQLInDatabase(t, srcName, `CREATE TABLE users (
+		id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		name VARCHAR(255) NOT NULL
+	)`)
+	seedUsersRange(t, srcName, 1, 2399)
+
+	move := &Move{
+		SourceDSN: testutils.DSNForDatabase(srcName),
+		TargetDSN: testutils.DSNForDatabase(tgtName),
+		Common:    flags.Common{Threads: 1, WriteThreads: 1},
+	}
+	checkpointAndStop(t, move)
+	checksumWM := watermarkChunkJSON(1001, 1051)
+	_, err := tgtDB.ExecContext(t.Context(),
+		"UPDATE _spirit_move_checkpoint SET checksum_watermark = ?", checksumWM)
+	require.NoError(t, err)
+
+	r, ctx := buildTestRunner(t, move)
+	defer closeTestRunner(t, r)
+	require.NoError(t, r.setupDiscovery(ctx))
+	require.NoError(t, r.setupUnderLocks(ctx))
+	require.True(t, r.usedResumeFromCheckpoint.Load(), "the move must resume from the checkpoint")
+	require.True(t, r.copyComplete.Load(), "a checksum watermark must mark the copy complete")
+	require.Less(t, r.status.Get(), status.Checksum, "the checkpoint must be dumped before the checksum phase")
+	require.NoError(t, r.DumpCheckpoint(ctx))
+
+	var written string
+	require.NoError(t, tgtDB.QueryRowContext(t.Context(),
+		"SELECT checksum_watermark FROM _spirit_move_checkpoint").Scan(&written))
+	require.Equal(t, checksumWM, written, "the resumed checksum watermark must be written back before the checksum phase")
+}
+
 // TestDeleteRecopyRangeFormats exercises deleteRecopyRange directly
 // against real target tables, with each watermark format a checkpoint can
 // contain: the multi-chunker map (including a table with no entry), the
@@ -1372,6 +1581,7 @@ func TestSingleSourceResumeKeepsChecksumWatermark(t *testing.T) {
 // (inclusive) — the copier's resume position — so that the deleted range
 // coincides with the range the resumed copy re-copies.
 func TestDeleteRecopyRangeFormats(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_delwm"
 	dstDB := "dest_delwm"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -1467,6 +1677,7 @@ func TestDeleteRecopyRangeFormats(t *testing.T) {
 // must delete from the watermark chunk's LOWER bound, not from above its
 // upper bound. Before the fix, k survived the delete and was resurrected.
 func TestDeleteRecopyRangeRemovesRowsDeletedOnSource(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_delwm_rez"
 	dstDB := "dest_delwm_rez"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -1534,6 +1745,160 @@ func TestDeleteRecopyRangeRemovesRowsDeletedOnSource(t *testing.T) {
 	require.Equal(t, srcRows, dstRows, "target must equal source after delete+recopy")
 }
 
+// TestDeleteRecopyRangeDeletesFromServersConcurrently: a resume deletes the
+// recopy range from every target server at the same time, so a slow server
+// does not hold up the others. Target 0's table is locked, which blocks its
+// DELETE; target 1, on another server, must still be pruned while it waits.
+// Both targets live on the test MySQL, so their configs name two servers.
+func TestDeleteRecopyRangeDeletesFromServersConcurrently(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	srcDB, _ := testutils.CreateUniqueTestDatabase(t)
+	testutils.RunSQLInDatabase(t, srcDB, "CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY AUTO_INCREMENT, val VARCHAR(64))")
+	srcConn, err := dbconn.New(testutils.DSNForDatabase(srcDB), dbconn.NewDBConfig())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(srcConn)
+	srcCfg, err := mysql.ParseDSN(testutils.DSNForDatabase(srcDB))
+	require.NoError(t, err)
+	t1 := table.NewTableInfo(srcConn, srcDB, "t1")
+	t1.Host = srcCfg.Addr // matches what Runner.getTables sets
+	require.NoError(t, t1.SetInfo(ctx))
+
+	var targets []applier.Target
+	for i, server := range []string{"server-a:3306", "server-b:3306"} {
+		dbName, _ := testutils.CreateUniqueTestDatabase(t)
+		testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY AUTO_INCREMENT, val VARCHAR(64))")
+		testutils.RunSQLInDatabase(t, dbName, "INSERT INTO t1 (id, val) VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')")
+		conn, err := dbconn.New(testutils.DSNForDatabase(dbName), dbconn.NewDBConfig())
+		require.NoError(t, err)
+		defer utils.CloseAndLog(conn)
+		cfg, err := mysql.ParseDSN(testutils.DSNForDatabase(dbName))
+		require.NoError(t, err)
+		cfg.Addr = server
+		targets = append(targets, applier.Target{KeyRange: strconv.Itoa(i), DB: conn, Config: cfg})
+	}
+
+	r, err := NewRunner(&Move{})
+	require.NoError(t, err)
+	r.sources = []sourceInfo{{db: srcConn, config: srcCfg, dsn: testutils.DSNForDatabase(srcDB), tables: []*table.TableInfo{t1}}}
+	r.sourceTables = []*table.TableInfo{t1}
+	r.targets = targets
+	require.Len(t, r.targetHosts(), 2)
+
+	holder, err := targets[0].DB.Conn(ctx)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(holder)
+	_, err = holder.ExecContext(ctx, "LOCK TABLES t1 WRITE")
+	require.NoError(t, err)
+
+	watermark := `{"Key":["id"],"ChunkSize":1000,"LowerBound":{"Value":["3"],"Inclusive":true},"UpperBound":{"Value":["5"],"Inclusive":false}}`
+	done := make(chan error, 1)
+	go func() { done <- r.deleteRecopyRange(ctx, watermark) }()
+
+	countRows := func(db *sql.DB) (int, error) {
+		var count int
+		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM t1").Scan(&count)
+		return count, err
+	}
+	require.Eventually(t, func() bool {
+		count, err := countRows(targets[1].DB)
+		return err == nil && count == 2
+	}, 10*time.Second, 10*time.Millisecond, "target 1 must be pruned while target 0's DELETE waits for its lock")
+	select {
+	case err := <-done:
+		t.Fatalf("deleteRecopyRange returned while target 0 was locked: %v", err)
+	default:
+	}
+
+	_, err = holder.ExecContext(ctx, "UNLOCK TABLES")
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	count, err := countRows(targets[0].DB)
+	require.NoError(t, err)
+	require.Equal(t, 2, count, "only rows below the resume position (ids 1..2) may remain")
+}
+
+// TestAnalyzeTargetTablesAnalyzesServersConcurrently: ANALYZE TABLE runs on
+// every target server at the same time, so the phase does not scale with the
+// shard count. Target 0's table is locked, which blocks its ANALYZE; target 1,
+// on another server, must still be analyzed while it waits. Both targets live
+// on the test MySQL, so their configs name two servers. STATS_AUTO_RECALC=0
+// keeps the index cardinality at its value from CREATE TABLE until ANALYZE
+// recomputes it, which is how the test sees that ANALYZE ran.
+func TestAnalyzeTargetTablesAnalyzesServersConcurrently(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	const createTable = "CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY AUTO_INCREMENT, val VARCHAR(64)) STATS_PERSISTENT=1 STATS_AUTO_RECALC=0"
+	var targets []applier.Target
+	for i, server := range []string{"server-a:3306", "server-b:3306"} {
+		dbName, _ := testutils.CreateUniqueTestDatabase(t)
+		testutils.RunSQLInDatabase(t, dbName, createTable)
+		testutils.RunSQLInDatabase(t, dbName, "INSERT INTO t1 (val) WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 100) SELECT 'a' FROM seq")
+		conn, err := dbconn.New(testutils.DSNForDatabase(dbName), dbconn.NewDBConfig())
+		require.NoError(t, err)
+		defer utils.CloseAndLog(conn)
+		cfg, err := mysql.ParseDSN(testutils.DSNForDatabase(dbName))
+		require.NoError(t, err)
+		cfg.Addr = server
+		targets = append(targets, applier.Target{KeyRange: strconv.Itoa(i), DB: conn, Config: cfg})
+	}
+
+	r, err := NewRunner(&Move{})
+	require.NoError(t, err)
+	r.sourceTables = []*table.TableInfo{{TableName: "t1"}}
+	r.targets = targets
+	require.Len(t, r.targetHosts(), 2)
+
+	// cardinality reads the PRIMARY index's cardinality from the server's
+	// statistics, not from the information_schema cache.
+	cardinality := func(db *sql.DB) (int64, error) {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer utils.CloseAndLog(conn)
+		if _, err := conn.ExecContext(ctx, "SET SESSION information_schema_stats_expiry = 0"); err != nil {
+			return 0, err
+		}
+		var n sql.NullInt64
+		err = conn.QueryRowContext(ctx, "SELECT CARDINALITY FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 't1' AND index_name = 'PRIMARY'").Scan(&n)
+		return n.Int64, err
+	}
+	for i := range targets {
+		n, err := cardinality(targets[i].DB)
+		require.NoError(t, err)
+		require.NotEqual(t, int64(100), n, "target %d must not be analyzed before analyzeTargetTables runs", i)
+	}
+
+	holder, err := targets[0].DB.Conn(ctx)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(holder)
+	_, err = holder.ExecContext(ctx, "LOCK TABLES t1 WRITE")
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- r.analyzeTargetTables(ctx) }()
+
+	require.Eventually(t, func() bool {
+		n, err := cardinality(targets[1].DB)
+		return err == nil && n == 100
+	}, 10*time.Second, 10*time.Millisecond, "target 1 must be analyzed while target 0's ANALYZE waits for its lock")
+	select {
+	case err := <-done:
+		t.Fatalf("analyzeTargetTables returned while target 0 was locked: %v", err)
+	default:
+	}
+
+	_, err = holder.ExecContext(ctx, "UNLOCK TABLES")
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	n, err := cardinality(targets[0].DB)
+	require.NoError(t, err)
+	require.Equal(t, int64(100), n, "target 0 must be analyzed once its lock is released")
+}
+
 func varcharPKWriteOne(ctx context.Context, db *sql.DB, srcDB string) error {
 	id := uuid.New().String()
 
@@ -1565,6 +1930,7 @@ func varcharPKWriteOne(ctx context.Context, db *sql.DB, srcDB string) error {
 // loudly with status.ErrCheckpointTooOld and leave the next step to the
 // operator (raise --checkpoint-max-age, or wipe the targets and restart).
 func TestResumeFromCheckpointTooOld(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_chkpt_age"
 	dstDB := "dest_chkpt_age"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -1606,48 +1972,12 @@ func TestResumeFromCheckpointTooOld(t *testing.T) {
 	require.NoError(t, r.Close())
 }
 
-// TestResumeFromCheckpointNotTooOld verifies that a fresh checkpoint (well
-// within CheckpointMaxAge) still resumes — i.e. the new age check does not
-// reject valid checkpoints. The resume itself is the same path covered by
-// TestResumeFromCheckpointMultiTableE2E; this variant exists to bracket the
-// age check from both sides.
-func TestResumeFromCheckpointNotTooOld(t *testing.T) {
-	srcDB := "source_chkpt_fresh"
-	dstDB := "dest_chkpt_fresh"
-	sourceDSN := testutils.DSNForDatabase(srcDB)
-	targetDSN := testutils.DSNForDatabase(dstDB)
-
-	testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+srcDB)
-	testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+dstDB)
-	testutils.RunSQL(t, "CREATE DATABASE "+srcDB)
-	testutils.RunSQL(t, "CREATE DATABASE "+dstDB)
-
-	testutils.RunSQL(t, "CREATE TABLE "+srcDB+".t1 (id INT NOT NULL PRIMARY KEY AUTO_INCREMENT, val VARBINARY(64))")
-	testutils.RunSQL(t, "INSERT INTO "+srcDB+".t1 (val) SELECT RANDOM_BYTES(64)")
-	for range 3 { // 1 -> 2 -> 10 -> 1010 rows
-		testutils.RunSQL(t, "INSERT INTO "+srcDB+".t1 (val) SELECT RANDOM_BYTES(64) FROM "+srcDB+".t1 a JOIN "+srcDB+".t1 b JOIN "+srcDB+".t1 c LIMIT 5000")
-	}
-
-	move := &Move{
-		SourceDSN: sourceDSN,
-		TargetDSN: targetDSN,
-		Common:    flags.Common{Threads: 1, WriteThreads: 1},
-	}
-	checkpointAndStop(t, move)
-
-	// Do NOT backdate the checkpoint — it was just created, so it's fresh.
-	r, err := NewRunner(move)
-	require.NoError(t, err)
-	require.NoError(t, r.Run(t.Context()))
-	require.True(t, r.usedResumeFromCheckpoint.Load(), "a fresh checkpoint must still resume")
-	require.NoError(t, r.Close())
-}
-
 // TestResumeFromCheckpointRefusesSourceTrigger checks that a trigger created
 // in the source schema after a checkpoint was written blocks the resume
 // before any further copy or cutover, without and with --force, and that the
 // partial copy and its checkpoint survive.
 func TestResumeFromCheckpointRefusesSourceTrigger(t *testing.T) {
+	t.Parallel()
 	const (
 		srcDB = "source_chkpt_trg"
 		dstDB = "dest_chkpt_trg"
@@ -1719,6 +2049,7 @@ func TestResumeFromCheckpointRefusesSourceTrigger(t *testing.T) {
 // cuts over without operator approval. We prove no DROP happens by seeding
 // a marker row and asserting it survives both calls.
 func TestCreateSentinelTableIdempotent(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_sentinel_idem"
 	testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+srcDB)
 	testutils.RunSQL(t, "CREATE DATABASE "+srcDB)
@@ -1754,6 +2085,7 @@ func TestCreateSentinelTableIdempotent(t *testing.T) {
 }
 
 func TestMoveForcePreservesTargetOnSourceSideFailure(t *testing.T) {
+	t.Parallel()
 	srcDB := "source_force_srcside"
 	dstDB := "dest_force_srcside"
 	sourceDSN := testutils.DSNForDatabase(srcDB)
@@ -1823,16 +2155,25 @@ func TestMoveForcePreservesTargetOnSourceSideFailure(t *testing.T) {
 	require.Zero(t, count, "the stale partial-copy row must be gone after the wipe")
 }
 
-func testForceRecoversUnresumableCheckpoint(t *testing.T, suffix string, corrupt func(dstDB string), wantSentinel error, wantErrContains string) {
-	srcDB := "source_force_" + suffix
-	dstDB := "dest_force_" + suffix
+// TestMoveForceRecoversUnresumableCheckpoint: a checkpoint that reads fine
+// with move's schema but is definitively unresumable (unparseable or missing
+// binlog positions, or older than --checkpoint-max-age) is a hard error
+// without --force that leaves the target and the checkpoint alone, and with
+// --force falls through to wipe-and-restart. Before the fix the --force run
+// hard-failed with "resume validation passed but checkpoint resume failed",
+// leaving the operator to DROP the target tables by hand.
+//
+// All three states reach --force through one predicate
+// (isDefinitivelyUnresumable), so they share one checkpoint: each is planted in
+// turn and refused without --force, which changes nothing. Each refusal is
+// asserted to satisfy the predicate, and one --force run recovers from a
+// too-old checkpoint.
+func TestMoveForceRecoversUnresumableCheckpoint(t *testing.T) {
+	t.Parallel()
+	srcDB, sourceDB := testutils.CreateUniqueTestDatabase(t)
+	dstDB, targetDB := testutils.CreateUniqueTestDatabase(t)
 	sourceDSN := testutils.DSNForDatabase(srcDB)
 	targetDSN := testutils.DSNForDatabase(dstDB)
-
-	testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+srcDB)
-	testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+dstDB)
-	testutils.RunSQL(t, "CREATE DATABASE "+srcDB)
-	testutils.RunSQL(t, "CREATE DATABASE "+dstDB)
 
 	// Same seeding as TestResumeFromCheckpointTooOld: enough rows for several
 	// chunks so the copier watermark is ready when checkpointAndStop dumps the
@@ -1846,74 +2187,93 @@ func testForceRecoversUnresumableCheckpoint(t *testing.T, suffix string, corrupt
 	move := &Move{
 		SourceDSN: sourceDSN,
 		TargetDSN: targetDSN,
-
-		Common: flags.Common{Threads: 1, WriteThreads: 1},
+		Common:    flags.Common{Threads: 1, WriteThreads: 1},
 	}
 	checkpointAndStop(t, move)
-	corrupt(dstDB)
 
-	sourceDB, err := sql.Open("block-mysql", sourceDSN)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(sourceDB)
-	targetDB, err := sql.Open("block-mysql", targetDSN)
-	require.NoError(t, err)
-	defer utils.CloseAndLog(targetDB)
 	// Capture the expected row count now: the successful --force run below
 	// ends with a cutover that renames the source t1 away.
 	var srcCount int
 	require.NoError(t, sourceDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM t1").Scan(&srcCount))
+	var position string
+	require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT binlog_position FROM "+checkpointTableName).Scan(&position))
 
-	// Without --force: the resume probe passes (the checkpoint row reads fine
-	// with move's schema) but the deeper validation fails; this must stay a
-	// hard error and must not touch the target.
-	r, err := NewRunner(move)
-	require.NoError(t, err)
-	err = r.Run(t.Context())
-	require.Error(t, err)
-	require.ErrorIs(t, err, wantSentinel)
-	require.ErrorContains(t, err, wantErrContains)
-	require.False(t, r.usedResumeFromCheckpoint.Load())
-	require.NoError(t, r.Close())
+	for _, tc := range []struct {
+		name            string
+		corrupt         string // planted in the checkpoint before the run
+		restorePosition bool   // undoes corrupt after the run
+		wantSentinel    error
+		wantErrContains string
+	}{
+		{
+			name:            "unparseable binlog positions",
+			corrupt:         "SET binlog_position = 'mysql-bin.000123:4567'",
+			restorePosition: true,
+			wantSentinel:    errCheckpointUnresumable,
+			wantErrContains: "could not parse binlog positions",
+		},
+		{
+			name:            "missing binlog position for the source",
+			corrupt:         "SET binlog_position = '{}'",
+			restorePosition: true,
+			wantSentinel:    errCheckpointUnresumable,
+			wantErrContains: "checkpoint missing binlog position for source",
+		},
+		{
+			// Last: the --force run below recovers from this state.
+			name:            "checkpoint older than --checkpoint-max-age",
+			corrupt:         "SET created_at = DATE_SUB(NOW(), INTERVAL 8 DAY)",
+			wantSentinel:    status.ErrCheckpointTooOld,
+			wantErrContains: "re-run with a larger --checkpoint-max-age",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testutils.RunSQL(t, "UPDATE "+dstDB+"."+checkpointTableName+" "+tc.corrupt)
+			// The resume probe passes (the checkpoint row reads fine with
+			// move's schema) but the deeper validation fails; without --force
+			// this must stay a hard error and must not touch the target.
+			r, err := NewRunner(move)
+			require.NoError(t, err)
+			err = r.Run(t.Context())
+			require.Error(t, err)
+			require.ErrorIs(t, err, tc.wantSentinel)
+			require.ErrorContains(t, err, tc.wantErrContains)
+			// The --force run below recovers from the last state only, so
+			// assert here that --force would recover from each of them.
+			require.True(t, isDefinitivelyUnresumable(err), "--force must wipe and restart from this state")
+			require.False(t, r.usedResumeFromCheckpoint.Load())
+			require.NoError(t, r.Close())
 
-	var count int
-	require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM t1").Scan(&count))
-	require.Equal(t, srcCount, count, "without --force the target's copied rows must be left untouched")
-	require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+checkpointTableName).Scan(&count))
-	require.Equal(t, 1, count, "without --force the checkpoint must be left untouched")
+			var count int
+			require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM t1").Scan(&count))
+			require.Equal(t, srcCount, count, "without --force the target's copied rows must be left untouched")
+			require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+checkpointTableName).Scan(&count))
+			require.Equal(t, 1, count, "without --force the checkpoint must be left untouched")
+			if tc.restorePosition {
+				_, err := targetDB.ExecContext(t.Context(), "UPDATE "+checkpointTableName+" SET binlog_position = ?", position)
+				require.NoError(t, err)
+			}
+		})
+	}
 
 	// With --force: the definitive unresumable state falls through to
-	// wipe-and-restart. Before the fix this hard-failed with "resume
-	// validation passed but checkpoint resume failed" even with --force set,
-	// leaving the operator to DROP the target tables by hand.
+	// wipe-and-restart. Plant the too-old state again so this does not depend
+	// on which subtests -run selected (a valid checkpoint resumes even under
+	// --force).
+	testutils.RunSQL(t, "UPDATE "+dstDB+"."+checkpointTableName+" SET created_at = DATE_SUB(NOW(), INTERVAL 8 DAY)")
 	move.Force = true
-	r, err = NewRunner(move)
+	r, err := NewRunner(move)
 	require.NoError(t, err)
 	require.NoError(t, r.Run(t.Context()))
 	require.False(t, r.usedResumeFromCheckpoint.Load(), "--force must wipe and start fresh, not resume")
 	require.NoError(t, r.Close())
+	var count int
 	require.NoError(t, targetDB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM t1").Scan(&count))
 	require.Equal(t, srcCount, count, "the fresh copy must move all source rows")
 }
 
-func TestMoveForceRecoversUnparseableCheckpointPositions(t *testing.T) {
-	testForceRecoversUnresumableCheckpoint(t, "badpos", func(dstDB string) {
-		testutils.RunSQL(t, "UPDATE "+dstDB+"."+checkpointTableName+" SET binlog_position = 'mysql-bin.000123:4567'")
-	}, errCheckpointUnresumable, "could not parse binlog positions")
-}
-
-func TestMoveForceRecoversCheckpointMissingSource(t *testing.T) {
-	testForceRecoversUnresumableCheckpoint(t, "nosrckey", func(dstDB string) {
-		testutils.RunSQL(t, "UPDATE "+dstDB+"."+checkpointTableName+" SET binlog_position = '{}'")
-	}, errCheckpointUnresumable, "checkpoint missing binlog position for source")
-}
-
-func TestMoveForceRecoversTooOldCheckpoint(t *testing.T) {
-	testForceRecoversUnresumableCheckpoint(t, "oldchkpt", func(dstDB string) {
-		testutils.RunSQL(t, "UPDATE "+dstDB+"."+checkpointTableName+" SET created_at = DATE_SUB(NOW(), INTERVAL 8 DAY)")
-	}, status.ErrCheckpointTooOld, "re-run with a larger --checkpoint-max-age")
-}
-
 func TestMoveForceSourceAlias(t *testing.T) {
+	t.Parallel()
 	dbName, db := testutils.CreateUniqueTestDatabase(t)
 	testutils.RunSQLInDatabase(t, dbName, "CREATE TABLE precious (id INT PRIMARY KEY, val INT)")
 	testutils.RunSQLInDatabase(t, dbName, "INSERT INTO precious VALUES (1,42)")
@@ -1945,6 +2305,9 @@ func (s *applierStatsSink) Send(_ context.Context, m *metrics.Metrics) error {
 // Without the sink in its config the applier starts no stats emitter, so a
 // move's applier gauges were never reported. The emitter ticks every
 // autoscale.Tick, so the first send arrives one tick after Start.
+//
+// Not parallel: applier.SetStatsEmitTickForTest sets a pkg/applier package
+// variable that every running move's applier reads when it starts.
 func TestCreateApplierReportsStatsToMetricsSink(t *testing.T) {
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
@@ -1966,11 +2329,12 @@ func TestCreateApplierReportsStatsToMetricsSink(t *testing.T) {
 	r.dbConfig = dbconn.NewDBConfig()
 	r.targets = []applier.Target{{DB: dstDB, Config: dst, KeyRange: "0"}}
 
+	applier.SetStatsEmitTickForTest(t, 10*time.Millisecond)
 	appl, err := r.createApplier()
 	require.NoError(t, err)
 	require.NoError(t, appl.Start(t.Context()))
 	defer func() { require.NoError(t, appl.Stop()) }()
 
-	require.Eventually(t, sink.seen.Load, 3*autoscale.Tick, 50*time.Millisecond,
+	require.Eventually(t, sink.seen.Load, 5*time.Second, 10*time.Millisecond,
 		"the move's applier never reported its stats to the metrics sink")
 }

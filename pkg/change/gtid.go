@@ -10,14 +10,14 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/applier"
-	"github.com/block/spirit/pkg/dbconn"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/google/uuid"
 )
 
 // Compile-time assertion that the GTID-backed Client satisfies Source.
-var _ Source = (*gtidClient)(nil)
+var _ ParkableSource = (*gtidClient)(nil)
 
 // gtidClient is a change.Source that uses MySQL GTIDs as the resume
 // coordinate instead of (binlog-file, offset). It is selected automatically
@@ -27,7 +27,7 @@ var _ Source = (*gtidClient)(nil)
 // Shared with binlogClient through the embedded feedCore (see feedcore.go):
 // the connection settings and syncer config, subscriptions and how they are
 // built, DDL filtering, the fatal-error callback, Stop/Close teardown, flush
-// bookkeeping (FlushResidual and the FeedStats flush fields), the Flush /
+// bookkeeping (FlushResidual and the contract.FeedStats flush fields), the Flush /
 // FlushUnderTableLock / periodic-flush loops, and rows-event processing with
 // row dispatch through the parker.
 //
@@ -66,6 +66,12 @@ type gtidClient struct {
 	flushedGTID  mysql.GTIDSet
 	pendingSID   []byte
 	pendingGNO   int64
+	// pendingEventTime is the source timestamp of the pending GTID's
+	// GTIDEvent (unix seconds). promotePendingGTID publishes it with the
+	// GTID as bufferedEventTime. It is the group's first event time, so it
+	// can trail the group's commit by the transaction's duration: the
+	// applied lag it feeds errs toward reporting more lag, never less.
+	pendingEventTime int64
 }
 
 // NewGTIDClient constructs the GTID-backed change.Source. It mirrors
@@ -74,8 +80,9 @@ type gtidClient struct {
 // Most callers should use NewAutoClient instead, which selects between this
 // and the binlog client based on the server's GTID support (fresh runs) or
 // the checkpointed position's encoding (resumes).
-func NewGTIDClient(db *sql.DB, host string, username, password string, appl applier.Applier, config *ClientConfig) Source {
+func NewGTIDClient(db *sql.DB, host string, username, password string, appl applier.StreamedChangesWriter, config *ClientConfig) Source {
 	c := &gtidClient{}
+	c.recreate = c.recreateStreamer
 	c.configure(db, host, username, password, appl, config)
 	return c
 }
@@ -128,11 +135,11 @@ func (c *gtidClient) getPurgedGTIDSet(ctx context.Context) (mysql.GTIDSet, error
 func validateResumeGTIDSet(flushed, executed, purged mysql.GTIDSet) error {
 	if !flushed.Contain(purged) {
 		return fmt.Errorf("%w: requested GTID set does not cover @@GLOBAL.gtid_purged (purged=%s, requested=%s)",
-			ErrPositionNotFound, purged.String(), flushed.String())
+			contract.ErrPositionNotFound, purged.String(), flushed.String())
 	}
 	if !executed.Contain(flushed) {
 		return fmt.Errorf("%w: @@GLOBAL.gtid_executed does not contain the requested GTID set; the server never executed transactions the checkpoint records as applied (failover or restore from backup?), so the migration must restart fresh (executed=%s, requested=%s)",
-			ErrPositionNotFound, executed.String(), flushed.String())
+			contract.ErrPositionNotFound, executed.String(), flushed.String())
 	}
 	return nil
 }
@@ -150,7 +157,7 @@ func normalizeGTIDString(s string) string {
 
 // setBufferedGTID adds gtid to bufferedGTID under c.mu. The set grows
 // monotonically — there is no "rewind" in GTID semantics.
-func (c *gtidClient) setBufferedGTID(sid []byte, gno int64) {
+func (c *gtidClient) setBufferedGTID(sid []byte, gno int64, eventTime int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	u, err := uuid.FromBytes(sid)
@@ -160,6 +167,12 @@ func (c *gtidClient) setBufferedGTID(sid []byte, gno int64) {
 	}
 	if err := c.bufferedGTID.Update(u.String() + ":" + strconv.FormatInt(gno, 10)); err != nil {
 		c.logger.Error("failed to update buffered GTID set", "error", err)
+		return
+	}
+	// Published in the same critical section as the GTID; see
+	// feedCore.bufferedEventTime.
+	if eventTime > c.bufferedEventTime {
+		c.bufferedEventTime = eventTime
 	}
 }
 
@@ -202,11 +215,13 @@ func (c *gtidClient) promotePendingGTID() {
 	c.mu.Lock()
 	pendingSID := c.pendingSID
 	pendingGNO := c.pendingGNO
+	pendingEventTime := c.pendingEventTime
 	c.pendingSID = nil
 	c.pendingGNO = 0
+	c.pendingEventTime = 0
 	c.mu.Unlock()
 	if len(pendingSID) > 0 {
-		c.setBufferedGTID(pendingSID, pendingGNO)
+		c.setBufferedGTID(pendingSID, pendingGNO, pendingEventTime)
 	}
 }
 
@@ -259,7 +274,7 @@ func (c *gtidClient) CurrentPosition(ctx context.Context) (string, error) {
 // against the server's GTID state (see validateResumeGTIDSet), then
 // begins streaming as Start would.
 //
-// Parse failures are wrapped with ErrPositionNotFound. This matters
+// Parse failures are wrapped with contract.ErrPositionNotFound. This matters
 // because the most likely real-world parse failure is an operator
 // resuming a legacy file:offset checkpoint (binlog.000123:4567)
 // against the GTID client (or vice-versa). Without the wrap the
@@ -273,7 +288,7 @@ func (c *gtidClient) StartFromPosition(ctx context.Context, pos string) error {
 	}
 	parsed, err := mysql.ParseMysqlGTIDSet(normalizeGTIDString(pos))
 	if err != nil {
-		return fmt.Errorf("%w: StartFromPosition: cannot parse %q as a GTID set (legacy file:offset checkpoint?): %w", ErrPositionNotFound, pos, err)
+		return fmt.Errorf("%w: StartFromPosition: cannot parse %q as a GTID set (legacy file:offset checkpoint?): %w", contract.ErrPositionNotFound, pos, err)
 	}
 	c.mu.Lock()
 	c.flushedGTID = parsed
@@ -318,12 +333,13 @@ func (c *gtidClient) Start(ctx context.Context) error {
 	}
 	c.bufferedGTID = c.flushedGTID.Clone()
 	c.syncer = replication.NewBinlogSyncer(c.cfg)
-	// Clone to avoid data race
-	c.streamer, err = c.syncer.StartSyncGTID(c.flushedGTID.Clone())
+	// StartSyncGTID clones the set it is given (go-mysql v1.17.0+), so
+	// passing flushedGTID does not let the syncer mutate it.
+	c.streamer, err = c.syncer.StartSyncGTID(c.flushedGTID)
 	if err != nil {
 		c.syncer.Close()
 		c.syncer = nil
-		return fmt.Errorf("failed to start GTID binlog streamer: %w", err)
+		return fmt.Errorf("failed to start GTID binlog streamer: %w", c.explainConnectErr(err))
 	}
 	ctx, c.cancelFunc = context.WithCancel(ctx)
 	c.streamWG.Go(func() { c.readStream(ctx) })
@@ -348,22 +364,22 @@ func (c *gtidClient) recreateStreamer() error {
 	if c.syncer != nil {
 		c.syncer.Close()
 	}
-	resumeFrom := c.bufferedGTID.Clone()
 	c.syncer = replication.NewBinlogSyncer(c.cfg)
 	var err error
-	c.streamer, err = c.syncer.StartSyncGTID(resumeFrom)
+	c.streamer, err = c.syncer.StartSyncGTID(c.bufferedGTID)
 	if err != nil {
 		c.logger.Error("Failed to start GTID binlog streamer in recreateStreamer",
 			"error", err,
-			"gtid", resumeFrom.String(),
+			"gtid", c.bufferedGTID.String(),
 			"config", fmt.Sprintf("host=%s:%d user=%s", c.cfg.Host, c.cfg.Port, c.cfg.User))
-		return fmt.Errorf("failed to start GTID binlog streamer: %w", err)
+		return fmt.Errorf("failed to start GTID binlog streamer: %w", c.explainConnectErr(err))
 	}
 	// Drop any half-buffered transaction state — the new stream restarts
 	// at a transaction boundary so any pending {SID,GNO} from before the
 	// reconnect would be wrong to apply to a later XIDEvent.
 	c.pendingSID = nil
 	c.pendingGNO = 0
+	c.pendingEventTime = 0
 	return nil
 }
 
@@ -430,7 +446,7 @@ func (c *gtidClient) readStream(ctx context.Context) {
 						"total_attempts", recreateAttempts,
 						"recent_errors", recentErrors,
 						"is_closed", c.isClosed.Load())
-					c.fatalError(FatalReasonStreamError)
+					c.fatalError(contract.FatalReasonStreamError)
 					return
 				}
 
@@ -445,7 +461,7 @@ func (c *gtidClient) readStream(ctx context.Context) {
 					}
 				}
 
-				if recreateErr := c.recreateStreamer(); recreateErr != nil {
+				if recreateErr := c.recreate(); recreateErr != nil {
 					c.logger.Error("Failed to recreate GTID streamer", "error", recreateErr)
 					backoffDuration *= backoffMultiplier
 					if backoffDuration > maxBackoffDuration {
@@ -453,7 +469,6 @@ func (c *gtidClient) readStream(ctx context.Context) {
 					}
 				} else {
 					consecutiveErrors = 0
-					recreateAttempts = 0
 					backoffDuration = initialBackoffDuration
 				}
 				lastErrorTime = currentTime
@@ -477,6 +492,17 @@ func (c *gtidClient) readStream(ctx context.Context) {
 
 		if ev == nil {
 			continue
+		}
+		if c.received(ev) {
+			continue
+		}
+		// The stream has delivered, so the reconnects it took to get here
+		// were not a loop that never recovers: give the next incident the
+		// full budget. The events every dump opens with do not count, or a
+		// reconnect that fails right after them would refill the budget
+		// each time and never reach the fatal limit.
+		if !isDumpPreamble(ev) {
+			recreateAttempts = 0
 		}
 		// Hold here if a verification has parked the reader. The event is
 		// already read but not acted on, so nothing is consumed and lost;
@@ -507,6 +533,7 @@ func (c *gtidClient) readStream(ctx context.Context) {
 			c.mu.Lock()
 			c.pendingSID = append(c.pendingSID[:0], event.SID...)
 			c.pendingGNO = event.GNO
+			c.pendingEventTime = int64(ev.Header.Timestamp)
 			c.mu.Unlock()
 		case *replication.XIDEvent:
 			// Transaction commit (InnoDB). Promote the pending GTID
@@ -515,7 +542,7 @@ func (c *gtidClient) readStream(ctx context.Context) {
 		case *replication.RowsEvent:
 			if err = c.processRowsEvent(ev, event); err != nil {
 				c.logger.Error("fatal error processing GTID rows event", "error", err)
-				c.fatalError(FatalReasonStreamError)
+				c.fatalError(contract.FatalReasonStreamError)
 				return
 			}
 		case *replication.QueryEvent:
@@ -562,7 +589,7 @@ func (c *gtidClient) readStream(ctx context.Context) {
 			// version reshapes the group.
 			if ev.Header.EventType == replication.XA_PREPARE_LOG_EVENT {
 				c.logger.Error("fatal error processing GTID stream", "error", errXAUnsupported)
-				c.fatalError(FatalReasonUnsupportedXA)
+				c.fatalError(contract.FatalReasonUnsupportedXA)
 				return
 			}
 			c.logger.Debug("Received unknown event type", "type", ev.Header.EventType.String())
@@ -701,7 +728,7 @@ func (c *gtidClient) processTransactionPayload(e *replication.TransactionPayload
 // FlushUnderTableLock satisfies Source. See feedCore.flushUnderTableLock:
 // flush the in-flight delta, wait for the events the flush itself generated
 // to be ingested, then flush again so the resume coordinate covers those.
-func (c *gtidClient) FlushUnderTableLock(ctx context.Context, locks []*dbconn.TableLock) error {
+func (c *gtidClient) FlushUnderTableLock(ctx context.Context, locks []contract.TableLock) error {
 	return c.flushUnderTableLock(ctx, locks, c.flush, c.BlockWait)
 }
 
@@ -716,7 +743,7 @@ func (c *gtidClient) StartPeriodicFlush(ctx context.Context, interval time.Durat
 	c.startPeriodicFlush(ctx, interval, c.flush, "GTID changeset")
 }
 
-func (c *gtidClient) flush(ctx context.Context, underLock bool, locks []*dbconn.TableLock) error {
+func (c *gtidClient) flush(ctx context.Context, underLock bool, locks []contract.TableLock) error {
 	// Sampled before the flush starts: this is the batch size the flush is
 	// about to work through. GetDeltaLen takes no lock of its own, so it is
 	// called before acquiring c.mu.
@@ -724,6 +751,9 @@ func (c *gtidClient) flush(ctx context.Context, underLock bool, locks []*dbconn.
 	batch := c.GetDeltaLen()
 	c.mu.Lock()
 	newFlushedGTID := c.bufferedGTID.Clone()
+	// Published with bufferedGTID, so the pair describes the same
+	// transaction; see feedCore.bufferedEventTime.
+	newFlushedEventTime := c.bufferedEventTime
 	c.mu.Unlock()
 	allChangesFlushed := true
 	for _, subscription := range c.subs.Snapshot() {
@@ -749,6 +779,7 @@ func (c *gtidClient) flush(ctx context.Context, underLock bool, locks []*dbconn.
 			c.flushedGTID = newFlushedGTID
 		}
 		c.mu.Unlock()
+		advanceUnixSeconds(&c.flushedEventTime, newFlushedEventTime)
 	}
 	c.recordFlush(start, batch, allChangesFlushed)
 	return nil
@@ -778,11 +809,11 @@ func (c *gtidClient) countRotation(currentLogName, nextLogName string) string {
 // FeedStats satisfies Source. ForcedRotations is always zero: this
 // client never issues `FLUSH BINARY LOGS` — BlockWait polls
 // @@GLOBAL.gtid_executed instead of chasing a file offset.
-func (c *gtidClient) FeedStats() FeedStats {
+func (c *gtidClient) FeedStats() contract.FeedStats {
 	// Collected before c.mu is taken: these lock each subscription, and the
 	// subscriptions take c.mu on their flush paths.
-	var stats FeedStats
-	stats.MergeSubscriptions(c.subs.Snapshot())
+	var stats contract.FeedStats
+	MergeSubscriptionStats(&stats, c.subs.Snapshot())
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -791,6 +822,8 @@ func (c *gtidClient) FeedStats() FeedStats {
 	stats.LastFlushRows = c.lastFlushRows
 	stats.Rotations = c.rotations.Load()
 	stats.BufferedEventAt = eventTime(&c.lastEventTime)
+	stats.FlushedEventAt = eventTime(&c.flushedEventTime)
+	c.fillLiveness(&stats)
 	// Already under c.mu, which is what guards bufferedGTID.
 	if c.bufferedGTID != nil && !c.bufferedGTID.IsEmpty() {
 		stats.BufferedPosition = c.bufferedGTID.String()
@@ -837,10 +870,10 @@ func (c *gtidClient) blockWait(ctx context.Context, timeout time.Duration) error
 	}
 }
 
-// VerifyRowAtNextChange satisfies Source. The parker owns the ordering; all
+// VerifyRowAtNextChange satisfies ParkableSource. The parker owns the ordering; all
 // this supplies is the inner drain, which must not be Flush (see
 // RowParker.Verify).
-func (c *gtidClient) VerifyRowAtNextChange(ctx context.Context, watch RowWatch, verify RowVerifier) error {
+func (c *gtidClient) VerifyRowAtNextChange(ctx context.Context, watch contract.RowWatch, verify contract.RowVerifier) error {
 	return c.parker.Verify(ctx, watch, verify,
 		func(ctx context.Context) error { return c.flush(ctx, false, nil) },
 		c.AllChangesFlushed)

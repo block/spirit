@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/applier"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/utils"
@@ -81,7 +82,7 @@ import (
 // the normal path.
 
 type bufferedChange struct {
-	logicalRow  applier.LogicalRow
+	logicalRow  contract.LogicalRow
 	originalKey []any // preserve original typed key for watermark comparison
 }
 
@@ -91,7 +92,7 @@ type bufferedChange struct {
 // continue to work for non-memory-comparable PKs (#607).
 type queuedChange struct {
 	key        string
-	logicalRow applier.LogicalRow
+	logicalRow contract.LogicalRow
 	// originalKey is the typed PK tuple. Deletes need it to build the
 	// DELETE statement via the applier's type-aware path; upserts use
 	// logicalRow.RowImage instead, but we store it uniformly.
@@ -119,7 +120,13 @@ type bufferedMap struct {
 	// keep buffering (and deduping) while a flush's applier round
 	// trips are in flight. Lock order: flushMu before Mutex, never the
 	// reverse.
-	flushMu sync.Mutex
+	//
+	// It is a ctxMutex because a drain holds it for its whole dispatch
+	// budget, minutes under load, and a caller that bounds its own flush
+	// with a deadline must not wait past that deadline for someone else's
+	// drain to finish. Flush and SetWatermarkOptimization acquire it with
+	// their context.
+	flushMu ctxMutex
 
 	// flushConcurrency is the maximum number of applier batches a
 	// map-mode drain keeps in flight concurrently; <= 1 means serial.
@@ -143,7 +150,7 @@ type bufferedMap struct {
 	// bufferedMap stays source-agnostic and can be reused by alternative
 	// implementations (e.g. a VStream change.Source).
 	logger  *slog.Logger
-	applier applier.Applier // applier for writing changes to the target
+	applier applier.StreamedChangesWriter // writes changes to the target
 
 	table    *table.TableInfo
 	newTable *table.TableInfo
@@ -191,13 +198,13 @@ type bufferedMap struct {
 
 	watermarkOptimization bool
 	chunker               table.MappedChunker
-	// keyNoter is chunker's optional table.BufferedKeyNoter capability,
+	// keyNoter is chunker's optional contract.BufferedKeyNoter capability,
 	// asserted once at construction. When it is nil (a chunker that does
 	// not implement it), the subscription never applies the
 	// above-high-watermark discard: it could not tell the chunker which keys
 	// a flush may already have written ahead of the copier, so discarding a
 	// later change for such a key could leave a stale or phantom row.
-	keyNoter table.BufferedKeyNoter
+	keyNoter contract.BufferedKeyNoter
 
 	// closed is set by Close() to release any HasChanged caller parked on
 	// the soft memory limit. Without it, Client.Close() deadlocks on
@@ -311,7 +318,7 @@ type BufferedSubscriptionConfig struct {
 	NewTable *table.TableInfo
 
 	// Applier writes batched changes to the target. Required.
-	Applier applier.Applier
+	Applier applier.StreamedChangesWriter
 
 	// Chunker provides the watermark filter + column mapping. Required.
 	Chunker table.MappedChunker
@@ -412,10 +419,10 @@ func NewBufferedSubscription(cfg BufferedSubscriptionConfig) (Subscription, erro
 		batchSize:            cfg.BatchSize,
 		underLoad:            cfg.UnderLoad,
 	}
-	if noter, ok := cfg.Chunker.(table.BufferedKeyNoter); ok {
+	if noter, ok := cfg.Chunker.(contract.BufferedKeyNoter); ok {
 		sub.keyNoter = noter
 	} else if cfg.Chunker != nil {
-		logger.Warn("chunker does not implement table.BufferedKeyNoter; the above-high-watermark discard is disabled for this subscription",
+		logger.Warn("chunker does not implement contract.BufferedKeyNoter; the above-high-watermark discard is disabled for this subscription",
 			"table", cfg.CurrentTable.QuotedTableName, "chunker", fmt.Sprintf("%T", cfg.Chunker))
 	}
 	sub.cond = sync.NewCond(&sub.Mutex)
@@ -441,7 +448,7 @@ func sizeOfQueuedChange(c queuedChange) int64 {
 // copy path cuts chunklets by: deletes contribute their key tuple (the
 // DELETE ... IN element list), upserts their full row image (the
 // REPLACE ... VALUES list).
-func renderedBytesOfChange(lr applier.LogicalRow, originalKey []any) int64 {
+func renderedBytesOfChange(lr contract.LogicalRow, originalKey []any) int64 {
 	if lr.IsDeleted {
 		return int64(utils.EstimateRenderedRowSize(originalKey))
 	}
@@ -494,11 +501,11 @@ func (s *bufferedMap) LastDrainHitBudget() bool {
 // held for a whole drain, so taking it here would block the status block behind
 // a 20-minute flush, which is precisely the situation an operator is reading
 // the status block to diagnose.
-func (s *bufferedMap) FlushShapes() (effective, configured FlushShape) {
-	return FlushShape{
+func (s *bufferedMap) FlushShapes() (effective, configured contract.FlushShape) {
+	return contract.FlushShape{
 			Concurrency: s.effectiveFlushConcurrency(),
 			BatchSize:   s.effectiveBatchSize(),
-		}, FlushShape{
+		}, contract.FlushShape{
 			Concurrency: s.configuredFlushConcurrency(),
 			BatchSize:   s.configuredBatchSize(),
 		}
@@ -529,18 +536,19 @@ func (s *bufferedMap) overSoftLimitLocked() bool {
 	return s.softLimitChanges > 0 && s.lengthLocked() >= s.softLimitChanges
 }
 
-func (s *bufferedMap) Tables() []*table.TableInfo {
+func (s *bufferedMap) Tables() []contract.Table {
 	if s.newTable == nil {
 		// Move-flow subscriptions have no destination-side TableInfo (see
-		// BufferedSubscriptionConfig.NewTable). Omit the nil rather than
+		// BufferedSubscriptionConfig.NewTable). Omit it rather than
 		// returning [table, nil]: Tables() consumers — the DDL
 		// subscription-match loops in the binlog/GTID clients, and
 		// out-of-tree change.Source implementations routing row events per
-		// the Source interface contract — iterate and dereference the
-		// entries, and a nil entry panics the stream-reader goroutine.
-		return []*table.TableInfo{s.table}
+		// the Source interface contract — iterate the entries and call
+		// their methods, and a nil entry panics the stream-reader
+		// goroutine.
+		return []contract.Table{s.table}
 	}
-	return []*table.TableInfo{s.table, s.newTable}
+	return []contract.Table{s.table, s.newTable}
 }
 
 // ImmutableColumnOrdinal satisfies Subscription. The ordinal is derived
@@ -1012,9 +1020,9 @@ func (s *bufferedMap) HasChanged(key, row []any, deleted bool) {
 	// that readStream advances after processRowsEvent returns, so a
 	// concurrent flush cannot publish a flushedPos that skips this event.
 
-	logicalRow := applier.LogicalRow{RowImage: row}
+	logicalRow := contract.LogicalRow{RowImage: row}
 	if deleted {
-		logicalRow = applier.LogicalRow{IsDeleted: true}
+		logicalRow = contract.LogicalRow{IsDeleted: true}
 	}
 
 	if s.queueModeActive() {
@@ -1090,8 +1098,10 @@ func (s *bufferedMap) requestFlush() {
 // map/queue has entries when Flush runs. Both branches are still
 // handled defensively in case anything ever leaves the inactive store
 // non-empty.
-func (s *bufferedMap) Flush(ctx context.Context, underLock bool, locks []*dbconn.TableLock) (allChangesFlushed bool, err error) {
-	s.flushMu.Lock()
+func (s *bufferedMap) Flush(ctx context.Context, underLock bool, locks []contract.TableLock) (allChangesFlushed bool, err error) {
+	if err := s.flushMu.LockContext(ctx); err != nil {
+		return false, fmt.Errorf("wait for an in-progress flush: %w", err)
+	}
 	defer s.flushMu.Unlock()
 
 	// Publish why this drain fell short, however it returns. The clients' Flush
@@ -1190,7 +1200,7 @@ func (s *bufferedMap) Flush(ctx context.Context, underLock bool, locks []*dbconn
 type mapFlushBatch struct {
 	keys        []string
 	deleteKeys  [][]any
-	upsertRows  []applier.LogicalRow
+	upsertRows  []contract.LogicalRow
 	storedBytes int64
 }
 
@@ -1788,7 +1798,7 @@ func (s *bufferedMap) releaseAppliedBatch(snapshot map[string]bufferedChange, mu
 // that arrived during the drain.
 func (s *bufferedMap) drainQueueSnapshot(ctx context.Context, snapshot []queuedChange) ([]queuedChange, error) {
 	var deleteKeys [][]any
-	var upsertRows []applier.LogicalRow
+	var upsertRows []contract.LogicalRow
 	var batchBytes int64
 	segmentStart := 0 // index of the first snapshot entry in the current segment
 	applied := 0      // count of snapshot entries applied so far
@@ -1897,14 +1907,14 @@ func (s *bufferedMap) reattachLocked(snapshot map[string]bufferedChange, snapsho
 // filter would skip keys above the low watermark and leave them behind in the
 // store we are about to abandon. underLock (cutover) implies bypass for the
 // same reason.
-func (s *bufferedMap) flushMapLocked(ctx context.Context, underLock bool, locks []*dbconn.TableLock, bypassWatermark bool) (bool, error) {
+func (s *bufferedMap) flushMapLocked(ctx context.Context, underLock bool, locks []contract.TableLock, bypassWatermark bool) (bool, error) {
 	var deleteKeys [][]any
-	var upsertRows []applier.LogicalRow
+	var upsertRows []contract.LogicalRow
 	var keysFlushed []string
 	var batchBytes int64
 	allChangesFlushed := true
 
-	var locksToUse []*dbconn.TableLock
+	var locksToUse []contract.TableLock
 	if underLock {
 		locksToUse = locks
 	}
@@ -1970,8 +1980,8 @@ func (s *bufferedMap) flushMapLocked(ctx context.Context, underLock bool, locks 
 // per entry, in KeyColumns order).
 // If locks is non-empty, the operations are executed under the table
 // lock(s) — one lock per target server, matched to its target by the
-// applier (see applier.Applier.DeleteKeys for the contract).
-func (s *bufferedMap) flushBatch(ctx context.Context, deleteKeys [][]any, upsertRows []applier.LogicalRow, locks []*dbconn.TableLock) error {
+// applier (see applier.StreamedChangesWriter.DeleteKeys for the contract).
+func (s *bufferedMap) flushBatch(ctx context.Context, deleteKeys [][]any, upsertRows []contract.LogicalRow, locks []contract.TableLock) error {
 	if len(deleteKeys) == 0 && len(upsertRows) == 0 {
 		return nil
 	}
@@ -2021,17 +2031,17 @@ func (s *bufferedMap) flushBatch(ctx context.Context, deleteKeys [][]any, upsert
 // consecutive same-type operations into one applier call, e.g.
 // UPSERT<1>, UPSERT<2>, DELETE<3>, UPSERT<4> becomes
 // UpsertRows([1,2]); DeleteKeys([3]); UpsertRows([4]).
-func (s *bufferedMap) flushQueueLocked(ctx context.Context, underLock bool, locks []*dbconn.TableLock) error {
+func (s *bufferedMap) flushQueueLocked(ctx context.Context, underLock bool, locks []contract.TableLock) error {
 	if len(s.queue) == 0 {
 		return nil
 	}
-	var locksToUse []*dbconn.TableLock
+	var locksToUse []contract.TableLock
 	if underLock {
 		locksToUse = locks
 	}
 
 	var deleteKeys [][]any
-	var upsertRows []applier.LogicalRow
+	var upsertRows []contract.LogicalRow
 	var batchBytes int64
 	flushSegment := func() error {
 		if err := s.flushBatch(ctx, deleteKeys, upsertRows, locksToUse); err != nil {
@@ -2155,7 +2165,9 @@ func (s *bufferedMap) Close() {
 // ("only the active store may have entries afterwards") only holds if no
 // events can land in the outgoing store during the drain.
 func (s *bufferedMap) SetWatermarkOptimization(ctx context.Context, enabled bool) error {
-	s.flushMu.Lock()
+	if err := s.flushMu.LockContext(ctx); err != nil {
+		return fmt.Errorf("wait for an in-progress flush: %w", err)
+	}
 	defer s.flushMu.Unlock()
 	s.Lock()
 	defer s.Unlock()

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/spirit/pkg/parser/charset"
 	"github.com/block/spirit/pkg/parser/format"
 	"github.com/block/spirit/pkg/parser/types"
 )
@@ -368,14 +369,24 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteName(n.Schema.O)
 		ctx.WritePlain(".")
 	}
-	if n.Tp == FuncCallExprTypeGeneric {
+	switch {
+	case n.Tp == FuncCallExprTypeGeneric:
 		ctx.WriteName(n.FnName.O)
-	} else {
+	case n.restoresAsSyntax() && n.FnName.L == InsertFunc:
+		// The parser names the INSERT(str, pos, len, newstr) string function
+		// insert_func internally. MySQL only knows it as INSERT. A user
+		// function named insert_func is FuncCallExprTypeGeneric, handled above.
+		ctx.WriteKeyWord("INSERT")
+	default:
 		ctx.WriteKeyWord(n.FnName.O)
 	}
 
 	ctx.WritePlain("(")
-	switch n.FnName.L {
+	special := ""
+	if n.restoresAsSyntax() {
+		special = n.FnName.L
+	}
+	switch special {
 	case "convert":
 		if err := n.Args[0].Restore(ctx); err != nil {
 			return fmt.Errorf("an error occurred while restore FuncCastExpr.Expr: %w", err)
@@ -422,12 +433,13 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			ctx.WritePlain(" ")
 			fallthrough
 		case 2:
-			if expr, isValue := n.Args[1].(*ValueExpr); !isValue || expr.GetValue() != nil {
-				if err := n.Args[1].Restore(ctx); err != nil {
-					return fmt.Errorf("an error occurred while restore FuncCallExpr.Args[1]: %w", err)
-				}
-				ctx.WritePlain(" ")
+			// The grammar fills an omitted remstr with ' ', so Args[1] is
+			// always written: a NULL here is an explicit TRIM(NULL FROM x),
+			// whose result is NULL.
+			if err := n.Args[1].Restore(ctx); err != nil {
+				return fmt.Errorf("an error occurred while restore FuncCallExpr.Args[1]: %w", err)
 			}
+			ctx.WritePlain(" ")
 			ctx.WriteKeyWord("FROM ")
 			fallthrough
 		case 1:
@@ -470,7 +482,20 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 	return nil
 }
 
+// restoresAsSyntax reports whether the call is one the grammar built from a
+// built-in's own syntax (CONVERT(x USING cs), TRIM(... FROM ...), CHAR(...
+// USING cs), the DATE '...' literal, ...), whose FnName selects a special
+// restore. A generic call (a user function, or a quoted name that merely
+// matches one of those names) and a schema-qualified call are restored as
+// written, name(args), never through those rewrites.
+func (n *FuncCallExpr) restoresAsSyntax() bool {
+	return n.Tp != FuncCallExprTypeGeneric && n.Schema.L == ""
+}
+
 func (n *FuncCallExpr) customRestore(ctx *format.RestoreCtx) (bool, error) {
+	if !n.restoresAsSyntax() {
+		return false, nil
+	}
 	var specialLiteral string
 	switch n.FnName.L {
 	case DateLiteral:
@@ -486,6 +511,11 @@ func (n *FuncCallExpr) customRestore(ctx *format.RestoreCtx) (bool, error) {
 			return true, fmt.Errorf("an error occurred while restore FuncCallExpr.Expr: %w", err)
 		}
 		return true, nil
+	}
+	if n.FnName.L == CharFunc {
+		if done, err := n.restoreChar(ctx); done {
+			return true, err
+		}
 	}
 	if n.FnName.L == JSONMemberOf {
 		if len(n.Args) == 2 {
@@ -503,6 +533,50 @@ func (n *FuncCallExpr) customRestore(ctx *format.RestoreCtx) (bool, error) {
 		return true, (fmt.Errorf("incorrect parameter count in the call to native function 'json_memberof'"))
 	}
 	return false, nil
+}
+
+// restoreChar writes CHAR(N, ... [USING charset_name]). The parser names the
+// function char_func, which MySQL rejects, and appends the charset as a last
+// argument: a NULL value when there is no USING clause. A call without that
+// shape returns false so the caller restores it as written. A call whose
+// charset is not a known charset name is an error: it cannot be written as a
+// keyword, and restoring it as an ordinary call would change its meaning.
+func (n *FuncCallExpr) restoreChar(ctx *format.RestoreCtx) (bool, error) {
+	if n.Schema.L != "" || len(n.Args) < 2 {
+		return false, nil
+	}
+	last := len(n.Args) - 1
+	csArg, ok := n.Args[last].(*ValueExpr)
+	if !ok {
+		return false, nil
+	}
+	name, isString := csArg.GetValue().(string)
+	if csArg.GetValue() != nil && !isString {
+		return false, nil
+	}
+	// The charset is written as a keyword, so it must be a real charset name,
+	// never an arbitrary string.
+	if isString {
+		if _, err := charset.GetCharsetInfo(name); err != nil {
+			return true, fmt.Errorf("an error occurred while restore FuncCallExpr.(CHAR): unknown character set %q: %w", name, err)
+		}
+	}
+	ctx.WriteKeyWord("CHAR")
+	ctx.WritePlain("(")
+	for i, arg := range n.Args[:last] {
+		if i != 0 {
+			ctx.WritePlain(", ")
+		}
+		if err := arg.Restore(ctx); err != nil {
+			return true, fmt.Errorf("an error occurred while restore FuncCallExpr.(CHAR).Args[%d]: %w", i, err)
+		}
+	}
+	if isString {
+		ctx.WriteKeyWord(" USING ")
+		ctx.WriteKeyWord(name)
+	}
+	ctx.WritePlain(")")
+	return true, nil
 }
 
 // Accept implements Node interface.
@@ -902,9 +976,11 @@ func (n *AggregateFuncExpr) Restore(ctx *format.RestoreCtx) error {
 		// The grammar only accepts `SEPARATOR stringLit` without a charset
 		// introducer, so restore the separator literal without one even though
 		// it carries the connection charset/collation.
-		separatorCtx := *ctx
-		separatorCtx.Flags |= format.RestoreStringWithoutCharset
-		if err := n.Args[len(n.Args)-1].Restore(&separatorCtx); err != nil {
+		flags := ctx.Flags
+		ctx.Flags |= format.RestoreStringWithoutCharset
+		err := n.Args[len(n.Args)-1].Restore(ctx)
+		ctx.Flags = flags
+		if err != nil {
 			return fmt.Errorf("an error occurred while restore AggregateFuncExpr.Args SEPARATOR: %w", err)
 		}
 	default:

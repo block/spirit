@@ -13,6 +13,13 @@
 
 package parser
 
+import (
+	"strings"
+
+	"github.com/block/spirit/pkg/parser/ast"
+	"github.com/block/spirit/pkg/parser/charset"
+)
+
 func isLetter(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
 }
@@ -888,40 +895,52 @@ var hintedTokens = map[int]struct{}{
 
 var hintTokenMap = map[string]int{
 	// MySQL 8.0 hint names
-	"JOIN_FIXED_ORDER":      hintJoinFixedOrder,
-	"JOIN_ORDER":            hintJoinOrder,
-	"JOIN_PREFIX":           hintJoinPrefix,
-	"JOIN_SUFFIX":           hintJoinSuffix,
-	"BKA":                   hintBKA,
-	"NO_BKA":                hintNoBKA,
-	"BNL":                   hintBNL,
-	"NO_BNL":                hintNoBNL,
-	"HASH_JOIN":             hintHashJoin,
-	"NO_HASH_JOIN":          hintNoHashJoin,
-	"MERGE":                 hintMerge,
-	"NO_MERGE":              hintNoMerge,
-	"INDEX_MERGE":           hintIndexMerge,
-	"NO_INDEX_MERGE":        hintNoIndexMerge,
-	"MRR":                   hintMRR,
-	"NO_MRR":                hintNoMRR,
-	"NO_ICP":                hintNoICP,
-	"NO_RANGE_OPTIMIZATION": hintNoRangeOptimization,
-	"SKIP_SCAN":             hintSkipScan,
-	"NO_SKIP_SCAN":          hintNoSkipScan,
-	"SEMIJOIN":              hintSemijoin,
-	"NO_SEMIJOIN":           hintNoSemijoin,
-	"ORDER_INDEX":           hintOrderIndex,
-	"NO_ORDER_INDEX":        hintNoOrderIndex,
-	"MAX_EXECUTION_TIME":    hintMaxExecutionTime,
-	"SET_VAR":               hintSetVar,
-	"RESOURCE_GROUP":        hintResourceGroup,
-	"QB_NAME":               hintQBName,
+	"JOIN_FIXED_ORDER":              hintJoinFixedOrder,
+	"JOIN_ORDER":                    hintJoinOrder,
+	"JOIN_PREFIX":                   hintJoinPrefix,
+	"JOIN_SUFFIX":                   hintJoinSuffix,
+	"BKA":                           hintBKA,
+	"NO_BKA":                        hintNoBKA,
+	"BNL":                           hintBNL,
+	"NO_BNL":                        hintNoBNL,
+	"HASH_JOIN":                     hintHashJoin,
+	"NO_HASH_JOIN":                  hintNoHashJoin,
+	"MERGE":                         hintMerge,
+	"NO_MERGE":                      hintNoMerge,
+	"INDEX_MERGE":                   hintIndexMerge,
+	"NO_INDEX_MERGE":                hintNoIndexMerge,
+	"MRR":                           hintMRR,
+	"NO_MRR":                        hintNoMRR,
+	"NO_ICP":                        hintNoICP,
+	"NO_RANGE_OPTIMIZATION":         hintNoRangeOptimization,
+	"SKIP_SCAN":                     hintSkipScan,
+	"NO_SKIP_SCAN":                  hintNoSkipScan,
+	"SEMIJOIN":                      hintSemijoin,
+	"NO_SEMIJOIN":                   hintNoSemijoin,
+	"ORDER_INDEX":                   hintOrderIndex,
+	"NO_ORDER_INDEX":                hintNoOrderIndex,
+	"MAX_EXECUTION_TIME":            hintMaxExecutionTime,
+	"DERIVED_CONDITION_PUSHDOWN":    hintDerivedCondPushdown,
+	"NO_DERIVED_CONDITION_PUSHDOWN": hintNoDerivedCondPushdown,
+	"GROUP_INDEX":                   hintGroupIndex,
+	"NO_GROUP_INDEX":                hintNoGroupIndex,
+	"INDEX":                         hintIndex,
+	"NO_INDEX":                      hintNoIndex,
+	"JOIN_INDEX":                    hintJoinIndex,
+	"NO_JOIN_INDEX":                 hintNoJoinIndex,
+	"SUBQUERY":                      hintSubquery,
+	"SET_VAR":                       hintSetVar,
+	"RESOURCE_GROUP":                hintResourceGroup,
+	"QB_NAME":                       hintQBName,
 
 	// SEMIJOIN() strategies
 	"DUPSWEEDOUT":     hintDupsWeedOut,
 	"FIRSTMATCH":      hintFirstMatch,
 	"LOOSESCAN":       hintLooseScan,
 	"MATERIALIZATION": hintMaterialization,
+
+	// SUBQUERY() strategies (besides MATERIALIZATION)
+	"INTOEXISTS": hintIntoExists,
 }
 
 func (s *Scanner) isTokenIdentifier(lit string, offset int) int {
@@ -970,4 +989,84 @@ func (s *Scanner) isTokenIdentifier(lit string, offset int) int {
 		tok = windowFuncTokenMap[string(data)]
 	}
 	return tok
+}
+
+// genericFuncCallType picks the FuncCallExprType of an unqualified call
+// name(...) that came through the generic function rule. The lexer turns an
+// unquoted keyword into its own token, so a name that is a keyword here was
+// written quoted (`trim`(1) is a stored function call, not TRIM), or with a
+// space before the parenthesis. A name must also be restored quoted when
+// written bare it would scan as something other than an identifier: a
+// keyword, a window function name (RANK, LAG, OVER, ...), a charset
+// introducer (_utf8mb4, _binary, ...), a name with characters outside an
+// unquoted identifier, or one of the parser's internal function names
+// (insert_func, char_func, ...). Those calls are FuncCallExprTypeGeneric and
+// restore as a quoted name. Any other name is a plain identifier, which may
+// name a MySQL built-in (ABS, CONCAT, ...). MySQL treats a quoted built-in
+// name as a stored function, so those stay FuncCallExprTypeKeyword and
+// restore unquoted.
+//
+// Known limit: the AST does not record whether a name was quoted, so `abs`(1)
+// (a stored function in MySQL) restores as ABS(1) (the built-in), while
+// `now`(1), whose name is a keyword here, stays quoted. Quoting every
+// built-in name would be worse: it would turn the built-in ABS(1) into a
+// stored function call.
+func genericFuncCallType(name string) ast.FuncCallExprType {
+	upper := strings.ToUpper(name)
+	_, isBtFunc := btFuncTokenMap[upper]
+	_, isWindowFunc := windowFuncTokenMap[upper]
+	if isInTokenMap(upper) || isBtFunc || isWindowFunc ||
+		mysqlReservedNotInTokenMap[upper] || scansAsCharsetIntroducer(name) ||
+		!isPlainFuncName(name) {
+		return ast.FuncCallExprTypeGeneric
+	}
+	switch strings.ToLower(name) {
+	case ast.InsertFunc, ast.CharFunc, ast.JSONMemberOf:
+		return ast.FuncCallExprTypeGeneric
+	}
+	return ast.FuncCallExprTypeKeyword
+}
+
+// mysqlReservedNotInTokenMap holds the MySQL 8.0 reserved words that tokenMap
+// does not contain, so they scan as plain identifiers here. MySQL rejects them
+// unquoted as a function name, so a call to one must be restored quoted. They
+// are deliberately not added to the grammar's reserved set, which would change
+// what parses; this set is used only by genericFuncCallType.
+var mysqlReservedNotInTokenMap = map[string]bool{
+	"ACCESSIBLE":                    true,
+	"ASENSITIVE":                    true,
+	"CUBE":                          true,
+	"INSENSITIVE":                   true,
+	"IO_AFTER_GTIDS":                true,
+	"IO_BEFORE_GTIDS":               true,
+	"MASTER_BIND":                   true,
+	"MASTER_SSL_VERIFY_SERVER_CERT": true,
+	"READ_WRITE":                    true,
+	"SENSITIVE":                     true,
+	"SPECIFIC":                      true,
+}
+
+// scansAsCharsetIntroducer reports whether the scanner reads name as a charset
+// introducer: '_' followed by a known charset name.
+func scansAsCharsetIntroducer(name string) bool {
+	if !strings.HasPrefix(name, "_") {
+		return false
+	}
+	cs, _ := charset.GetCharsetInfo(name[1:])
+	return cs != nil
+}
+
+// isPlainFuncName reports whether name is written as an unquoted identifier:
+// ASCII letters, digits, '_' and '$', not starting with a digit.
+func isPlainFuncName(name string) bool {
+	if name == "" || isDigit(name[0]) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !isLetter(c) && !isDigit(c) && c != '_' && c != '$' {
+			return false
+		}
+	}
+	return true
 }

@@ -162,7 +162,7 @@ func periodicFlushStopping(ctx context.Context) bool {
 
 // recordEventTime advances dst to the wall-clock timestamp carried in a binlog
 // event header, which is when the source committed that transaction. Both
-// clients call it once per event read; see FeedStats.BufferedEventAt for what
+// clients call it once per event read; see contract.FeedStats.BufferedEventAt for what
 // the number is for.
 //
 // Two guards, both load-bearing:
@@ -181,7 +181,13 @@ func recordEventTime(dst *atomic.Int64, headerTimestamp uint32) {
 	if headerTimestamp == 0 {
 		return
 	}
-	secs := int64(headerTimestamp)
+	advanceUnixSeconds(dst, int64(headerTimestamp))
+}
+
+// advanceUnixSeconds moves dst forward to secs, and never backwards. dst
+// starts at zero ("nothing seen yet") and every secs is >= 0, so a zero secs
+// never moves it.
+func advanceUnixSeconds(dst *atomic.Int64, secs int64) {
 	for {
 		prev := dst.Load()
 		if secs <= prev {

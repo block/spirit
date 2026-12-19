@@ -341,3 +341,29 @@ func captureStdout(t *testing.T, fn func()) string {
 	require.NoError(t, r.Close())
 	return string(out)
 }
+
+// TestDiff_DroppedTableGetsNoFindings verifies that changes which drop a table
+// raise no finding about it: the table is not in the schema they leave, so
+// advice on how to change it does not apply. The table's own defect, a float
+// column, would be reported if the changes altered the table instead.
+func TestDiff_DroppedTableGetsNoFindings(t *testing.T) {
+	source := parseCreateTables(t,
+		`CREATE TABLE legacy_events (
+			id bigint unsigned NOT NULL AUTO_INCREMENT,
+			amount float DEFAULT NULL,
+			PRIMARY KEY (id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`,
+	)
+
+	alter, err := loadAlterChanges([]string{"ALTER TABLE legacy_events ADD COLUMN note varchar(32) DEFAULT NULL"})
+	require.NoError(t, err)
+	violations, err := RunLinters(source, alter, Config{LintOnlyChanges: true})
+	require.NoError(t, err)
+	require.NotEmpty(t, filterByLinter(violations, "has_float"), "an altered table keeps its findings")
+
+	drop, err := loadAlterChanges([]string{"DROP TABLE legacy_events"})
+	require.NoError(t, err)
+	violations, err = RunLinters(source, drop, Config{LintOnlyChanges: true})
+	require.NoError(t, err)
+	require.Empty(t, filterByLinter(violations, "has_float"), "a dropped table gets no findings")
+}

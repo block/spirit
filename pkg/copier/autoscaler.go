@@ -79,7 +79,7 @@ import (
 // arbitrates, so transient chunk-size swings (one huge chunk momentarily
 // draining or flooding the queue) don't flap the controller between sides.
 const (
-	// acQueueStarvedOccupancy is the occupancy (QueueDepth/QueueCap) at or
+	// acQueueStarvedOccupancy is the occupancy (applier.Stats.Occupancy) at or
 	// below which the queue reads as starved, provided queue-wait is also
 	// near zero — an empty queue alone is ambiguous while writers are still
 	// chewing through in-flight work.
@@ -187,6 +187,11 @@ type autoScaler struct {
 	reader                        readScaler
 	stats                         statsProvider
 	readMin, readMax, readCurrent int
+	// independentReads selects the independent law (AutoscaleConfig.
+	// IndependentReads): the read pool scales on the queue alone, under its
+	// own readGate, and utilization moves only the write pool through gate.
+	independentReads bool
+	readGate         autoscale.Gate
 	// queueState / queueStateTicks implement the anti-flap persistence: the
 	// most recently observed state and how many consecutive ticks it has
 	// held. See observeQueue.
@@ -195,18 +200,19 @@ type autoScaler struct {
 }
 
 // newAutoScaler builds a controller. start is the resolved write-thread count
-// (the applier was started at this value); maxThreads is the cap. The minimum
-// is always 1 so the copy keeps making progress. Requiring a GradualThrottler
+// (the applier was started at this value); minThreads and maxThreads bound it.
+// A minThreads below 1 means 1, so the copy keeps making progress. Requiring a GradualThrottler
 // (not just a Throttler) is what guarantees there is a continuous signal to
 // control on — the caller asserts for it and skips autoscaling otherwise.
-func newAutoScaler(t throttler.GradualThrottler, s writeScaler, start, maxThreads int, logger *slog.Logger, sink metrics.Sink) *autoScaler {
+func newAutoScaler(t throttler.GradualThrottler, s writeScaler, minThreads, start, maxThreads int, logger *slog.Logger, sink metrics.Sink) *autoScaler {
+	minThreads = max(1, min(minThreads, start))
 	if maxThreads < start {
 		maxThreads = start
 	}
 	return &autoScaler{
 		throttler:   t,
 		scaler:      s,
-		min:         1,
+		min:         minThreads,
 		max:         maxThreads,
 		current:     start,
 		logger:      logger,
@@ -257,9 +263,18 @@ func (a *autoScaler) run(ctx context.Context) {
 // The balanced-hold means a stably balanced pipeline stops growing even with
 // utilization headroom — deliberate for now; revisit if soak shows a stuck
 // equilibrium below the achievable throughput.
+//
+// This law assumes the readers load the server utilization describes. When
+// they do not (AutoscaleConfig.IndependentReads), tickIndependent runs
+// instead.
 func (a *autoScaler) tick(ctx context.Context) {
 	util := a.throttler.Utilization()
 	queue := a.observeQueue()
+	if a.reader != nil && a.independentReads {
+		a.tickIndependent(util, queue)
+		a.emit(ctx, util)
+		return
+	}
 	// The zone law and the cooldown gating are autoscale.Gate's; what remains
 	// here is apportioning the permitted move between the two pools. The copier
 	// supplies no veto — the queue is an arbiter, not a signal of its own, and it
@@ -330,6 +345,77 @@ func (a *autoScaler) tick(ctx context.Context) {
 	a.emit(ctx, util)
 }
 
+// tickIndependent is tick under the independent law, for readers that read
+// servers the throttler does not watch (AutoscaleConfig.IndependentReads).
+// Utilization describes only the writers' servers there, so it moves only the
+// write pool, and the queue alone scales the read pool:
+//
+//	write pool (gate):      util >= panic  halve
+//	                        util >= high   shed 1
+//	                        util < low     +1 if the queue is full, else hold
+//	read pool (readGate):   util >= panic or throttler tripped  hold
+//	                        starved        +1
+//	                        full           shed 1
+//	                        balanced       hold
+//
+// While the throttler is tripped the readers wait in BlockWait, so the queue
+// drains and reads as starved without saying anything about the readers; a
+// halve fills it for the same reason. The read pool then holds, neither
+// growing into the stop nor shedding readers the writers will need once it
+// clears. The two pools keep
+// separate cooldowns because they no longer share a signal: a reader added on
+// a starved queue says nothing about whether the writers' servers have room.
+func (a *autoScaler) tickIndependent(util float64, queue queueState) {
+	zone := autoscale.Classify(util)
+	writePlan := a.gate.Decide(autoscale.Inputs{Zone: zone})
+	wrote := true
+	switch writePlan {
+	case autoscale.PlanHalve:
+		a.setWrite(autoscale.CeilDiv(a.current, 2))
+	case autoscale.PlanShed, autoscale.PlanShedVeto:
+		a.setWrite(a.current - 1)
+	case autoscale.PlanGrow, autoscale.PlanRecover:
+		if queue == queueFull {
+			a.setWrite(a.current + 1)
+		} else {
+			wrote = false
+		}
+	case autoscale.PlanNone:
+		wrote = false
+	}
+	if wrote {
+		a.gate.Applied(writePlan)
+	} else {
+		a.gate.Idle()
+	}
+
+	// The queue says nothing about the readers while the writers' servers
+	// halve or stop them: it drains with the readers parked in BlockWait and
+	// fills with the writers halved. The read pool holds through both.
+	readZone := autoscale.Hold
+	if zone != autoscale.Halve && !a.throttler.IsThrottled() {
+		switch queue {
+		case queueStarved:
+			readZone = autoscale.Grow
+		case queueFull:
+			readZone = autoscale.Shed
+		case queueBalanced:
+		}
+	}
+	readPlan := a.readGate.Decide(autoscale.Inputs{Zone: readZone})
+	switch readPlan {
+	case autoscale.PlanGrow:
+		a.setRead(a.readCurrent + 1)
+	case autoscale.PlanShed:
+		a.setRead(a.readCurrent - 1)
+	case autoscale.PlanNone, autoscale.PlanHalve, autoscale.PlanShedVeto, autoscale.PlanRecover:
+		// The read inputs carry no veto, no recovery and no Halve zone.
+		a.readGate.Idle()
+		return
+	}
+	a.readGate.Applied(readPlan)
+}
+
 // observeQueue samples the applier queue, folds it into the persistence
 // tracking, and returns the state the controller may arbitrate on this tick:
 // the observed state once it has held acQueueStatePersistTicks consecutive
@@ -360,7 +446,12 @@ func classifyQueue(s applier.Stats) queueState {
 	if s.QueueCap <= 0 {
 		return queueBalanced
 	}
-	occupancy := float64(s.QueueDepth) / float64(s.QueueCap)
+	// The fullest shard's buffer, not the summed queue: Apply blocks on the
+	// first full buffer, so a write-limited shard stops the readers while the
+	// summed queue of a many-target move reads nearly empty, and its writers
+	// would never grow. For starvation it is the stricter test too: readers
+	// are the bottleneck only when even the fullest buffer is nearly empty.
+	occupancy := s.Occupancy()
 	switch {
 	case occupancy <= acQueueStarvedOccupancy && s.QueueWaitP90 < acQueueWaitEpsilon:
 		return queueStarved

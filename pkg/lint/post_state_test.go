@@ -435,3 +435,33 @@ func TestNewTablesInChanges_FollowsRename(t *testing.T) {
 	}
 	require.Equal(t, map[string]bool{"t2": true}, newTablesInChanges(changes))
 }
+
+// TestPostState_DropTable verifies that a table the changes drop is not in the
+// post-state, including every table a single DROP TABLE names.
+func TestPostState_DropTable(t *testing.T) {
+	existing := parseTables(t,
+		"CREATE TABLE orders (id INT PRIMARY KEY)",
+		"CREATE TABLE legacy_events (id INT PRIMARY KEY)",
+		"CREATE TABLE legacy_jobs (id INT PRIMARY KEY)",
+	)
+
+	drop, err := statement.New("DROP TABLE legacy_events, LEGACY_JOBS")
+	require.NoError(t, err)
+
+	post := PostState(existing, drop)
+	require.Len(t, post, 1)
+	require.Equal(t, "orders", post[0].TableName)
+}
+
+// TestPostState_DropTableNotInExisting verifies that dropping a table the
+// existing schema does not hold leaves the post-state unchanged.
+func TestPostState_DropTableNotInExisting(t *testing.T) {
+	existing := parseTables(t, "CREATE TABLE orders (id INT PRIMARY KEY)")
+
+	drop, err := statement.New("DROP TABLE IF EXISTS legacy_events")
+	require.NoError(t, err)
+
+	post := PostState(existing, drop)
+	require.Len(t, post, 1)
+	require.Equal(t, "orders", post[0].TableName)
+}

@@ -19,9 +19,11 @@ import (
 	"github.com/block/spirit/pkg/checkpoint"
 	"github.com/block/spirit/pkg/checksum"
 	"github.com/block/spirit/pkg/concurrency"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/copier"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
+	"github.com/block/spirit/pkg/host"
 	"github.com/block/spirit/pkg/metrics"
 	parsermysql "github.com/block/spirit/pkg/parser/mysql"
 	"github.com/block/spirit/pkg/runtime"
@@ -76,6 +78,9 @@ type Runner struct {
 	// because CI has no Aurora to probe.
 	buildAurora func(context.Context, throttler.AuroraSetup) (throttler.AuroraResult, error)
 	auroraVCPUs func(context.Context, *sql.DB) (int, error)
+	// sourceVCPUs reads a source's vCPU count when the readers read only the
+	// sources; nil is concurrency.Request.SourceVCPUs' default. Tests replace it.
+	sourceVCPUs func(context.Context, *sql.DB) (int, error)
 
 	sourceUUID string // server owning file:position checkpoints
 	sync       *Sync
@@ -103,6 +108,26 @@ type Runner struct {
 	// callers as Progress().Resume, which they poll from their own goroutine
 	// while setup is still writing it.
 	resuming atomic.Bool
+
+	// checksumResume is the verification state read from the checkpoint this
+	// run resumed from: the zero value on a fresh sync, or when there is
+	// nothing it may resume (see resumableChecksumCheckpoint). runChecksum
+	// opens the checker at its watermark, in its phase. Set during setup,
+	// before any goroutine that reads it starts. See checksum_checkpoint.go.
+	checksumResume checksumCheckpoint
+	// checksumState is the verification state the checkpoint records. While
+	// checksumLive is set its watermark is replaced by the live checker's
+	// progress. Both are guarded by checkpointMu.
+	checksumState checksumCheckpoint
+	checksumLive  bool
+	// checkpointMu serializes checkpoint writes against checksum phase
+	// changes, so a periodic write still in flight cannot land after a phase
+	// change and record the phase before it.
+	checkpointMu sync.Mutex
+	// carriedFirstCleanPassAt is the clean pass a resumed continuous phase
+	// carries from the run that achieved it. ChecksumStats reports it as the
+	// run's own. Guarded by progMu.
+	carriedFirstCleanPassAt time.Time
 
 	status status.Tracker
 
@@ -219,9 +244,20 @@ func (r *Runner) replClientConfig() *change.ClientConfig {
 func (r *Runner) runCopy(ctx context.Context) error {
 	defer runtime.RecordCopyCompleted(&r.status, r.copier, r.copyRowsAtResume)
 	return r.status.DoContext(ctx, status.CopyRows, func() error {
-		r.logger.Info("Starting copy", "resuming", r.resuming.Load())
-		if err := r.copier.Run(ctx); err != nil {
-			return fmt.Errorf("copy failed: %w", err)
+		// A checkpoint that carries checksum state was written by a run that
+		// had finished its copy: verification only starts once the copy has.
+		// Re-copying the chunks around the copier watermark would race the
+		// feed (a row read by the copier, then deleted by an event the feed
+		// applies first, is inserted back) inside a range the resumed
+		// verification skips as already verified. move skips a finished copy
+		// for the same reason.
+		if r.checksumResume.Phase != "" {
+			r.logger.Info("Copy already complete; resuming verification", "checksum_phase", r.checksumResume.Phase)
+		} else {
+			r.logger.Info("Starting copy", "resuming", r.resuming.Load())
+			if err := r.copier.Run(ctx); err != nil {
+				return fmt.Errorf("copy failed: %w", err)
+			}
 		}
 		if !r.resuming.Load() {
 			if err := r.replClient.SetWatermarkOptimization(ctx, false); err != nil {
@@ -301,6 +337,16 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 	// never fires).
 	r.targetDBConfig = dbconn.NewDBConfig()
 	r.sync.ApplyTo(r.targetDBConfig)
+	// A DSN's own requirePQTLS is enforced by the driver on its SQL
+	// connections, but the binlog client takes its TLS config from
+	// sourceDBConfig (and the target's other pools from targetDBConfig), so
+	// carry it there before any connection or client is built.
+	if dbconn.DSNRequiresPQTLS(r.sync.SourceDSN) {
+		r.sourceDBConfig.RequirePQTLS = true
+	}
+	if dbconn.DSNRequiresPQTLS(r.sync.TargetDSN) {
+		r.targetDBConfig.RequirePQTLS = true
+	}
 
 	// Open the source SQL connection. Even when the change feed is an
 	// injected non-MySQL source, spirit still needs SQL access to the
@@ -525,7 +571,10 @@ func (r *Runner) runContinuous(ctx context.Context) error {
 // FirstCleanPass — and then verifies continuously with RunContinuous until ctx
 // is cancelled or a permanent failure surfaces. RunContinuous never repairs: a
 // divergence it confirms after the first clean pass stops the sync with
-// checksum.ErrPermanentDivergence. Sync always picks the lockless algorithm: it reads at
+// checksum.ErrPermanentDivergence. A resumed run continues whichever of the two
+// the previous run had in progress, from its checkpointed watermark; one that
+// resumes continuous verification skips Run and fires FirstCleanPass at once
+// (see checksum_checkpoint.go). Sync always picks the lockless algorithm: it reads at
 // READ COMMITTED with no table lock and no TrxPool, which is the only one that
 // can run against a live system indefinitely. See pkg/checksum/lockless.go for
 // the convergence model.
@@ -534,10 +583,21 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("build lockless-checksum chunker: %w", err)
 	}
-	if err := chunker.Open(); err != nil {
-		return fmt.Errorf("open lockless-checksum chunker: %w", err)
+	// A closure, because an unusable checkpointed watermark replaces the
+	// chunker below.
+	defer func() { utils.CloseAndLog(chunker) }()
+	// On a resume, verification continues the pass the previous run had in
+	// progress, from the prefix it had verified; the checker opens the chunker
+	// there. Otherwise it starts at the beginning. See checksum_checkpoint.go
+	// for why that prefix is still evidence.
+	resume := r.checksumResume
+	config := r.checksumConfig()
+	config.Watermark = resume.Watermark
+	if config.Watermark == "" {
+		if err := chunker.Open(); err != nil {
+			return fmt.Errorf("open lockless-checksum chunker: %w", err)
+		}
 	}
-	defer utils.CloseAndLog(chunker)
 
 	// Restart the applier before the recopier touches it. The copier
 	// stops the applier when the initial copy finishes (see buffered.go:
@@ -564,7 +624,25 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 		}
 	}()
 
-	built, err := checksum.NewChecker([]*sql.DB{r.source.db}, chunker, []change.Source{r.replClient}, r.checksumConfig())
+	built, err := checksum.NewChecker([]*sql.DB{r.source.db}, chunker, []change.Source{r.replClient}, config)
+	if err != nil && config.Watermark != "" {
+		// A watermark the chunker cannot open (a table whose key changed, say)
+		// costs a full verification, not the sync: start the repairing
+		// verification from the beginning, and record that, so the next run
+		// does not fail on the same watermark.
+		r.logger.Warn("lockless checksum: cannot open the checkpointed watermark; verifying from the beginning", "error", err)
+		utils.CloseAndLog(chunker)
+		resume = checksumCheckpoint{}
+		r.setChecksumState(ctx, checksumCheckpoint{Phase: checksumPhaseInitial}, false)
+		if chunker, err = r.buildLocklessChunker(); err != nil {
+			return fmt.Errorf("build lockless-checksum chunker: %w", err)
+		}
+		if err := chunker.Open(); err != nil {
+			return fmt.Errorf("open lockless-checksum chunker: %w", err)
+		}
+		config.Watermark = ""
+		built, err = checksum.NewChecker([]*sql.DB{r.source.db}, chunker, []change.Source{r.replClient}, config)
+	}
 	if err != nil {
 		return fmt.Errorf("construct lockless checker: %w", err)
 	}
@@ -576,10 +654,22 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	// Publish the checker so accessors (FirstCleanPass,
 	// ChecksumStats) can observe state from other goroutines. Close
 	// locklessReadyCh exactly once, so callers can block on it.
+	phase := resume.Phase
+	if phase == "" {
+		phase = checksumPhaseInitial
+	}
 	r.progMu.Lock()
 	r.locklessChecker = checker
+	if phase == checksumPhaseContinuous {
+		r.carriedFirstCleanPassAt = resume.FirstCleanPassAt
+	}
 	r.progMu.Unlock()
 	r.locklessCheckerInitOnce.Do(func() { close(r.locklessReadyCh) })
+	// From here the checkpoint records the checker's progress in this phase.
+	r.checkpointMu.Lock()
+	r.checksumState = checksumCheckpoint{Phase: phase, FirstCleanPassAt: resume.FirstCleanPassAt}
+	r.checksumLive = true
+	r.checkpointMu.Unlock()
 
 	// Forward the checker's first-clean-pass signal to the Runner-owned
 	// channel that the FirstCleanPass accessor returns. This decouples
@@ -595,19 +685,53 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 		}
 	}()
 
-	// Initial verification repairs; it returns once a pass is clean.
-	if err := checker.Run(ctx); err != nil {
-		return err
+	if phase == checksumPhaseContinuous {
+		// A pass was clean in an earlier run and nothing has diverged since:
+		// skip the repairing Run and continue the continuous pass. The
+		// clean pass it carries is this run's clean pass too.
+		r.firstCleanPassInitOnce.Do(func() { close(r.firstCleanPassCh) })
+		r.logger.Info("lockless checksum: resuming continuous verification; the earlier clean pass still holds",
+			"first_clean_pass_at", resume.FirstCleanPassAt, "at_watermark", resume.Watermark != "")
+	} else {
+		if resume.Watermark != "" {
+			r.logger.Info("lockless checksum: resuming the initial verification at the checkpointed watermark")
+		}
+		// Initial verification repairs; it returns once a pass is clean.
+		if err := checker.Run(ctx); err != nil {
+			return err
+		}
+		// RunContinuous resets the per-run counters, so keep the initial
+		// verification's.
+		stats := checker.Stats()
+		r.progMu.Lock()
+		r.initialChecksumStats = stats
+		r.initialChecksumDone = true
+		r.progMu.Unlock()
+		cleanAt := stats.FirstCleanPassAt
+		if cleanAt.IsZero() {
+			cleanAt = time.Now()
+		}
+		// Record the clean pass before continuous verification starts, so a
+		// restart from here resumes continuous verification rather than
+		// repeating this one. If the write fails, the last checkpoint resumes
+		// the initial verification at its watermark, which is safe.
+		r.setChecksumState(ctx, checksumCheckpoint{Phase: checksumPhaseContinuous, FirstCleanPassAt: cleanAt}, true)
 	}
-	// RunContinuous resets the per-run counters, so keep the initial
-	// verification's.
-	r.progMu.Lock()
-	r.initialChecksumStats = checker.Stats()
-	r.initialChecksumDone = true
-	r.progMu.Unlock()
 	// Continuous verification: passes keep running until ctx is cancelled.
 	// RunContinuous reports a cancellation as nil; any other error is real.
-	return checker.RunContinuous(ctx)
+	err = checker.RunContinuous(ctx)
+	if errors.Is(err, checksum.ErrPermanentDivergence) {
+		// Nothing repairs in continuous verification, so the next run must
+		// repair from the beginning: record the initial phase with no
+		// watermark, and drop the carried clean pass. If the write fails, the
+		// last checkpoint resumes the continuous pass below the range that
+		// diverged, which finds it again.
+		r.progMu.Lock()
+		r.carriedFirstCleanPassAt = time.Time{}
+		r.progMu.Unlock()
+		r.setChecksumState(ctx, checksumCheckpoint{Phase: checksumPhaseInitial}, false)
+	}
+	return err
 }
 
 // buildLocklessChunker constructs a multi-chunker covering every source
@@ -637,6 +761,11 @@ func (r *Runner) buildLocklessChunker() (table.Chunker, error) {
 // before the signal can fire. Programmatic callers that gate on "data
 // is known consistent" (e.g. the import feature) should block on this
 // channel.
+//
+// A run that resumed after a clean pass closes it at once, on the earlier
+// run's pass. A run that resumed the initial verification can close it on a
+// pass that compared only the rows above the checkpointed watermark
+// (PassSummary.Resumed); the rows below were verified by the earlier run.
 //
 // The accessor is non-blocking: it returns immediately with a channel
 // the caller can wait on. The Runner-owned channel is closed by an
@@ -684,7 +813,9 @@ func (r *Runner) checksumConfig() *checksum.CheckerConfig {
 // InitialChecksumStats returns the statistics of the initial verification,
 // the one that repairs, once it has completed; ok is false before then.
 // ChecksumStats reports the run in progress, and continuous verification
-// starts its counters from zero.
+// starts its counters from zero. On a run that resumed the initial
+// verification at a checkpointed watermark, its passes include the one that
+// compared only the rows above it (PassSummary.Resumed).
 func (r *Runner) InitialChecksumStats() (stats checksum.LocklessCheckerStats, ok bool) {
 	r.progMu.RLock()
 	defer r.progMu.RUnlock()
@@ -700,7 +831,13 @@ func (r *Runner) ChecksumStats() checksum.LocklessCheckerStats {
 	if r.locklessChecker == nil {
 		return checksum.LocklessCheckerStats{}
 	}
-	return r.locklessChecker.Stats()
+	stats := r.locklessChecker.Stats()
+	// A resumed continuous phase carries the clean pass an earlier run
+	// achieved. The checker's own is later, if it has one yet.
+	if !r.carriedFirstCleanPassAt.IsZero() {
+		stats.FirstCleanPassAt = r.carriedFirstCleanPassAt
+	}
+	return stats
 }
 
 // setup discovers the source tables, builds the applier and change
@@ -775,7 +912,7 @@ func (r *Runner) setup(ctx context.Context) error {
 	// Read any checkpoint before wiring the change source: the saved position's
 	// encoding decides which built-in client a resumed sync gets (see
 	// change.NewAutoClient), so the read has to come first.
-	watermark, rawPos, hasCheckpoint, err := r.readCheckpoint(ctx)
+	watermark, checksumWatermark, rawPos, hasCheckpoint, err := r.readCheckpoint(ctx)
 	if err != nil {
 		return err
 	}
@@ -816,7 +953,12 @@ func (r *Runner) setup(ctx context.Context) error {
 	// sync resumes its partial copy instead of starting over.
 	if hasCheckpoint {
 		r.resuming.Store(true)
-		r.logger.Info("Found checkpoint on target; resuming", "position", pos)
+		r.checksumResume = r.resumableChecksumCheckpoint(checksumWatermark, pos)
+		r.checkpointMu.Lock()
+		r.checksumState = r.checksumResume
+		r.checkpointMu.Unlock()
+		r.logger.Info("Found checkpoint on target; resuming", "position", pos,
+			"checksum_phase", r.checksumResume.Phase, "checksum_at_watermark", r.checksumResume.Watermark != "")
 		return r.startResume(ctx, watermark, pos)
 	}
 
@@ -892,16 +1034,27 @@ func (r *Runner) openLoadSignal(ctx context.Context, result throttler.AuroraResu
 // enabled and the target provides a load signal (concurrency.Engage). result is
 // the probe that built that signal.
 func (r *Runner) setupAutoscaling(ctx context.Context, result throttler.AuroraResult) error {
-	plan, err := concurrency.Engage(ctx, &r.sync.Common, concurrency.Request{
-		Targets: []concurrency.Target{{DB: r.target.DB, Aurora: result}},
-		VCPUs:   r.auroraVCPUs,
-		Logger:  r.logger,
-	})
+	// The throttler watches the target and the copy readers read the source,
+	// so the readers scale on the applier queue alone, and are bounded by the
+	// source rather than the target, unless both are on one server (or either
+	// endpoint is unknown).
+	independentReads := host.Disjoint([]*mysql.Config{r.source.config}, []*mysql.Config{r.target.Config})
+	req := concurrency.Request{
+		Targets:     []concurrency.Target{{DB: r.target.DB, Aurora: result}},
+		VCPUs:       r.auroraVCPUs,
+		SourceVCPUs: r.sourceVCPUs,
+		Logger:      r.logger,
+	}
+	if independentReads {
+		req.ReadSources = []concurrency.Source{{DB: r.source.db}}
+	}
+	plan, err := concurrency.Engage(ctx, &r.sync.Common, req)
 	if err != nil || (!plan.Engaged && !plan.SmallInstance) {
 		return err
 	}
 	// Small-instance mode sets only the flush shape: plan.Copier() is zero.
 	r.autoscale = plan.Copier()
+	r.autoscale.IndependentReads = independentReads
 	r.flushConcurrency, r.flushBatchSize = plan.FlushConcurrency, plan.FlushBatchSize
 	return nil
 }
@@ -958,27 +1111,16 @@ func (r *Runner) TargetUnderLoad() bool {
 //
 // Views are not synced (the unsynced_source_objects check logs them). SHOW
 // TABLES lists them too, and a view has no primary key, so without the filter
-// a view failed the sync with "no primary key found". The filter is applied to
-// the Table_type column of SHOW FULL TABLES in Go rather than with a WHERE
-// clause, so the statement stays in the plain form that any MySQL-protocol
-// source endpoint supports. Any other type that is not a base table is
-// skipped the same way.
+// a view failed the sync with "no primary key found". table.ListBaseTables
+// skips them, and any other type that is not a base table.
 func (r *Runner) getTables(ctx context.Context) (tables []*table.TableInfo, err error) {
-	rows, err := r.source.db.QueryContext(ctx, "SHOW FULL TABLES")
+	tableNames, err := table.ListBaseTables(ctx, r.source.db)
 	if err != nil {
 		return nil, err
 	}
-	defer utils.CloseAndLog(rows)
 
-	var tableName, tableType string
 	tables = make([]*table.TableInfo, 0)
-	for rows.Next() {
-		if err := rows.Scan(&tableName, &tableType); err != nil {
-			return nil, err
-		}
-		if !strings.EqualFold(tableType, "BASE TABLE") {
-			continue
-		}
+	for _, tableName := range tableNames {
 		// Skip the checkpoint table in case the source and target schemas
 		// coincide (e.g. local testing).
 		if tableName == syncCheckpointTableName {
@@ -996,7 +1138,7 @@ func (r *Runner) getTables(ctx context.Context) (tables []*table.TableInfo, err 
 		}
 		tables = append(tables, ti)
 	}
-	return tables, rows.Err()
+	return tables, nil
 }
 
 // runChecks runs the pkg/check checks registered for check.Sync and phase.
@@ -1298,7 +1440,10 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 // The comparison is deliberately exact, unlike move's source->target check
 // (check.TargetSchemaDiff), which forgives a target that drops the
 // source's column-level AUTO_INCREMENT or is stricter about NULL. Neither
-// relaxation transfers, because the two gates guard different states:
+// relaxation transfers, because the two gates guard different states (move
+// also forgives missing deferrable secondary indexes, which it restores before
+// its checksum; datasync restores its own deferred indexes and needs no
+// relaxation for them):
 //
 //   - move requires a pre-existing target table to be EMPTY (target_state
 //     rejects one holding any row), so only rows not yet copied are at stake
@@ -1502,6 +1647,17 @@ func (r *Runner) startResume(ctx context.Context, watermark, pos string) error {
 			return err
 		}
 	}
+	// A checkpoint with checksum state was written after the copy finished,
+	// and runCopy skips the copier for it. Mark the reopened chunker read
+	// before the feed starts: left open at the watermark, it treats every key
+	// at or above it as not yet copied, so Progress reports the tables as
+	// not copied. Marking it read keeps the watermark unchanged, so later
+	// checkpoints still record it.
+	if r.checksumResume.Phase != "" {
+		if err := r.copyChunker.MarkRead(); err != nil {
+			return fmt.Errorf("mark the finished copy read: %w", err)
+		}
+	}
 	if err := r.startResumeChangeSource(ctx, watermark, pos); err != nil {
 		return err
 	}
@@ -1649,6 +1805,8 @@ func (r *Runner) resolveResumePosition(rawPos string) (string, error) {
 // the copy pipeline is built, and skips writing whenever the watermark isn't
 // ready yet, so it never persists an unparseable watermark.
 func (r *Runner) dumpCheckpoint(ctx context.Context) error {
+	r.checkpointMu.Lock()
+	defer r.checkpointMu.Unlock()
 	r.progMu.RLock()
 	chunker := r.copyChunker
 	repl := r.replClient
@@ -1668,6 +1826,11 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 	if repl != nil {
 		pos = repl.Position()
 	}
+	// Read after the position, never before: see checksum_checkpoint.go.
+	checksumWatermark, err := r.checksumCheckpointValue()
+	if err != nil {
+		return err
+	}
 	var addr string
 	if r.source.config != nil {
 		addr = r.source.config.Addr
@@ -1677,8 +1840,9 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 		return err
 	}
 	if err := r.checkpointTbl().Write(ctx, checkpoint.Record{
-		CopierWatermark: watermark,
-		Position:        posPayload,
+		CopierWatermark:   watermark,
+		ChecksumWatermark: checksumWatermark,
+		Position:          posPayload,
 	}); err != nil {
 		return err
 	}
@@ -1687,7 +1851,7 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 }
 
 // readCheckpoint reports whether the target carries a sync checkpoint and, if
-// so, the saved copier watermark + change-feed position.
+// so, the saved copier watermark, checksum watermark and change-feed position.
 //
 // The "resume" signal is the existence of the checkpoint TABLE, not merely a
 // saved watermark. The table is created (in startFresh) before any rows are
@@ -1696,20 +1860,20 @@ func (r *Runner) dumpCheckpoint(ctx context.Context) error {
 // row, leaving partial data behind. Treating that as resumable lets the retry
 // re-copy idempotently instead of tripping the fresh-sync target-empty guard.
 // (watermark/pos may be empty in that case; startResume handles it.)
-func (r *Runner) readCheckpoint(ctx context.Context) (watermark, pos string, ok bool, err error) {
+func (r *Runner) readCheckpoint(ctx context.Context) (watermark, checksumWatermark, pos string, ok bool, err error) {
 	tbl := r.checkpointTbl()
 	exists, e := tbl.Exists(ctx)
 	if e != nil {
-		return "", "", false, fmt.Errorf("failed to check for checkpoint table: %w", e)
+		return "", "", "", false, fmt.Errorf("failed to check for checkpoint table: %w", e)
 	}
 	if !exists {
-		return "", "", false, nil // no checkpoint table → not a prior import; fresh sync
+		return "", "", "", false, nil // no checkpoint table → not a prior import; fresh sync
 	}
 	// The table exists: a prior attempt owns this target. Read its (optional)
 	// latest saved watermark/position.
 	rec, e := tbl.ReadLatest(ctx)
 	if errors.Is(e, checkpoint.ErrNotFound) {
-		return "", "", true, nil // table exists but no row written yet → resume, re-copy from scratch
+		return "", "", "", true, nil // table exists but no row written yet → resume, re-copy from scratch
 	}
 	if checkpoint.IsIncompatible(e) {
 		// The target carries a checkpoint table from an incompatible spirit
@@ -1717,15 +1881,15 @@ func (r *Runner) readCheckpoint(ctx context.Context) (watermark, pos string, ok 
 		// a non-empty target, so fail with an actionable message rather than a
 		// raw "Unknown column" — the operator drops it or re-runs with --force
 		// (which now recovers; see hasResumableCheckpoint).
-		return "", "", false, fmt.Errorf("checkpoint table %q on the target is from an incompatible spirit version (%w); drop it or re-run with --force to start fresh", syncCheckpointTableName, e)
+		return "", "", "", false, fmt.Errorf("checkpoint table %q on the target is from an incompatible spirit version (%w); drop it or re-run with --force to start fresh", syncCheckpointTableName, e)
 	}
 	if e != nil {
-		return "", "", false, fmt.Errorf("failed to read checkpoint: %w", e)
+		return "", "", "", false, fmt.Errorf("failed to read checkpoint: %w", e)
 	}
 	if err := r.checkCheckpointAge(rec); err != nil {
-		return "", "", false, err
+		return "", "", "", false, err
 	}
-	return rec.CopierWatermark, rec.Position, true, nil
+	return rec.CopierWatermark, rec.ChecksumWatermark, rec.Position, true, nil
 }
 
 // checkCheckpointAge refuses to resume from a checkpoint last written more
@@ -1765,11 +1929,11 @@ func (r *Runner) startBackgroundRoutines(ctx context.Context) {
 // fatalError is the change client's CancelFunc: it records the fatal
 // condition and cancels the run so runContinuous can surface it. Per the
 // CancelFunc contract (change.ClientConfig), it fires for DDL detected on a
-// synced table (change.FatalReasonSchemaChange) AND for fatal stream errors
+// synced table (contract.FatalReasonSchemaChange) AND for fatal stream errors
 // such as minimal RBR detection or exhausted streamer recreation attempts
-// (change.FatalReasonStreamError), unsupported XA
-// (change.FatalReasonUnsupportedXA), or a wrapped binlog LogPos
-// (change.FatalReasonLogPosWrapped). The reason names the trigger class in the
+// (contract.FatalReasonStreamError), unsupported XA
+// (contract.FatalReasonUnsupportedXA), or a wrapped binlog LogPos
+// (contract.FatalReasonLogPosWrapped). The reason names the trigger class in the
 // recorded error; the change client's logs carry the details. Unlike
 // migration/move, no resume state is invalidated for any reason: the datasync
 // checkpoint is Persistent and the caller decides fresh-vs-resume. That
@@ -1782,7 +1946,7 @@ func (r *Runner) startBackgroundRoutines(ctx context.Context) {
 // client's stream goroutine, which may run while Run is still publishing its
 // cancel function (runtime.Lifecycle guards it), and fatalOnce makes the
 // record-and-cancel side effects idempotent.
-func (r *Runner) fatalError(reason change.FatalReason) bool {
+func (r *Runner) fatalError(reason contract.FatalReason) bool {
 	r.recordFatal(fmt.Errorf("the change source signaled a fatal error (%s); sync cannot continue safely — see prior log lines for the cause", reason))
 	return true
 }
@@ -2084,6 +2248,18 @@ func appendVerificationStatus(b *status.Block, stats checksum.LocklessCheckerSta
 	}
 	if !stats.FirstCleanPassAt.IsZero() {
 		b.Row("", "first clean pass: %s", stats.FirstCleanPassAt.UTC().Format(time.RFC3339))
+	}
+	if p := stats.LastCleanPass; p != nil {
+		line := fmt.Sprintf("last clean pass: %s to %s (%s), %d chunks verified by checksum covering %d rows",
+			p.StartedAt.UTC().Format(time.RFC3339), p.CompletedAt.UTC().Format(time.RFC3339),
+			p.Duration().Round(time.Second), p.ChunksVerified-p.ChunksVerifiedByRows, p.RowsVerified)
+		if p.ChunksVerifiedByRows > 0 {
+			line += fmt.Sprintf(", %d chunks verified row by row", p.ChunksVerifiedByRows)
+		}
+		if p.Resumed {
+			line += "; resumed at the checkpoint, so only the rows above it"
+		}
+		b.Row("", "%s", line)
 	}
 	b.Row("", "remaining: %d retrying (%d hot), %d in flight, %d deferred",
 		stats.RetryQueueDepth, stats.HotChunkCount, stats.InFlight, stats.HotChunksDeferredThisPass)

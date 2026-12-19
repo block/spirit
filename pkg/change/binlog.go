@@ -11,13 +11,14 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/applier"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 )
 
 // Compile-time assertion that the binlog-backed Client satisfies Source.
-var _ Source = (*binlogClient)(nil)
+var _ ParkableSource = (*binlogClient)(nil)
 
 // binlogClient is the change.Source that resumes by (binlog-file, offset).
 // NewAutoClient selects it when the source server does not have GTIDs
@@ -35,15 +36,16 @@ type binlogClient struct {
 	bufferedPos mysql.Position // buffered position
 	flushedPos  mysql.Position // safely written to new table
 
-	flushedBinlogs atomic.Int64 // stall-triggered rotations reported as FeedStats.ForcedRotations
+	flushedBinlogs atomic.Int64 // stall-triggered rotations reported as contract.FeedStats.ForcedRotations
 }
 
 // NewBinlogClient constructs the binlog-backed change.Source. The
 // returned Source talks to MySQL via go-mysql's BinlogSyncer; future
 // alternative sources (e.g. VStream) will live behind their own
 // constructors. config.Applier is required.
-func NewBinlogClient(db *sql.DB, host string, username, password string, appl applier.Applier, config *ClientConfig) Source {
+func NewBinlogClient(db *sql.DB, host string, username, password string, appl applier.StreamedChangesWriter, config *ClientConfig) Source {
 	c := &binlogClient{}
+	c.recreate = c.recreateStreamer
 	c.configure(db, host, username, password, appl, config)
 	return c
 }
@@ -68,6 +70,11 @@ func (c *binlogClient) setBufferedPos(pos mysql.Position) {
 		return
 	}
 	c.bufferedPos = pos
+	// Only the read loop calls this, after it has acted on the event that
+	// ends at pos, so lastEventTime now covers exactly the events up to pos.
+	if t := c.lastEventTime.Load(); t > c.bufferedEventTime {
+		c.bufferedEventTime = t
+	}
 }
 
 // getBufferedPos returns the buffered position under a mutex.
@@ -137,14 +144,14 @@ func (c *binlogClient) StartFromPosition(ctx context.Context, pos string) error 
 	if pos == "" {
 		return errors.New("StartFromPosition: empty position; use Start instead for a fresh start")
 	}
-	// Parse failures are wrapped with ErrPositionNotFound, mirroring the
+	// Parse failures are wrapped with contract.ErrPositionNotFound, mirroring the
 	// GTID client: an unparseable position (e.g. a GTID-set checkpoint fed
 	// to this client directly, bypassing NewAutoClient's classification)
 	// can never become resumable by retrying, so callers should treat it
 	// the same as a purged binlog and start fresh.
 	parsed, err := parseBinlogPositionString(pos)
 	if err != nil {
-		return fmt.Errorf("%w: StartFromPosition: %w", ErrPositionNotFound, err)
+		return fmt.Errorf("%w: StartFromPosition: %w", contract.ErrPositionNotFound, err)
 	}
 	c.mu.Lock()
 	c.flushedPos = parsed
@@ -277,7 +284,7 @@ func (c *binlogClient) Start(ctx context.Context) error {
 			return fmt.Errorf("could not verify binlog position: %w", err)
 		}
 		if impossible {
-			return fmt.Errorf("%w: binlog %q is no longer on the server", ErrPositionNotFound, c.flushedPos.Name)
+			return fmt.Errorf("%w: binlog %q is no longer on the server", contract.ErrPositionNotFound, c.flushedPos.Name)
 		}
 	}
 	c.bufferedPos = c.flushedPos // set buffered to the initial flushed value
@@ -288,7 +295,7 @@ func (c *binlogClient) Start(ctx context.Context) error {
 		// even if the caller discards the Client without calling Close.
 		c.syncer.Close()
 		c.syncer = nil
-		return fmt.Errorf("failed to start binlog streamer: %w", err)
+		return fmt.Errorf("failed to start binlog streamer: %w", c.explainConnectErr(err))
 	}
 	// Start the binlog reader in a go routine, using a context with cancel.
 	// Write the cancel function to c.cancelFunc
@@ -345,7 +352,7 @@ func (c *binlogClient) recreateStreamer() error {
 			"error", err,
 			"position", newStartPos,
 			"config", fmt.Sprintf("host=%s:%d user=%s", c.cfg.Host, c.cfg.Port, c.cfg.User))
-		return fmt.Errorf("failed to start binlog streamer: %w", err)
+		return fmt.Errorf("failed to start binlog streamer: %w", c.explainConnectErr(err))
 	}
 	return nil
 }
@@ -433,7 +440,7 @@ func (c *binlogClient) readStream(ctx context.Context) {
 						"recent_errors", recentErrors,
 						"is_closed", c.isClosed.Load())
 
-					c.fatalError(FatalReasonStreamError)
+					c.fatalError(contract.FatalReasonStreamError)
 					return
 				}
 
@@ -450,7 +457,7 @@ func (c *binlogClient) readStream(ctx context.Context) {
 				}
 
 				// Try to recreate the streamer
-				if recreateErr := c.recreateStreamer(); recreateErr != nil {
+				if recreateErr := c.recreate(); recreateErr != nil {
 					c.logger.Error("Failed to recreate streamer", "error", recreateErr)
 
 					// Increase backoff duration for next attempt
@@ -459,9 +466,8 @@ func (c *binlogClient) readStream(ctx context.Context) {
 						backoffDuration = maxBackoffDuration
 					}
 				} else {
-					// Successfully recreated, reset counters
+					// Successfully recreated, reset consecutive error counter
 					consecutiveErrors = 0
-					recreateAttempts = 0
 					backoffDuration = initialBackoffDuration
 				}
 				lastErrorTime = currentTime
@@ -488,6 +494,17 @@ func (c *binlogClient) readStream(ctx context.Context) {
 		if ev == nil {
 			continue
 		}
+		if c.received(ev) {
+			continue
+		}
+		// The stream has delivered, so the reconnects it took to get here
+		// were not a loop that never recovers: give the next incident the
+		// full budget. The events every dump opens with do not count, or a
+		// reconnect that fails right after them would refill the budget
+		// each time and never reach the fatal limit.
+		if !isDumpPreamble(ev) {
+			recreateAttempts = 0
+		}
 		// Hold here if a verification has parked the reader. The event is
 		// already read but not acted on, so nothing is consumed and lost;
 		// dispatch resumes with it once the gate opens. See park.go.
@@ -510,7 +527,7 @@ func (c *binlogClient) readStream(ctx context.Context) {
 				"event_log_pos", ev.Header.LogPos,
 				"previous_log_pos", logPos.last,
 				"buffered_position", c.getBufferedPos())
-			c.fatalError(FatalReasonLogPosWrapped)
+			c.fatalError(contract.FatalReasonLogPosWrapped)
 			return
 		}
 		// Handle the event.
@@ -551,7 +568,7 @@ func (c *binlogClient) readStream(ctx context.Context) {
 			}
 			if err = c.processRowsEvent(ev, event); err != nil {
 				c.logger.Error("fatal error processing binlog rows event", "error", err)
-				c.fatalError(FatalReasonStreamError)
+				c.fatalError(contract.FatalReasonStreamError)
 				return
 			}
 		case *replication.QueryEvent:
@@ -573,7 +590,7 @@ func (c *binlogClient) readStream(ctx context.Context) {
 			// for the full rationale and group shape.
 			if info.xa {
 				c.logger.Error("fatal error processing binlog query event", "error", errXAUnsupported)
-				c.fatalError(FatalReasonUnsupportedXA)
+				c.fatalError(contract.FatalReasonUnsupportedXA)
 				return
 			}
 			// Query event, check if it is a DDL statement,
@@ -631,7 +648,7 @@ func (c *binlogClient) readStream(ctx context.Context) {
 			// in case a future server version reshapes the group.
 			if ev.Header.EventType == replication.XA_PREPARE_LOG_EVENT {
 				c.logger.Error("fatal error processing binlog stream", "error", errXAUnsupported)
-				c.fatalError(FatalReasonUnsupportedXA)
+				c.fatalError(contract.FatalReasonUnsupportedXA)
 				return
 			}
 			c.logger.Debug("Received unknown event type", "type", ev.Header.EventType.String())
@@ -715,7 +732,7 @@ func (c *binlogClient) processTransactionPayload(e *replication.TransactionPaylo
 
 // FlushUnderTableLock satisfies Source. See feedCore.flushUnderTableLock for
 // the two-pass flush it performs.
-func (c *binlogClient) FlushUnderTableLock(ctx context.Context, locks []*dbconn.TableLock) error {
+func (c *binlogClient) FlushUnderTableLock(ctx context.Context, locks []contract.TableLock) error {
 	return c.flushUnderTableLock(ctx, locks, c.flush, c.BlockWait)
 }
 
@@ -738,7 +755,7 @@ func (c *binlogClient) StartPeriodicFlush(ctx context.Context, interval time.Dur
 // This means that the actual buffered position might be slightly ahead by
 // the end of the flush. That's OK, we only set the flushed position to the known
 // safe buffered position taken at the start.
-func (c *binlogClient) flush(ctx context.Context, underLock bool, locks []*dbconn.TableLock) error {
+func (c *binlogClient) flush(ctx context.Context, underLock bool, locks []contract.TableLock) error {
 	// Sampled before the flush starts: this is the batch size the flush is
 	// about to work through. GetDeltaLen takes no lock of its own, so it is
 	// called before acquiring c.mu.
@@ -746,6 +763,9 @@ func (c *binlogClient) flush(ctx context.Context, underLock bool, locks []*dbcon
 	batch := c.GetDeltaLen()
 	c.mu.Lock()
 	newFlushedPos := c.bufferedPos
+	// Published with bufferedPos, so the pair describes the same event; see
+	// feedCore.bufferedEventTime.
+	newFlushedEventTime := c.bufferedEventTime
 	c.mu.Unlock()
 	var allChangesFlushed = true
 	for _, subscription := range c.subs.Snapshot() {
@@ -781,6 +801,7 @@ func (c *binlogClient) flush(ctx context.Context, underLock bool, locks []*dbcon
 			c.flushedPos = newFlushedPos
 		}
 		c.mu.Unlock()
+		advanceUnixSeconds(&c.flushedEventTime, newFlushedEventTime)
 	}
 	c.recordFlush(start, batch, allChangesFlushed)
 	return nil
@@ -788,11 +809,11 @@ func (c *binlogClient) flush(ctx context.Context, underLock bool, locks []*dbcon
 
 // FeedStats satisfies Source, so the runner can fold the feed's
 // activity into the binlog row of its periodic status block.
-func (c *binlogClient) FeedStats() FeedStats {
+func (c *binlogClient) FeedStats() contract.FeedStats {
 	// Collected before c.mu is taken: these lock each subscription, and the
 	// subscriptions take c.mu on their flush paths.
-	var stats FeedStats
-	stats.MergeSubscriptions(c.subs.Snapshot())
+	var stats contract.FeedStats
+	MergeSubscriptionStats(&stats, c.subs.Snapshot())
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -802,6 +823,8 @@ func (c *binlogClient) FeedStats() FeedStats {
 	stats.Rotations = c.rotations.Load()
 	stats.ForcedRotations = c.flushedBinlogs.Load()
 	stats.BufferedEventAt = eventTime(&c.lastEventTime)
+	stats.FlushedEventAt = eventTime(&c.flushedEventTime)
+	c.fillLiveness(&stats)
 	// Already under c.mu, which is what guards bufferedPos.
 	if c.bufferedPos.Name != "" {
 		stats.BufferedPosition = formatBinlogPosition(c.bufferedPos)
@@ -896,10 +919,10 @@ func parseBinlogPositionString(s string) (mysql.Position, error) {
 	return mysql.Position{Name: name, Pos: uint32(offset)}, nil
 }
 
-// VerifyRowAtNextChange satisfies Source. The parker owns the ordering; all
+// VerifyRowAtNextChange satisfies ParkableSource. The parker owns the ordering; all
 // this supplies is the inner drain, which must not be Flush (see
 // RowParker.Verify).
-func (c *binlogClient) VerifyRowAtNextChange(ctx context.Context, watch RowWatch, verify RowVerifier) error {
+func (c *binlogClient) VerifyRowAtNextChange(ctx context.Context, watch contract.RowWatch, verify contract.RowVerifier) error {
 	return c.parker.Verify(ctx, watch, verify,
 		func(ctx context.Context) error { return c.flush(ctx, false, nil) },
 		c.AllChangesFlushed)

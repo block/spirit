@@ -308,6 +308,20 @@ func TestDiffMySQLContracts(t *testing.T) {
 			source: "(id INT PRIMARY KEY) AUTOEXTEND_SIZE=4M",
 			target: "(id INT PRIMARY KEY)",
 		},
+		// ENCRYPTION='Y' cannot be created without a keyring, so only the
+		// unencrypted spellings are exercised against a live server.
+		{
+			name:     "ENCRYPTION='N' matches a live table that omits it",
+			source:   "(id INT PRIMARY KEY)",
+			target:   "(id INT PRIMARY KEY) ENCRYPTION='N'",
+			wantNoop: true,
+		},
+		{
+			name:     "ENCRYPTION='n' matches a live table that omits it",
+			source:   "(id INT PRIMARY KEY) ENCRYPTION='n'",
+			target:   "(id INT PRIMARY KEY) ENCRYPTION='N'",
+			wantNoop: true,
+		},
 		{
 			name:   "table SECONDARY_ENGINE_ATTRIBUTE is applied",
 			source: "(id INT PRIMARY KEY)",
@@ -456,7 +470,7 @@ func TestDiffMySQLContracts(t *testing.T) {
 			target: "(id INT PRIMARY KEY, c INT, KEY k (c) KEY_BLOCK_SIZE=8) ROW_FORMAT=COMPRESSED",
 		},
 
-		// AUTO_INCREMENT implies NOT NULL (autoIncrementNotNullNormalizer).
+		// AUTO_INCREMENT implies NOT NULL (autoIncrementNotNullCanonicalizer).
 		{
 			name:     "AUTO_INCREMENT without NOT NULL is NOT NULL",
 			source:   "(id INT NOT NULL AUTO_INCREMENT, x INT PRIMARY KEY, UNIQUE KEY k (id))",
@@ -482,7 +496,7 @@ func TestDiffMySQLContracts(t *testing.T) {
 		},
 
 		// Functional index parenthesization and column-reference case
-		// (expressionParenNormalizer, columnReferenceCaseNormalizer).
+		// (expressionParenCanonicalizer, columnReferenceCaseCanonicalizer).
 		{
 			name:   "functional index converges",
 			source: "(id INT PRIMARY KEY, c INT)",
@@ -528,7 +542,7 @@ func TestDiffMySQLContracts(t *testing.T) {
 			wantNoop: true,
 		},
 
-		// Numeric literal defaults (numericDefaultNormalizer): MySQL stores the
+		// Numeric literal defaults (numericDefaultCanonicalizer): MySQL stores the
 		// literal converted to the column's type and reports the result.
 		{
 			name:   "decimal default converges",
@@ -741,7 +755,7 @@ func TestDiffMySQLContracts(t *testing.T) {
 			source: "(id INT PRIMARY KEY, c BINARY(5))",
 			target: "(id INT PRIMARY KEY, c BINARY(5) DEFAULT 1.5)",
 		},
-		// Temporal literal defaults (temporalDefaultNormalizer): MySQL stores
+		// Temporal literal defaults (temporalDefaultCanonicalizer): MySQL stores
 		// the literal as a date or time and reports the stored value. A
 		// fraction past the precision is read only where MySQL's rounding
 		// and its TIME_TRUNCATE_FRACTIONAL truncation agree; the literals
@@ -824,7 +838,7 @@ func TestDiffMySQLContracts(t *testing.T) {
 			target:   "(id INT PRIMARY KEY, c TIME DEFAULT '-0:00:00.4')",
 			wantNoop: true,
 		},
-		// Operand grouping (expressionParenNormalizer): only a nested AND or
+		// Operand grouping (expressionParenCanonicalizer): only a nested AND or
 		// OR regroups. A bitwise operator evaluates on binary strings or on
 		// integers by operand, so its grouping is the value: the diff used to
 		// emit _binary'12' & _binary'21' & 7, which is 0, for a default of 4.
@@ -860,7 +874,7 @@ func TestDiffMySQLContracts(t *testing.T) {
 			source: "(id INT PRIMARY KEY)",
 			target: "(id INT PRIMARY KEY, c INT DEFAULT (('a') = ('a')), d INT DEFAULT ('a' LIKE 'a%'), e VARCHAR(5) DEFAULT (('a')))",
 		},
-		// Expression defaults and unary plus (expressionParenNormalizer): MySQL
+		// Expression defaults and unary plus (expressionParenCanonicalizer): MySQL
 		// stores an expression in its own parenthesization and drops every
 		// unary plus when it parses it.
 		{

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/change"
+	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/utils"
@@ -49,9 +50,11 @@ import (
 //
 // This terminates in the opposite direction from a lock: the more often the row
 // is written, the sooner its next event arrives. The rows that defeat every
-// read-and-compare strategy are exactly the ones this settles fastest, and a row
-// quiet enough that no event arrives inside the budget is one the ordinary poll
-// was already converging on.
+// read-and-compare strategy are exactly the ones this settles fastest. A row
+// quiet enough that no event arrives inside the budget is left to the poll: its
+// source image is refreshed on every failed check (hotSnapshot.refresh), and the
+// range gets one more check after a full drain before it is deferred
+// (checkHotSnapshotAfterDrain).
 //
 // Rows are settled one at a time. The escalation is rare by construction — a
 // range reaches it only after exhausting MaxHotAttempts — and serializing keeps
@@ -80,8 +83,8 @@ const (
 type settleVerdict int
 
 const (
-	// settleUnavailable means no verdict was reached: there is no feed, no
-	// change arrived inside the budget, the flush could not land it, or a
+	// settleUnavailable means no verdict was reached: there is no feed, the
+	// feed cannot park (it is not a change.ParkableSource), no change arrived inside the budget, the flush could not land it, or a
 	// change landed in the middle of the comparison. The caller defers the
 	// range exactly as it did before this path existed.
 	settleUnavailable settleVerdict = iota
@@ -189,6 +192,12 @@ func (s *rowSettler) settleRow(ctx, parent context.Context, snapshot *hotSnapsho
 			"chunk", chunk.String())
 		return settleUnavailable, nil
 	}
+	parker, ok := feed.(change.ParkableSource)
+	if !ok {
+		s.logger.Debug("lockless checksum: the owning source cannot park at a change; deferring",
+			"chunk", chunk.String())
+		return settleUnavailable, nil
+	}
 	want, err := binlogKey(ctx, db, chunk.Table, chunk.Key, row.key)
 	switch {
 	case parent.Err() != nil:
@@ -210,7 +219,7 @@ func (s *rowSettler) settleRow(ctx, parent context.Context, snapshot *hotSnapsho
 	defer cancel()
 
 	var verdict settleVerdict
-	err = feed.VerifyRowAtNextChange(rowCtx, change.RowWatch{
+	err = parker.VerifyRowAtNextChange(rowCtx, contract.RowWatch{
 		Schema: chunk.Table.SchemaName,
 		Table:  chunk.Table.TableName,
 		Match:  matcher,
@@ -224,11 +233,11 @@ func (s *rowSettler) settleRow(ctx, parent context.Context, snapshot *hotSnapsho
 		// The run itself is going away; that is not a verdict and not ours to
 		// swallow.
 		return settleUnavailable, parent.Err()
-	case errors.Is(err, change.ErrRowRewritten):
+	case errors.Is(err, contract.ErrRowRewritten):
 		s.logger.Debug("lockless checksum: watched row was rewritten mid-verification; deferring",
 			"chunk", chunk.String())
 		return settleUnavailable, nil
-	case errors.Is(err, change.ErrFlushIncomplete):
+	case errors.Is(err, contract.ErrFlushIncomplete):
 		// The image may not have reached the target, so any difference we
 		// found would be apply lag wearing a divergence's clothes.
 		s.logger.Debug("lockless checksum: feed could not drain while parked; deferring",
@@ -399,7 +408,7 @@ func imageValueExpr(tp, castTp string, v any) (string, any, error) {
 			return "", nil, err
 		}
 		raw := make([]byte, (bits+7)/8)
-		for i := len(raw) - 1; i >= 0; i-- {
+		for i := range slices.Backward(raw) {
 			raw[i] = byte(u)
 			u >>= 8
 		}
