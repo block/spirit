@@ -12,8 +12,6 @@ import (
 
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/utils"
-
-	"github.com/block/spirit/pkg/dbconn/sqlescape"
 )
 
 // ErrLockHeld reports that another connection holds an advisory lock this one
@@ -231,8 +229,7 @@ func NewAdvisoryLock(ctx context.Context, dsn string, tables []*table.TableInfo,
 func (m *AdvisoryLock) getLocks(ctx context.Context, logger *slog.Logger) error {
 	for _, lockName := range m.lockNames {
 		var answer int
-		stmt := sqlescape.MustEscapeSQL("SELECT GET_LOCK(%?, %?)", lockName, getLockTimeout.Seconds())
-		if err := m.db.QueryRowContext(ctx, stmt).Scan(&answer); err != nil {
+		if err := m.db.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lockName, getLockTimeout.Seconds()).Scan(&answer); err != nil {
 			return fmt.Errorf("could not acquire advisory lock for %s: %w", lockName, err)
 		}
 		if answer == 0 {
