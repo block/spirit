@@ -78,8 +78,8 @@ func referencesPrivilegeCheck(ctx context.Context, r Resources, logger *slog.Log
 	}
 	var missing []TableName
 	for _, parent := range parents {
-		if !holdsReferences(grants, parent.schema, parent.table, foldCase) {
-			missing = append(missing, TableName{Schema: parent.schema, Table: parent.table})
+		if !holdsReferences(grants, parent.Schema, parent.Table, foldCase) {
+			missing = append(missing, parent)
 		}
 	}
 	if len(missing) == 0 {
@@ -100,8 +100,8 @@ type TableName struct {
 type MissingReferencesError struct {
 	// Table is the table the statement creates.
 	Table string
-	// Parents are the referenced tables the user lacks REFERENCES on, in the
-	// order the statement names them.
+	// Parents are the referenced tables the user lacks REFERENCES on, sorted
+	// by schema and then table.
 	Parents []TableName
 }
 
@@ -113,21 +113,15 @@ func (e *MissingReferencesError) Error() string {
 	return fmt.Sprintf("insufficient privileges to create table %q: its foreign keys need REFERENCES on %s. Grant it to the user, then run the statement again", e.Table, strings.Join(parents, ", "))
 }
 
-// tableRef names a table by schema and name.
-type tableRef struct {
-	schema string
-	table  string
-}
-
 // constraintReferences returns the tables the FOREIGN KEY constraints in
 // constraints reference. A reference with no schema has an empty schema.
-func constraintReferences(constraints statement.Constraints) []tableRef {
-	var refs []tableRef
+func constraintReferences(constraints statement.Constraints) []TableName {
+	var refs []TableName
 	for _, constraint := range constraints {
 		if constraint.Type != "FOREIGN KEY" || constraint.References == nil {
 			continue
 		}
-		refs = append(refs, tableRef{schema: constraint.References.Schema, table: constraint.References.Table})
+		refs = append(refs, TableName{Schema: constraint.References.Schema, Table: constraint.References.Table})
 	}
 	return refs
 }
@@ -135,8 +129,8 @@ func constraintReferences(constraints statement.Constraints) []tableRef {
 // inlineReferences returns the tables the columns' inline REFERENCES name,
 // such as `parent_id BIGINT REFERENCES parent (id)`. A reference with no
 // schema has an empty schema.
-func inlineReferences(columns statement.Columns) []tableRef {
-	var refs []tableRef
+func inlineReferences(columns statement.Columns) []TableName {
+	var refs []TableName
 	for _, column := range columns {
 		if column.Raw == nil {
 			continue
@@ -145,7 +139,7 @@ func inlineReferences(columns statement.Columns) []tableRef {
 			if option.Tp != ast.ColumnOptionReference || option.Refer == nil || option.Refer.Table == nil {
 				continue
 			}
-			refs = append(refs, tableRef{schema: option.Refer.Table.Schema.String(), table: option.Refer.Table.Name.String()})
+			refs = append(refs, TableName{Schema: option.Refer.Table.Schema.String(), Table: option.Refer.Table.Name.String()})
 		}
 	}
 	return refs
@@ -155,30 +149,30 @@ func inlineReferences(columns statement.Columns) []tableRef {
 // leaving out the table being created. A reference with no schema is to a
 // table in schema. foldCase compares names ignoring case, as the server does
 // when lower_case_table_names is not 0.
-func parentTables(refs []tableRef, schema, table string, foldCase bool) []tableRef {
-	seen := map[tableRef]bool{}
-	var parents []tableRef
+func parentTables(refs []TableName, schema, table string, foldCase bool) []TableName {
+	seen := map[TableName]bool{}
+	var parents []TableName
 	for _, parent := range refs {
-		if parent.schema == "" {
-			parent.schema = schema
+		if parent.Schema == "" {
+			parent.Schema = schema
 		}
-		if utils.TableNamesEqual(parent.schema, schema, foldCase) && utils.TableNamesEqual(parent.table, table, foldCase) {
+		if utils.TableNamesEqual(parent.Schema, schema, foldCase) && utils.TableNamesEqual(parent.Table, table, foldCase) {
 			continue
 		}
 		key := parent
 		if foldCase {
-			key = tableRef{schema: strings.ToLower(parent.schema), table: strings.ToLower(parent.table)}
+			key = TableName{Schema: strings.ToLower(parent.Schema), Table: strings.ToLower(parent.Table)}
 		}
 		if !seen[key] {
 			seen[key] = true
 			parents = append(parents, parent)
 		}
 	}
-	slices.SortFunc(parents, func(a, b tableRef) int {
-		if c := strings.Compare(a.schema, b.schema); c != 0 {
+	slices.SortFunc(parents, func(a, b TableName) int {
+		if c := strings.Compare(a.Schema, b.Schema); c != 0 {
 			return c
 		}
-		return strings.Compare(a.table, b.table)
+		return strings.Compare(a.Table, b.Table)
 	})
 	return parents
 }

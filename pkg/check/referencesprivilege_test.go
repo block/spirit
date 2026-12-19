@@ -155,14 +155,14 @@ func TestParentTables(t *testing.T) {
 		"FOREIGN KEY (c) REFERENCES Parent (id), FOREIGN KEY (d) REFERENCES Child (id))")
 	require.NoError(t, err)
 	constraints := constraintReferences(ct.Constraints)
-	assert.Equal(t, []tableRef{{table: "inline_parent"}}, inlineReferences(ct.Columns))
+	assert.Equal(t, []TableName{{Table: "inline_parent"}}, inlineReferences(ct.Columns))
 
 	// Names compared ignoring case (lower_case_table_names 1 or 2): Parent is
 	// parent, and Child is the table being created.
-	assert.Equal(t, []tableRef{{schema: "app", table: "parent"}, {schema: "other", table: "parent"}},
+	assert.Equal(t, []TableName{{Schema: "app", Table: "parent"}, {Schema: "other", Table: "parent"}},
 		parentTables(constraints, "app", "child", true))
 	// Names compared exactly (lower_case_table_names 0): Parent and Child are
 	// other tables.
-	assert.Equal(t, []tableRef{{schema: "app", table: "Child"}, {schema: "app", table: "Parent"}, {schema: "app", table: "parent"}, {schema: "other", table: "parent"}},
+	assert.Equal(t, []TableName{{Schema: "app", Table: "Child"}, {Schema: "app", Table: "Parent"}, {Schema: "app", Table: "parent"}, {Schema: "other", Table: "parent"}},
 		parentTables(constraints, "app", "child", false))
 }
