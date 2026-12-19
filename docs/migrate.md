@@ -20,6 +20,7 @@ spirit migrate --host mydb:3306 --username root --password secret \
 - [enable-experimental-foreign-keys](#enable-experimental-foreign-keys)
 - [force-kill-after](#force-kill-after)
 - [host](#host)
+- [interpolate-params](#interpolate-params)
 - [legacy-checksum](#legacy-checksum)
 - [legacy-checksum-yield-timeout](#legacy-checksum-yield-timeout)
 - [lock-wait-timeout](#lock-wait-timeout)
@@ -206,6 +207,17 @@ Killing a connection is asynchronous, so the extra time is not a guarantee that 
 - Examples: `mydbhost`, `mydbhost:3307`
 
 The host (and optional port) to use when connecting to MySQL. If no port is provided, 3306 is used.
+
+### interpolate-params
+
+- Type: Boolean
+- Default value: `false`
+
+Interpolates query arguments into the statement text in the client, instead of preparing the statement on the server. Most of Spirit's queries are already sent as complete text, so this changes only the few that pass their arguments separately.
+
+A statement prepared on the server holds one of the server's [`max_prepared_stmt_count`](https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_max_prepared_stmt_count) slots until it is closed. While other clients hold every slot, the server refuses a new prepare with error 1461 (`ER_MAX_PREPARED_STMT_COUNT_REACHED`), and the Spirit query that needed it fails. Set `--interpolate-params` on a server where this happens. It applies to every SQL connection Spirit opens, including the [replica-dsn](#replica-dsn) connection.
+
+The sentinel table probe that [defer-cutover](#defer-cutover) runs every second never prepares on the server, with or without this flag.
 
 ### legacy-checksum
 

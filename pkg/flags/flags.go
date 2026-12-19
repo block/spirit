@@ -97,8 +97,9 @@ type Common struct {
 
 	// InterpolateParams sets the driver's interpolateParams on every
 	// connection: client-side placeholder interpolation instead of
-	// server-side prepared statements.
-	InterpolateParams bool `name:"interpolate-params" help:"Enable interpolate params for DSN" optional:"" default:"false" hidden:""`
+	// server-side prepared statements, so no query takes one of the server's
+	// max_prepared_stmt_count slots.
+	InterpolateParams bool `name:"interpolate-params" help:"Interpolate query arguments in the client instead of preparing statements on the server" optional:"" default:"false"`
 
 	// TLS Configuration. Empty keeps the connection config's own value
 	// (dbconn's PREFERRED default, or what a conf file supplied), and a DSN's

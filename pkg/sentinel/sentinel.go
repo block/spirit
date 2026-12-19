@@ -20,15 +20,23 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/dbconn"
-	parsermysql "github.com/block/spirit/pkg/parser/mysql"
+	"github.com/block/spirit/pkg/dbconn/sqlescape"
 )
 
 // TableName is the fixed name of the sentinel table. It is intentionally a
 // constant (not derived from the migrated table) so an operator always knows
 // which table to drop to release a deferred cutover.
 const TableName = "_spirit_sentinel"
+
+// existsQuery is the existence probe with TableName escaped into the text.
+// Passing it as a "?" argument instead would make the driver prepare the
+// probe on the server unless interpolateParams is set, and a server whose
+// max_prepared_stmt_count slots are all held by other clients refuses the
+// PREPARE with error 1461. A deferred cutover probes once a second for hours,
+// so a refused probe ended runs whose copy and checksum had finished.
+var existsQuery = sqlescape.MustEscapeSQL(
+	"SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %?", TableName)
 
 // WaitLimit bounds how long Wait blocks for the sentinel to be dropped before
 // giving up; CheckInterval is the existence-probe period. They are package
@@ -38,11 +46,6 @@ const TableName = "_spirit_sentinel"
 var (
 	WaitLimit     = 720 * time.Hour
 	CheckInterval = 1 * time.Second
-	// ProbeErrorTolerance bounds how long Wait keeps polling while the
-	// existence probe fails with a transient error (see isTransientProbeError).
-	// Polling continues on the next CheckInterval tick until the probe succeeds
-	// again; if it keeps failing for this long, Wait returns the error.
-	ProbeErrorTolerance = 5 * time.Minute
 )
 
 // Create creates the sentinel table in db's currently-selected schema if it
@@ -65,26 +68,11 @@ func Create(ctx context.Context, db *sql.DB) error {
 // schema (DATABASE()), so it tracks Create's unqualified target rather than a
 // passed-in schema name.
 func Exists(ctx context.Context, db *sql.DB) (bool, error) {
-	const q = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?"
 	var count int
-	if err := db.QueryRowContext(ctx, q, TableName).Scan(&count); err != nil {
+	if err := db.QueryRowContext(ctx, existsQuery).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil
-}
-
-// isTransientProbeError reports whether a failed existence probe is worth
-// retrying on the next tick. The probe is a read with no side effects, so any
-// error that says nothing about the sentinel itself qualifies:
-//   - a lost connection, which database/sql replaces on the next call;
-//   - ER_MAX_PREPARED_STMT_COUNT_REACHED (1461): the probe takes an argument, so
-//     without interpolateParams the driver prepares it on the server, and the
-//     server refuses while other clients hold all max_prepared_stmt_count
-//     slots. The statement never ran, and a slot frees as soon as any client
-//     closes one.
-func isTransientProbeError(err error) bool {
-	return dbconn.IsConnectionLossError(err) ||
-		errors.Is(err, &mysql.MySQLError{Number: parsermysql.ErrMaxPreparedStmtCountReached})
 }
 
 // WarnIfIgnored is called instead of Wait by a run that did not defer its
@@ -149,12 +137,6 @@ type WaitConfig struct {
 // calls InvalidateWatermark to reconcile persisted resume evidence according to
 // the caller's policy. Checker ownership and checkpoint reuse are caller-specific.
 //
-// While waiting, a probe that fails with a transient error (a lost connection,
-// or the server-wide prepared-statement limit) does not end the wait: Wait logs
-// it and polls again on the next tick, and returns the error only if the probe
-// keeps failing for ProbeErrorTolerance. Any other probe error, and an error
-// from the probe made on entry, is returned immediately.
-//
 // Exists, RunChecksum and InvalidateWatermark are required (Wait returns an
 // error if any is nil); a nil Logger defaults to slog.Default().
 func Wait(ctx context.Context, cfg WaitConfig) (retErr error) {
@@ -213,9 +195,6 @@ func Wait(ctx context.Context, cfg WaitConfig) (retErr error) {
 
 	ticker := time.NewTicker(CheckInterval)
 	defer ticker.Stop()
-	// probeFailingSince is when the current run of transient probe failures
-	// started; zero while the probe is succeeding.
-	var probeFailingSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -227,24 +206,7 @@ func Wait(ctx context.Context, cfg WaitConfig) (retErr error) {
 		case t := <-ticker.C:
 			sentinelExists, err := cfg.Exists(ctx)
 			if err != nil {
-				if !isTransientProbeError(err) {
-					return err
-				}
-				if probeFailingSince.IsZero() {
-					probeFailingSince = t
-					cfg.Logger.Warn("sentinel probe failed with a transient error; will keep polling",
-						"error", err,
-						"tolerance", ProbeErrorTolerance.String(),
-					)
-				}
-				if t.Sub(probeFailingSince) >= ProbeErrorTolerance {
-					return fmt.Errorf("sentinel probe kept failing for %s: %w", t.Sub(probeFailingSince).Round(time.Second), err)
-				}
-				continue
-			}
-			if !probeFailingSince.IsZero() {
-				cfg.Logger.Info("sentinel probe recovered", "failing-for", t.Sub(probeFailingSince).Round(time.Second).String())
-				probeFailingSince = time.Time{}
+				return err
 			}
 			if !sentinelExists {
 				// Sentinel table has been dropped, we can proceed with cutover.
