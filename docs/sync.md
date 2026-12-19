@@ -216,7 +216,6 @@ observe its load but do not share a single worker budget.
 - [defer-secondary-indexes](#defer-secondary-indexes)
 - [force](#force)
 - [checkpoint-max-age](#checkpoint-max-age)
-- [interpolate-params](#interpolate-params)
 - [require-pq-tls](#require-pq-tls)
 - [tls-ca](#tls-ca)
 - [tls-mode](#tls-mode)
@@ -342,13 +341,6 @@ refusal of target triggers and events (see [Schema objects](#schema-objects)).
 The maximum age of a checkpoint before Sync refuses to resume from it. A checkpoint's age is the time since it was last written, which for a stopped sync is how long it has been stopped. Catching up that much change stream can be slower than re-copying, and the source may have purged the binary logs in the meantime.
 
 Like [move](move.md#checkpoint-max-age), and unlike [migrate](migrate.md#checkpoint-max-age), Sync does **not** fall back to a fresh copy on its own: the target already holds data. The sync fails with a `checkpoint is too old to safely resume` error. To proceed, either re-run with a larger `--checkpoint-max-age`, or re-run with [`--force`](#force), which treats the checkpoint as unresumable and re-copies.
-
-### interpolate-params
-
-- Type: Boolean
-- Default value: `false`
-
-Interpolates query arguments into the statement text in the client, instead of preparing the statement on the server, so no query needs one of the server's `max_prepared_stmt_count` slots. Shared with `migrate`; see [migrate's interpolate-params](migrate.md#interpolate-params).
 
 ### require-pq-tls
 

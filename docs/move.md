@@ -45,7 +45,6 @@ The target check runs before the copy and on resume, before move writes anything
 - [defer-cutover](#defer-cutover)
 - [force](#force)
 - [force-kill-after](#force-kill-after)
-- [interpolate-params](#interpolate-params)
 - [lock-wait-timeout](#lock-wait-timeout)
 - [max-commit-latency](#max-commit-latency)
 - [max-connections](#max-connections)
@@ -132,13 +131,6 @@ Passing `--force` changes that recovery behaviour: instead of failing, Move wipe
 - Default value: `0s` (i.e. 90% of [lock-wait-timeout](#lock-wait-timeout))
 
 How long Spirit waits before it starts killing the connections that are blocking a metadata lock. Shared with `migrate`; see [migrate's force-kill-after](migrate.md#force-kill-after).
-
-### interpolate-params
-
-- Type: Boolean
-- Default value: `false`
-
-Interpolates query arguments into the statement text in the client, instead of preparing the statement on the server, so no query needs one of the server's `max_prepared_stmt_count` slots. Shared with `migrate`; see [migrate's interpolate-params](migrate.md#interpolate-params).
 
 ### lock-wait-timeout
 

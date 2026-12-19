@@ -21,22 +21,12 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn"
-	"github.com/block/spirit/pkg/dbconn/sqlescape"
 )
 
 // TableName is the fixed name of the sentinel table. It is intentionally a
 // constant (not derived from the migrated table) so an operator always knows
 // which table to drop to release a deferred cutover.
 const TableName = "_spirit_sentinel"
-
-// existsQuery is the existence probe with TableName escaped into the text.
-// Passing it as a "?" argument instead would make the driver prepare the
-// probe on the server unless interpolateParams is set, and a server whose
-// max_prepared_stmt_count slots are all held by other clients refuses the
-// PREPARE with error 1461. A deferred cutover probes once a second for hours,
-// so a refused probe ended runs whose copy and checksum had finished.
-var existsQuery = sqlescape.MustEscapeSQL(
-	"SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %?", TableName)
 
 // WaitLimit bounds how long Wait blocks for the sentinel to be dropped before
 // giving up; CheckInterval is the existence-probe period. They are package
@@ -68,8 +58,9 @@ func Create(ctx context.Context, db *sql.DB) error {
 // schema (DATABASE()), so it tracks Create's unqualified target rather than a
 // passed-in schema name.
 func Exists(ctx context.Context, db *sql.DB) (bool, error) {
+	const q = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?"
 	var count int
-	if err := db.QueryRowContext(ctx, existsQuery).Scan(&count); err != nil {
+	if err := db.QueryRowContext(ctx, q, TableName).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil

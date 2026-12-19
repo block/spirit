@@ -95,12 +95,6 @@ type Common struct {
 	// means the default (Normalize fills it in).
 	CheckpointMaxAge time.Duration `name:"checkpoint-max-age" help:"Maximum age of a checkpoint before refusing to resume from it" optional:"" default:"168h"`
 
-	// InterpolateParams sets the driver's interpolateParams on every
-	// connection: client-side placeholder interpolation instead of
-	// server-side prepared statements, so no query takes one of the server's
-	// max_prepared_stmt_count slots.
-	InterpolateParams bool `name:"interpolate-params" help:"Interpolate query arguments in the client instead of preparing statements on the server" optional:"" default:"false"`
-
 	// TLS Configuration. Empty keeps the connection config's own value
 	// (dbconn's PREFERRED default, or what a conf file supplied), and a DSN's
 	// own tls= parameter takes precedence over both.
@@ -182,16 +176,13 @@ func (c *Common) WarnZeroWriteThreads(logger *slog.Logger) {
 }
 
 // ApplyTo copies the connection-level flags onto a connection config: the pool
-// size, TLS and parameter interpolation. Zero or empty values leave the config's own
+// size and TLS. Zero or empty values leave the config's own
 // value alone, so a programmatic caller that never set one keeps dbconn's
 // default. Callers that want a different pool size for a dedicated pool (a
 // monitor, a replica) override MaxOpenConnections afterwards.
 func (c *Common) ApplyTo(config *dbconn.DBConfig) {
 	if c.MaxConnections > 0 {
 		config.MaxOpenConnections = c.MaxConnections
-	}
-	if c.InterpolateParams {
-		config.InterpolateParams = true
 	}
 	if c.TLSMode != "" {
 		config.TLSMode = c.TLSMode
