@@ -139,3 +139,11 @@ func TestDSNPoolDoesNotPrepare(t *testing.T) {
 	assert.Equal(t, 42, got)
 	assert.Equal(t, before, prepares())
 }
+
+// TestDSNForUser checks that only the user, password and database change, so
+// a pool for a test-created user still interpolates.
+func TestDSNForUser(t *testing.T) {
+	t.Setenv("MYSQL_DSN", "u:p@tcp(127.0.0.1:3306)/test?lock_wait_timeout=5")
+	assert.Equal(t, "v@tcp(127.0.0.1:3306)/other?interpolateParams=true&lock_wait_timeout=5", DSNForUser("v", "", "other"))
+	assert.Equal(t, "root:pw@tcp(127.0.0.1:3306)/test?interpolateParams=true&lock_wait_timeout=5", DSNForUser("root", "pw", "test"))
+}

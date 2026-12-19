@@ -69,6 +69,23 @@ func DSNForDatabase(dbName string) string {
 	return baseDSN
 }
 
+// DSNForUser returns DSN() with the user, password and database replaced.
+// The address and every parameter, interpolateParams included, are kept. Use
+// it for a pool that connects as a user the test creates, instead of building
+// the DSN with fmt.Sprintf, which drops the parameters.
+func DSNForUser(user, passwd, dbName string) string {
+	baseDSN := DSN()
+	cfg, err := mysql.ParseDSN(baseDSN)
+	if err != nil {
+		// Leave a malformed MYSQL_DSN as given, for sql.Open to report.
+		return baseDSN
+	}
+	cfg.User = user
+	cfg.Passwd = passwd
+	cfg.DBName = dbName
+	return cfg.FormatDSN()
+}
+
 // SanitizeIdentifier lowercases s and replaces every character outside
 // [a-z0-9_] with '_', so the result can be used as a MySQL identifier without
 // quoting. Use it to derive schema or table names from t.Name().

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -27,10 +26,7 @@ func createW3DDatabase(t *testing.T) (string, *sql.DB) {
 	t.Helper()
 	dbName := fmt.Sprintf("w3d_%d_%d", os.Getpid(), w3dCounter.Add(1))
 
-	baseDSN := testutils.DSN()
-	lastSlash := strings.LastIndex(baseDSN, "/")
-	require.GreaterOrEqual(t, lastSlash, 0, "could not parse DSN")
-	rootDSN := baseDSN[:lastSlash+1]
+	rootDSN := testutils.DSNForDatabase("")
 
 	rootDB, err := sql.Open("block-mysql", rootDSN)
 	require.NoError(t, err)
@@ -40,7 +36,7 @@ func createW3DDatabase(t *testing.T) (string, *sql.DB) {
 	_, err = rootDB.ExecContext(t.Context(), "CREATE DATABASE "+dbName)
 	require.NoError(t, err)
 
-	scopedDB, err := sql.Open("block-mysql", rootDSN+dbName)
+	scopedDB, err := sql.Open("block-mysql", testutils.DSNForDatabase(dbName))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = scopedDB.Close()
