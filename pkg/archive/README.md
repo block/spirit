@@ -2,6 +2,8 @@
 
 Package `archive` implements `spirit archive`: it moves the rows a `SELECT` matches out of a table and into a new table. User documentation is in [docs/archive.md](../../docs/archive.md).
 
+The command is experimental: its flags, behavior, staging-table layout and checkpoint format may change between releases. Keep the experimental marking in `docs/archive.md`, `docs/README.md` and the `cmd/spirit` help text until it is declared stable.
+
 ## Files
 
 | File | Contents |

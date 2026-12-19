@@ -1,5 +1,10 @@
 # Archive subcommand
 
+> **Experimental.** `spirit archive` is new and not yet stable. Its flags, behavior,
+> staging-table layout and checkpoint format may change between releases without a
+> compatibility path, so a run stopped under one release may not resume under the
+> next. Test it on a copy of your data before you run it on a table you cannot restore.
+
 The `archive` command moves the rows a query matches out of a table and into a new table in the same database. Use it to remove old rows from a large table while keeping them, for example every order older than a year.
 
 ```bash
@@ -63,4 +68,4 @@ With `--replica-dsn`, chunks wait while the replica's lag exceeds `--replica-max
 
 ## Using it as a library
 
-`archive.NewRunner(archive.Config{...})` returns a `Runner` whose `Run(ctx)` does the same as the command. `Config.DBConnFunc` replaces how the connection pool is opened, for example to add tracing. `archive.ParseQuery` and `archive.QueryIndex` validate a query before it is run.
+`archive.NewRunner(archive.Config{...})` returns a `Runner` whose `Run(ctx)` does the same as the command. `Config.DBConnFunc` replaces how the connection pool is opened, for example to add tracing. `archive.ParseQuery` and `archive.QueryIndex` validate a query before it is run. The Go API is experimental like the command, and may change in any release.
