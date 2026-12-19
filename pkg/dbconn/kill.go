@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -528,7 +529,9 @@ func runPrivilegeProbe(ctx context.Context, db *sql.DB, query string) (err error
 // a "verify the session is still the one we meant" check on the basis of
 // PID-reuse concerns. That hazard does not exist on MySQL.
 func killConnection(ctx context.Context, db *sql.DB, pid int, logger *slog.Logger) error {
-	_, killErr := db.ExecContext(ctx, "KILL ?", pid)
+	// KILL is not DML: MySQL 9.7+ refuses a ? parameter in it (error 6413)
+	// when the statement is prepared on the server, so the id is a literal.
+	_, killErr := db.ExecContext(ctx, "KILL "+strconv.Itoa(pid))
 	if killErr == nil || !errors.Is(killErr, &mysql.MySQLError{Number: parsermysql.ErrKillDenied}) {
 		return killErr
 	}
