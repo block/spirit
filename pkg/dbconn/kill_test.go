@@ -146,7 +146,7 @@ func TestCheckForceKillPrivileges(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root" // needs grant privilege
-	rootDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	rootDB, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	// Close in a cleanup, not a defer: cleanups run last-in first-out after
 	// the test returns, so the drops registered below still have a connection.
@@ -166,7 +166,7 @@ func TestCheckForceKillPrivileges(t *testing.T) {
 
 	// check reconnects, so each new grant is picked up.
 	check := func() error {
-		db, err := sql.Open("block-mysql", fmt.Sprintf("testforcekillprobeuser:@tcp(%s)/%s", config.Addr, config.DBName))
+		db, err := sql.Open("block-mysql", testutils.DSNForUser("testforcekillprobeuser", "", config.DBName))
 		require.NoError(t, err)
 		defer utils.CloseAndLog(db)
 		return CheckForceKillPrivileges(t.Context(), db)
@@ -325,7 +325,7 @@ func TestCheckForceKillPrivilegesThroughARole(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root" // needs grant privilege
-	rootDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	rootDB, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	// Close in a cleanup, not a defer: cleanups run last-in first-out after
 	// the test returns, so the drops registered below still have a connection.
@@ -350,7 +350,7 @@ func TestCheckForceKillPrivilegesThroughARole(t *testing.T) {
 		_, _ = rootDB.ExecContext(context.Background(), "DROP ROLE IF EXISTS testforcekillrole")
 	})
 
-	db, err := sql.Open("block-mysql", fmt.Sprintf("testforcekillroleuser:@tcp(%s)/%s", config.Addr, config.DBName))
+	db, err := sql.Open("block-mysql", testutils.DSNForUser("testforcekillroleuser", "", config.DBName))
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 	// SET ROLE is per session, so pin one connection.
@@ -399,7 +399,6 @@ type rdsKillFixture struct {
 	rootDB *sql.DB
 	schema string // holds the stub procedure
 	user   string
-	addr   string
 	dbName string
 	// victimDB is a pool for a user whose sessions the user does not own.
 	victimDB *sql.DB
@@ -418,7 +417,7 @@ func newRDSKillFixture(t *testing.T, user string) *rdsKillFixture {
 	t.Cleanup(func() { utils.CloseAndLog(rootDB) })
 
 	schema, _ := testutils.CreateUniqueTestDatabase(t)
-	f := &rdsKillFixture{rootDB: rootDB, schema: schema, user: user, addr: config.Addr, dbName: config.DBName}
+	f := &rdsKillFixture{rootDB: rootDB, schema: schema, user: user, dbName: config.DBName}
 	for _, stmt := range []string{
 		"CREATE PROCEDURE `" + schema + "`.rds_kill(IN thread BIGINT) SQL SECURITY DEFINER KILL thread",
 		"DROP USER IF EXISTS " + user,
@@ -439,7 +438,7 @@ func newRDSKillFixture(t *testing.T, user string) *rdsKillFixture {
 		_, _ = rootDB.ExecContext(context.Background(), "DROP USER IF EXISTS "+user)
 		_, _ = rootDB.ExecContext(context.Background(), "DROP USER IF EXISTS "+user+"_victim")
 	})
-	victimDB, err := sql.Open("block-mysql", fmt.Sprintf("%s_victim:@tcp(%s)/%s", user, config.Addr, config.DBName))
+	victimDB, err := sql.Open("block-mysql", testutils.DSNForUser(user+"_victim", "", config.DBName))
 	require.NoError(t, err)
 	t.Cleanup(func() { utils.CloseAndLog(victimDB) })
 	f.victimDB = victimDB
@@ -464,7 +463,7 @@ func (f *rdsKillFixture) grantExecute(t *testing.T) {
 // userDB opens a pool for the fixture's user.
 func (f *rdsKillFixture) userDB(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("block-mysql", fmt.Sprintf("%s:@tcp(%s)/%s", f.user, f.addr, f.dbName))
+	db, err := sql.Open("block-mysql", testutils.DSNForUser(f.user, "", f.dbName))
 	require.NoError(t, err)
 	t.Cleanup(func() { utils.CloseAndLog(db) })
 	return db
