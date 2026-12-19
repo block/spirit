@@ -58,13 +58,14 @@ WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'uuid_unique' AND INDEX_NAME = 
 			},
 		},
 		{
+			// Not MD5: MySQL 9.7 and later reject it in a generated column (3763).
 			name:  "generated column",
 			table: "uuid_generated",
-			alter: "ADD COLUMN uuid CHAR(36) NOT NULL DEFAULT (UUID()), ADD COLUMN uuid_md5 CHAR(32) AS (MD5(uuid)) STORED, ADD COLUMN uuid_prefix CHAR(8) AS (LEFT(uuid, 8)) VIRTUAL",
+			alter: "ADD COLUMN uuid CHAR(36) NOT NULL DEFAULT (UUID()), ADD COLUMN uuid_hex CHAR(32) AS (REPLACE(uuid, '-', '')) STORED, ADD COLUMN uuid_prefix CHAR(8) AS (LEFT(uuid, 8)) VIRTUAL",
 			verify: func(t *testing.T, tt *testutils.TestTable) {
 				var mismatched int
 				require.NoError(t, tt.DB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM uuid_generated
-WHERE NOT (uuid_md5 <=> MD5(uuid)) OR NOT (uuid_prefix <=> LEFT(uuid, 8))`).Scan(&mismatched))
+WHERE NOT (uuid_hex <=> REPLACE(uuid, '-', '')) OR NOT (uuid_prefix <=> LEFT(uuid, 8))`).Scan(&mismatched))
 				require.Zero(t, mismatched)
 			},
 		},
