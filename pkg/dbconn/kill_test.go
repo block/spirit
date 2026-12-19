@@ -35,9 +35,7 @@ func TestKillLongRunningTransactions(t *testing.T) {
 	testutils.SkipFromMySQLVersion(t, "9.7.0", blockerLookupFailsReason)
 	logger := slog.Default()
 
-	dbConfig := NewDBConfig()
-	dbConfig.InterpolateParams = true
-	db, err := New(testutils.DSN(), dbConfig)
+	db, err := New(testutils.DSN(), NewDBConfig())
 	if err != nil {
 		t.Fatalf("Failed to create DB connection: %v", err)
 	}

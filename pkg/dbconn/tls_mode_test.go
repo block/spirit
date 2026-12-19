@@ -657,7 +657,6 @@ func TestPREFERREDModeDSNGeneration(t *testing.T) {
 				InnodbLockWaitTimeout:    60,
 				LockWaitTimeout:          60,
 				RangeOptimizerMaxMemSize: 8388608,
-				InterpolateParams:        true,
 			}
 
 			dsn := fmt.Sprintf("root:password@tcp(%s:3306)/test", tt.host)
@@ -677,7 +676,6 @@ func TestPREFERREDModeDISABLEDFallback(t *testing.T) {
 		InnodbLockWaitTimeout:    60,
 		LockWaitTimeout:          60,
 		RangeOptimizerMaxMemSize: 8388608,
-		InterpolateParams:        true,
 	}
 
 	// Create a fallback config as done in the New() function
@@ -830,7 +828,6 @@ func TestPREFERREDModeIntegration(t *testing.T) {
 				InnodbLockWaitTimeout:    60,
 				LockWaitTimeout:          60,
 				RangeOptimizerMaxMemSize: 8388608,
-				InterpolateParams:        true,
 			}
 
 			baseDSN := fmt.Sprintf("root:password@tcp(%s:3306)/test", scenario.host)
@@ -896,7 +893,6 @@ func TestTLSModeCaseInsensitive(t *testing.T) {
 				InnodbLockWaitTimeout:    60,
 				LockWaitTimeout:          60,
 				RangeOptimizerMaxMemSize: 8388608,
-				InterpolateParams:        true,
 			}
 
 			baseDSN := "root:password@tcp(mysql.company.com:3306)/test"
