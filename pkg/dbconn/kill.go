@@ -143,7 +143,6 @@ WHERE t.processlist_id = ?
 
 	processIDClause  = " AND t.processlist_id NOT IN (CONNECTION_ID() %s) "
 	queryTableClause = " AND (ml.object_schema, ml.object_name) IN (%s) "
-	killStatement    = "KILL %d"
 
 	// forceKillPrivilegeProbe verifies the connection can read every
 	// performance_schema table the force-kill queries (TableLockQuery and
@@ -529,12 +528,12 @@ func runPrivilegeProbe(ctx context.Context, db *sql.DB, query string) (err error
 // a "verify the session is still the one we meant" check on the basis of
 // PID-reuse concerns. That hazard does not exist on MySQL.
 func killConnection(ctx context.Context, db *sql.DB, pid int, logger *slog.Logger) error {
-	_, killErr := db.ExecContext(ctx, fmt.Sprintf(killStatement, pid))
+	_, killErr := db.ExecContext(ctx, "KILL ?", pid)
 	if killErr == nil || !errors.Is(killErr, &mysql.MySQLError{Number: parsermysql.ErrKillDenied}) {
 		return killErr
 	}
 	proc := rdsKillProcedure()
-	_, rdsErr := db.ExecContext(ctx, fmt.Sprintf("CALL %s(%d)", proc, pid))
+	_, rdsErr := db.ExecContext(ctx, "CALL "+proc+"(?)", pid)
 	switch {
 	case rdsErr == nil:
 		logger.Info("KILL was denied, so killed the session with "+proc+" instead", "pid", pid)
