@@ -111,6 +111,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1610,8 +1611,11 @@ func (c *LocklessChecker) noteUnparkableFeeds() {
 				continue
 			}
 			if _, ok := feed.(change.ParkableSource); !ok {
+				// reflect.TypeOf, not fmt.Sprintf("%T", feed): the feed holds the
+				// replication password, and passing the value itself to a format
+				// call is one edit away from logging it.
 				c.cfg.Logger.Info("lockless checksum: change feed cannot park, so its hot ranges will defer on every pass",
-					"source", i, "feed_type", fmt.Sprintf("%T", feed))
+					"source", i, "feed_type", reflect.TypeOf(feed).String())
 			}
 		}
 	})
