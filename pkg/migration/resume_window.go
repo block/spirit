@@ -50,7 +50,7 @@ type ResumeWindow struct {
 // ReadResumeWindow reports how long the stopped migration m can wait before a
 // run of it can no longer resume from its checkpoint, and starts the copy over
 // instead. It reads the checkpoint the way a resume does, so it fails the same
-// way: checkpoint.ErrNotFound when there is none, status.ErrMismatchedAlter
+// way: checkpoint.ErrNotFound when there is none, its table included, status.ErrMismatchedAlter
 // when the checkpoint is for a different statement, and
 // status.ErrCheckpointCollision when it is another table's.
 func ReadResumeWindow(ctx context.Context, m *Migration) (ResumeWindow, error) {
@@ -67,6 +67,11 @@ func ReadResumeWindow(ctx context.Context, m *Migration) (ResumeWindow, error) {
 	defer utils.CloseAndLog(db)
 
 	rec, err := checkpoint.NewTable(db, r.checkpointTableName(), checkpoint.Transient).ReadLatest(ctx)
+	if isNoSuchTable(err) {
+		// A migration stopped before its first checkpoint has no checkpoint
+		// table yet, which is the same answer as an empty one.
+		return ResumeWindow{}, fmt.Errorf("checkpoint table '%s' does not exist: %w", r.checkpointTableName(), checkpoint.ErrNotFound)
+	}
 	if err != nil {
 		return ResumeWindow{}, fmt.Errorf("could not read checkpoint table '%s': %w", r.checkpointTableName(), err)
 	}

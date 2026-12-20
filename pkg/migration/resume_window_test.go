@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/change"
+	"github.com/block/spirit/pkg/checkpoint"
 	"github.com/block/spirit/pkg/status"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/assert"
@@ -53,6 +54,19 @@ func TestReadResumeWindowAfterStop(t *testing.T) {
 	window, err = ReadResumeWindow(t.Context(), migration)
 	require.NoError(t, err)
 	assert.Equal(t, ResumeWindow{State: ResumeWindowClosed}, window)
+}
+
+// TestReadResumeWindowBeforeFirstCheckpoint reads the window of a migration
+// that never wrote a checkpoint, so its checkpoint table does not exist: the
+// answer is checkpoint.ErrNotFound, as for an empty checkpoint table.
+func TestReadResumeWindowBeforeFirstCheckpoint(t *testing.T) {
+	t.Parallel()
+	testutils.NewTestTable(t, "resumewindownone",
+		`CREATE TABLE resumewindownone (
+			id INT NOT NULL AUTO_INCREMENT PRIMARY KEY
+		)`)
+	_, err := ReadResumeWindow(t.Context(), NewTestMigration(t, WithStatement("ALTER TABLE `resumewindownone` ENGINE=InnoDB")))
+	require.ErrorIs(t, err, checkpoint.ErrNotFound)
 }
 
 // TestPresentPositionWindow pins the window of a checkpoint whose position the
