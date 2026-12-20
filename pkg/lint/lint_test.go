@@ -882,3 +882,99 @@ func TestRunLinters_LintOnlyChanges_And_IgnoreTables_NoResults(t *testing.T) {
 
 	require.Empty(t, violations)
 }
+
+// A change is an error only for what it introduces. A finding the existing
+// table already has, such as a VARCHAR primary key that a change only
+// comments, is reported as a warning so it does not block the change.
+func TestRunLinters_ErrorsOnlyForWhatAChangeIntroduces(t *testing.T) {
+	const varcharKey = "CREATE TABLE orders (order_ref varchar(64) NOT NULL, PRIMARY KEY (order_ref))"
+	const bigintKey = "CREATE TABLE orders (id bigint unsigned NOT NULL, PRIMARY KEY (id))"
+	const timestampColumn = "CREATE TABLE events (id bigint unsigned NOT NULL, created_at timestamp NULL, PRIMARY KEY (id))"
+	const nearlyFullAutoInc = "CREATE TABLE counters (id int unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (id)) AUTO_INCREMENT=4000000000"
+
+	tests := []struct {
+		name     string
+		linter   Linter
+		existing []string
+		change   string
+		want     Severity
+	}{
+		{
+			name:     "a comment on an existing VARCHAR primary key",
+			linter:   &PrimaryKeyLinter{},
+			existing: []string{varcharKey},
+			change:   "ALTER TABLE orders MODIFY COLUMN order_ref varchar(64) NOT NULL COMMENT 'order reference'",
+			want:     SeverityWarning,
+		},
+		{
+			name:     "a collation change on an existing VARCHAR primary key",
+			linter:   &PrimaryKeyLinter{},
+			existing: []string{"CREATE TABLE cursors (config_key varchar(191) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci NOT NULL DEFAULT '', PRIMARY KEY (config_key))"},
+			change:   "ALTER TABLE cursors MODIFY COLUMN config_key varchar(191) COLLATE utf8mb4_general_ci NOT NULL DEFAULT ''",
+			want:     SeverityWarning,
+		},
+		{
+			name:     "a primary key changed to VARCHAR",
+			linter:   &PrimaryKeyLinter{},
+			existing: []string{bigintKey},
+			change:   "ALTER TABLE orders MODIFY COLUMN id varchar(64) NOT NULL",
+			want:     SeverityError,
+		},
+		{
+			name:   "a new table with a VARCHAR primary key",
+			linter: &PrimaryKeyLinter{},
+			change: varcharKey,
+			want:   SeverityError,
+		},
+		{
+			name:     "a comment on an existing TIMESTAMP column",
+			linter:   &HasTimestampLinter{},
+			existing: []string{timestampColumn},
+			change:   "ALTER TABLE events MODIFY COLUMN created_at timestamp NULL COMMENT 'when it happened'",
+			want:     SeverityWarning,
+		},
+		{
+			name:     "a new TIMESTAMP column",
+			linter:   &HasTimestampLinter{},
+			existing: []string{bigintKey},
+			change:   "ALTER TABLE orders ADD COLUMN updated_at timestamp NULL",
+			want:     SeverityError,
+		},
+		{
+			name:     "a new column on a table whose auto-increment is nearly full",
+			linter:   &AutoIncCapacityLinter{},
+			existing: []string{nearlyFullAutoInc},
+			change:   "ALTER TABLE counters ADD COLUMN note varchar(32) NULL",
+			want:     SeverityWarning,
+		},
+		{
+			name:     "an unsafe drop of an existing column",
+			linter:   &UnsafeLinter{},
+			existing: []string{timestampColumn},
+			change:   "ALTER TABLE events DROP COLUMN created_at",
+			want:     SeverityError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetForTest(t)
+			Register(tt.linter)
+			existing := make([]*statement.CreateTable, len(tt.existing))
+			for i, sql := range tt.existing {
+				ct, err := statement.ParseCreateTable(sql)
+				require.NoError(t, err)
+				existing[i] = ct
+			}
+			changes, err := statement.New(tt.change)
+			require.NoError(t, err)
+
+			violations, err := RunLinters(existing, changes, Config{})
+			require.NoError(t, err)
+
+			require.NotEmpty(t, violations)
+			for _, v := range violations {
+				require.Equal(t, tt.want, v.Severity, v.Message)
+			}
+		})
+	}
+}

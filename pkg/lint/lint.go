@@ -61,6 +61,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"strings"
 
 	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/statement"
@@ -131,7 +132,7 @@ func RunLinters(existingSchema []*statement.CreateTable, changes []*statement.Ab
 
 		// Run the linter
 		lintViolations := linter.l.Lint(existingSchema, changes)
-		violations = append(violations, lintViolations...)
+		violations = append(violations, lowerPreExistingErrors(linter.l, existingSchema, changes, lintViolations)...)
 	}
 
 	// The linters are agnostic to this, but depending on how RunLinters is called,
@@ -160,6 +161,48 @@ func RunLinters(existingSchema []*statement.CreateTable, changes []*statement.Ab
 	}
 
 	return violations, errors.Join(errs...)
+}
+
+// lowerPreExistingErrors reports as a warning each error that the linter
+// also finds in the existing schema on its own, before any change. Such a
+// finding is about what a table already has, such as a VARCHAR primary key
+// that a change only adds a comment to. Only what a change introduces is an
+// error, so a change is never blocked by a finding it did not cause. A
+// finding about a statement, such as an unsafe DROP COLUMN, has no
+// counterpart in the existing schema and keeps its severity.
+func lowerPreExistingErrors(l Linter, existingSchema []*statement.CreateTable, changes []*statement.AbstractStatement, violations []Violation) []Violation {
+	if len(changes) == 0 || !HasErrors(violations) {
+		return violations
+	}
+	before := make(map[findingKey]bool)
+	for _, v := range l.Lint(existingSchema, nil) {
+		before[keyOfFinding(v)] = true
+	}
+	for i, v := range violations {
+		if v.Severity == SeverityError && before[keyOfFinding(v)] {
+			violations[i].Severity = SeverityWarning
+		}
+	}
+	return violations
+}
+
+// findingKey identifies a finding apart from its severity: what it says and
+// where. A finding the existing schema already has carries the same key in a
+// change's post-state.
+type findingKey struct {
+	table, column, message string
+}
+
+func keyOfFinding(v Violation) findingKey {
+	key := findingKey{message: v.Message}
+	if v.Location == nil {
+		return key
+	}
+	key.table = strings.ToLower(v.Location.Table)
+	if v.Location.Column != nil {
+		key.column = strings.ToLower(*v.Location.Column)
+	}
+	return key
 }
 
 func extractTablesFromChanges(changes []*statement.AbstractStatement) map[string]struct{} {
