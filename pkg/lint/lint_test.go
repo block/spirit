@@ -1,6 +1,7 @@
 package lint
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/block/spirit/pkg/statement"
@@ -897,7 +898,11 @@ func TestRunLinters_ErrorsOnlyForWhatAChangeIntroduces(t *testing.T) {
 		linter   Linter
 		existing []string
 		change   string
-		want     Severity
+		// changes, when set, are statements applied together instead of change.
+		changes []string
+		want    Severity
+		// onTable, when set, checks only the findings on this table.
+		onTable string
 	}{
 		{
 			name:     "a comment on an existing VARCHAR primary key",
@@ -962,6 +967,42 @@ func TestRunLinters_ErrorsOnlyForWhatAChangeIntroduces(t *testing.T) {
 			want:     SeverityWarning,
 		},
 		{
+			name:     "a TIMESTAMP column dropped and added again under its old name",
+			linter:   &HasTimestampLinter{},
+			existing: []string{timestampColumn},
+			change:   "ALTER TABLE events DROP COLUMN created_at, ADD COLUMN created_at timestamp NULL",
+			want:     SeverityError,
+		},
+		{
+			name:     "a table dropped and created again under its old name",
+			linter:   &PrimaryKeyLinter{},
+			existing: []string{varcharKey},
+			changes:  []string{"DROP TABLE orders", varcharKey},
+			want:     SeverityError,
+		},
+		{
+			name:     "a TIMESTAMP column renamed to a different letter case",
+			linter:   &HasTimestampLinter{},
+			existing: []string{timestampColumn},
+			change:   "ALTER TABLE events CHANGE COLUMN created_at CREATED_AT timestamp NULL",
+			want:     SeverityWarning,
+		},
+		{
+			name:     "a new table whose name differs from an existing one only in letter case",
+			linter:   &PrimaryKeyLinter{},
+			existing: []string{varcharKey},
+			change:   "CREATE TABLE Orders (order_ref varchar(64) NOT NULL, PRIMARY KEY (order_ref))",
+			want:     SeverityError,
+			onTable:  "Orders",
+		},
+		{
+			name:     "a nearly full table renamed to a different letter case",
+			linter:   &AutoIncCapacityLinter{},
+			existing: []string{nearlyFullAutoInc},
+			change:   "ALTER TABLE counters RENAME TO Counters",
+			want:     SeverityError,
+		},
+		{
 			name:     "an unsafe drop of an existing column",
 			linter:   &UnsafeLinter{},
 			existing: []string{timestampColumn},
@@ -979,16 +1020,49 @@ func TestRunLinters_ErrorsOnlyForWhatAChangeIntroduces(t *testing.T) {
 				require.NoError(t, err)
 				existing[i] = ct
 			}
-			changes, err := statement.New(tt.change)
-			require.NoError(t, err)
+			var changes []*statement.AbstractStatement
+			for _, sql := range append([]string{tt.change}, tt.changes...) {
+				if sql == "" {
+					continue
+				}
+				stmts, err := statement.New(sql)
+				require.NoError(t, err)
+				changes = append(changes, stmts...)
+			}
 
 			violations, err := RunLinters(existing, changes, Config{})
 			require.NoError(t, err)
 
+			if tt.onTable != "" {
+				violations = slices.DeleteFunc(violations, func(v Violation) bool {
+					return v.Location == nil || v.Location.Table != tt.onTable
+				})
+			}
 			require.NotEmpty(t, violations)
 			for _, v := range violations {
 				require.Equal(t, tt.want, v.Severity, v.Message)
 			}
 		})
 	}
+}
+
+// A linter that returns the same slice on every call keeps its own findings
+// unchanged when RunLinters lowers a pre-existing error.
+func TestRunLinters_KeepsTheLintersOwnFindings(t *testing.T) {
+	resetForTest(t)
+	linter := &mockLinter{name: "cached", violations: []Violation{{
+		Severity: SeverityError,
+		Message:  "table has a problem",
+		Location: &Location{Table: "orders"},
+	}}}
+	Register(linter)
+	changes, err := statement.New("ALTER TABLE orders ADD COLUMN note varchar(32) NULL")
+	require.NoError(t, err)
+
+	violations, err := RunLinters(nil, changes, Config{})
+	require.NoError(t, err)
+
+	require.Len(t, violations, 1)
+	require.Equal(t, SeverityWarning, violations[0].Severity)
+	require.Equal(t, SeverityError, linter.violations[0].Severity)
 }
