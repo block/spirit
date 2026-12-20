@@ -471,7 +471,7 @@ func columnFromAst(colDef *ast.ColumnDef) statement.Column {
 		// COLLATE option below — the same order CreateTable.parseColumn uses,
 		// so a MODIFY/CHANGE COLUMN that converges a collation is visible to
 		// type_pedantic's collation rule. Spatial and VECTOR types carry a
-		// synthetic "binary" charset here that parseColumn's normalizer would
+		// synthetic "binary" charset here that charsetlessTypeCanonicalizer would
 		// strip; nothing reads charset for those types, so it is left alone.
 		if charset := colDef.Tp.GetCharset(); charset != "" {
 			col.Charset = &charset

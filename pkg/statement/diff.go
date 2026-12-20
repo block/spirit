@@ -141,7 +141,7 @@ func NewDiffOptions() *DiffOptions {
 // the column declares neither. Type names are the parser's canonical
 // spellings. Binary and JSON types are excluded: they carry only a synthetic
 // "binary" charset that is identical on both sides of a same-type compare,
-// and spatial/vector types have theirs stripped by charsetlessTypeNormalizer.
+// and spatial/vector types have theirs stripped by charsetlessTypeCanonicalizer.
 var charsetCarryingTypes = map[string]bool{
 	"char":       true,
 	"varchar":    true,
@@ -173,9 +173,9 @@ func charsetOfCollation(collation string) string {
 // charset but no collation uses utf8mb4's default collation, and a table with
 // neither option uses the server defaults — both depend on server version
 // and configuration. Every other charset's default collation is fixed, and
-// defaultCollationNormalizer has already filled it in — except binary's, which
+// defaultCollationCanonicalizer has already filled it in — except binary's, which
 // is the charset's only collation and is resolved here, because a binary table
-// default is canonicalized without a COLLATE (see binaryCharsetNormalizer).
+// default is canonicalized without a COLLATE (see binaryCharsetCanonicalizer).
 func resolvedCharsetCollation(col *Column, table *CreateTable) (charset, collation string) {
 	switch {
 	case col.Collation != nil:

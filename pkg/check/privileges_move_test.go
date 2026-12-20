@@ -23,7 +23,7 @@ func TestMovePrivileges(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root" // needs grant privilege
-	db, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	db, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 
@@ -41,10 +41,10 @@ func TestMovePrivileges(t *testing.T) {
 	config.User = "testmoveprivsuser"
 	config.Passwd = ""
 
-	sourceConfig, err := mysql.ParseDSN(fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	sourceConfig, err := mysql.ParseDSN(config.FormatDSN())
 	require.NoError(t, err)
 
-	lowPrivDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	lowPrivDB, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(lowPrivDB)
 
@@ -85,7 +85,7 @@ func TestMovePrivileges(t *testing.T) {
 
 	// Reconnect before checking again.
 	require.NoError(t, lowPrivDB.Close())
-	lowPrivDB, err = sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	lowPrivDB, err = sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(lowPrivDB)
 	r.Sources = []Endpoint{{DB: lowPrivDB, Config: sourceConfig}}
@@ -108,7 +108,7 @@ func TestMovePrivilegesMultipleSources(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root" // needs grant privilege
-	rootDSN := fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName)
+	rootDSN := config.FormatDSN()
 	rootDB, err := sql.Open("block-mysql", rootDSN)
 	require.NoError(t, err)
 	defer utils.CloseAndLog(rootDB)
@@ -133,7 +133,7 @@ func TestMovePrivilegesMultipleSources(t *testing.T) {
 	// Source 1: low-privilege connection.
 	config, err = mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
-	lowPrivDSN := fmt.Sprintf("testmovemultisrcuser:@tcp(%s)/%s", config.Addr, config.DBName)
+	lowPrivDSN := testutils.DSNForUser("testmovemultisrcuser", "", config.DBName)
 	lowPrivConfig, err := mysql.ParseDSN(lowPrivDSN)
 	require.NoError(t, err)
 	lowPrivDB, err := sql.Open("block-mysql", lowPrivDSN)
@@ -186,7 +186,7 @@ func TestMovePrivilegesWithRDSSuperuserRole(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root"
-	db, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	db, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 
@@ -391,7 +391,7 @@ func createMoveTestUser(t *testing.T, user, schema string, grants ...string) (*s
 		_, err = rootDB.ExecContext(t.Context(), fmt.Sprintf(g, user))
 		require.NoError(t, err)
 	}
-	userCfg, err := mysql.ParseDSN(fmt.Sprintf("%s:@tcp(%s)/%s", user, cfg.Addr, schema))
+	userCfg, err := mysql.ParseDSN(testutils.DSNForUser(user, "", schema))
 	require.NoError(t, err)
 	db, err := sql.Open("block-mysql", userCfg.FormatDSN())
 	require.NoError(t, err)

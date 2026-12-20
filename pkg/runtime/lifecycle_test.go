@@ -47,6 +47,44 @@ func TestLifecycleRecordsEvidenceFromFatalCause(t *testing.T) {
 	require.Equal(t, status.WorkflowTerminalOwnershipAmbiguous, l.Result().TerminalOwnership)
 }
 
+// TestLifecycleFirstFatalCauseWins pins that Run returns the first fatal cause
+// recorded, whether MarkFatal or Cancel recorded it, and not a later one.
+func TestLifecycleFirstFatalCauseWins(t *testing.T) {
+	first := status.FatalAbort(errors.New("schema change"))
+	second := status.FatalAbort(errors.New("checkpoint write failed"))
+	for name, record := range map[string]func(*Lifecycle){
+		"MarkFatal": func(l *Lifecycle) { l.MarkFatal(first) },
+		"Cancel":    func(l *Lifecycle) { l.Cancel(first) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var l Lifecycle
+			ctx, end := l.Begin(t.Context())
+			record(&l)
+			l.MarkFatal(second)
+			l.Cancel(second)
+			<-ctx.Done()
+			err := ctx.Err()
+			end(&err)
+			require.Equal(t, first, err)
+		})
+	}
+}
+
+// TestLifecycleBeginClearsFatalCause pins that a fatal cause does not outlive
+// the invocation that recorded it.
+func TestLifecycleBeginClearsFatalCause(t *testing.T) {
+	var l Lifecycle
+	_, end := l.Begin(t.Context())
+	l.MarkFatal(status.FatalAbort(errors.New("schema change")))
+	var err error
+	end(&err)
+	_, end = l.Begin(t.Context())
+	err = errors.New("next run's own failure")
+	want := err
+	end(&err)
+	require.Equal(t, want, err)
+}
+
 // TestLifecycleEndKeepsOperatorCancel pins that an operator cancellation is
 // still reported as context.Canceled.
 func TestLifecycleEndKeepsOperatorCancel(t *testing.T) {

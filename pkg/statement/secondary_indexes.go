@@ -135,7 +135,7 @@ func removeSecondaryIndexes(createStmt string, preserveAutoIncrement bool) (stri
 func deferrableIndexes(ct *CreateTable, preserveAutoIncrement bool) []*ast.Constraint {
 	// InnoDB requires AUTO_INCREMENT to lead an index. Retained primary
 	// and unique keys can satisfy it; otherwise keep one supporting regular
-	// index. ParseCreateTable normalizes inline PRIMARY KEY and UNIQUE clauses.
+	// index. ParseCreateTable canonicalizes inline PRIMARY KEY and UNIQUE clauses.
 	needsIndex := make(map[string]bool)
 	for _, column := range ct.GetColumns() {
 		if preserveAutoIncrement && column.AutoInc {

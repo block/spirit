@@ -266,7 +266,7 @@ func TestSchemaAnalyzer_JSONSerialization(t *testing.T) {
 
 	require.Equal(t, "id", deserializedColumns[0].Name)
 	require.Equal(t, "int", deserializedColumns[0].Type)
-	// The inline PRIMARY KEY is normalized into a table-level index, so the
+	// The inline PRIMARY KEY is canonicalized into a table-level index, so the
 	// column itself no longer carries the inline PrimaryKey flag.
 	require.False(t, deserializedColumns[0].PrimaryKey)
 
@@ -326,7 +326,7 @@ func TestSchemaAnalyzer_IndexVisibilityStructured(t *testing.T) {
 
 	statusIdx := indexes.ByName("idx_status")
 	require.NotNil(t, statusIdx, "Should find idx_status")
-	require.Nil(t, statusIdx.Invisible, "VISIBLE is the default and is not recorded (indexDefaultsNormalizer)")
+	require.Nil(t, statusIdx.Invisible, "VISIBLE is the default and is not recorded (indexDefaultsCanonicalizer)")
 
 	nameIdx := indexes.ByName("idx_name")
 	require.NotNil(t, nameIdx, "Should find idx_name")
@@ -684,7 +684,7 @@ func TestSchemaAnalyzer_EnumSetJSONSerialization(t *testing.T) {
 	// Verify the columns match by name and key fields
 	require.Len(t, deserializedColumns, 3)
 
-	// Check id column. The inline PRIMARY KEY is normalized into a table-level
+	// Check id column. The inline PRIMARY KEY is canonicalized into a table-level
 	// index, so the column no longer carries the inline PrimaryKey flag.
 	require.Equal(t, "id", deserializedColumns[0].Name)
 	require.Equal(t, "int", deserializedColumns[0].Type)
@@ -894,7 +894,7 @@ func TestComprehensiveParsingFromTiDBTestSuite(t *testing.T) {
 
 				require.NotNil(t, testIndex)
 				// Last option should win (VISIBLE), which is the default and
-				// is not recorded (indexDefaultsNormalizer).
+				// is not recorded (indexDefaultsCanonicalizer).
 				require.Nil(t, testIndex.Invisible)
 			},
 		},
@@ -1656,7 +1656,7 @@ func TestCharsetCollationExtraction(t *testing.T) {
 			columnName:      "name",
 			expectedCharset: new("utf8mb4"),
 			// utf8mb4's default collation depends on the server, so
-			// defaultCollationNormalizer leaves it unset.
+			// defaultCollationCanonicalizer leaves it unset.
 			expectedCollation: nil,
 		},
 		{
@@ -1664,7 +1664,7 @@ func TestCharsetCollationExtraction(t *testing.T) {
 			sql:             "CREATE TABLE test (name VARCHAR(100) CHARACTER SET latin1);",
 			columnName:      "name",
 			expectedCharset: new("latin1"),
-			// defaultCollationNormalizer fills in the default.
+			// defaultCollationCanonicalizer fills in the default.
 			expectedCollation: new("latin1_swedish_ci"),
 		},
 		{
@@ -1686,7 +1686,7 @@ func TestCharsetCollationExtraction(t *testing.T) {
 			sql:             "CREATE TABLE test (description TEXT CHARACTER SET utf8);",
 			columnName:      "description",
 			expectedCharset: new("utf8"),
-			// defaultCollationNormalizer fills in the default.
+			// defaultCollationCanonicalizer fills in the default.
 			expectedCollation: new("utf8_general_ci"),
 		},
 		{

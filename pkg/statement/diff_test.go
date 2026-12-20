@@ -229,7 +229,7 @@ func TestDiff(t *testing.T) {
 		{
 			// SERIAL expands to BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE. The
 			// canonical live form is the expanded column plus a UNIQUE KEY named
-			// after the column; normalization materializes the inline UNIQUE the
+			// after the column; canonicalization materializes the inline UNIQUE the
 			// parser derives from SERIAL, so the two forms diff as equal.
 			name:     "CanonicalVsSerial",
 			source:   "CREATE TABLE t1 (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, UNIQUE KEY id (id))",
@@ -558,7 +558,7 @@ func TestDiff(t *testing.T) {
 		{
 			// MySQL reports column references in a stored expression in the
 			// column's declared case; the authored spelling is the same
-			// expression (columnReferenceCaseNormalizer).
+			// expression (columnReferenceCaseCanonicalizer).
 			name:     "GeneratedColumnReferenceCaseConverges",
 			source:   "CREATE TABLE `t1` (`id` int NOT NULL, `c` int DEFAULT NULL, `g` int GENERATED ALWAYS AS ((`c` + 1)) STORED, PRIMARY KEY (`id`))",
 			target:   "CREATE TABLE t1 (id INT PRIMARY KEY, c INT, g INT AS (C + 1) STORED)",
@@ -693,7 +693,7 @@ func TestDiff(t *testing.T) {
 		},
 		{
 			// An index declaring the table's own KEY_BLOCK_SIZE is reported
-			// without it (indexDefaultsNormalizer), so it is no change.
+			// without it (indexDefaultsCanonicalizer), so it is no change.
 			name:     "IndexKeyBlockSizeEqualToTheTableNoChange",
 			source:   "CREATE TABLE t1 (id INT PRIMARY KEY, b VARCHAR(100), KEY idx_b (b)) ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4",
 			target:   "CREATE TABLE t1 (id INT PRIMARY KEY, b VARCHAR(100), KEY idx_b (b) KEY_BLOCK_SIZE=4) ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4",
@@ -707,7 +707,7 @@ func TestDiff(t *testing.T) {
 		},
 		{
 			// InnoDB drops an index KEY_BLOCK_SIZE on an uncompressed table,
-			// so it is not a change there (indexDefaultsNormalizer). The diff
+			// so it is not a change there (indexDefaultsCanonicalizer). The diff
 			// used to rebuild the index on every run.
 			name:     "IndexKeyBlockSizeIgnoredOnUncompressedTable",
 			source:   "CREATE TABLE t1 (id INT PRIMARY KEY, b VARCHAR(100), KEY idx_b (b))",
@@ -872,6 +872,18 @@ func TestDiff(t *testing.T) {
 			expected: "ALTER TABLE `t1` MODIFY COLUMN `id` varchar(36) NOT NULL DEFAULT (uuid())",
 		},
 		{
+			name:     "AddColumnDefaultValueFunction_UUID",
+			source:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, name VARCHAR(100))",
+			target:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, uuid CHAR(36) NOT NULL DEFAULT (UUID()), name VARCHAR(100))",
+			expected: "ALTER TABLE `t1` ADD COLUMN `uuid` char(36) NOT NULL DEFAULT (uuid()) AFTER `id`",
+		},
+		{
+			name:     "AddColumnDefaultValueFunction_UUIDUniqueIndex",
+			source:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, name VARCHAR(100))",
+			target:   "CREATE TABLE t1 (id BIGINT PRIMARY KEY, uuid CHAR(36) NOT NULL DEFAULT (UUID()), name VARCHAR(100), UNIQUE KEY uuid (uuid))",
+			expected: "ALTER TABLE `t1` ADD COLUMN `uuid` char(36) NOT NULL DEFAULT (uuid()) AFTER `id`, ADD UNIQUE INDEX `uuid` (`uuid`)",
+		},
+		{
 			name: "MultipleChangesComplex",
 			source: `CREATE TABLE products (
 			id INT PRIMARY KEY,
@@ -927,7 +939,7 @@ func TestDiff(t *testing.T) {
 		},
 		{
 			// InnoDB has no hash indexes: USING HASH builds a B-tree and is
-			// not reported, so it is not a change (indexDefaultsNormalizer).
+			// not reported, so it is not a change (indexDefaultsCanonicalizer).
 			name:     "UsingHashIsNoChangeOnInnoDB",
 			source:   "CREATE TABLE t1 (id INT PRIMARY KEY, name VARCHAR(100), INDEX idx_name (name))",
 			target:   "CREATE TABLE t1 (id INT PRIMARY KEY, name VARCHAR(100), INDEX idx_name (name) USING HASH)",
@@ -1135,7 +1147,7 @@ func TestDiff(t *testing.T) {
 			expected: "",
 		},
 		// Column-level CHECKs. A column can carry several, each with its own
-		// name and enforcement; all of them are hoisted (columnCheckNormalizer).
+		// name and enforcement; all of them are hoisted (columnCheckCanonicalizer).
 		// Keeping only the last one made a diff drop the others from the live
 		// table; dropping NOT ENFORCED made it start enforcing the constraint.
 		{
@@ -1337,7 +1349,7 @@ func TestDiff(t *testing.T) {
 		{
 			// Parentheses that change operator binding are semantic, not
 			// cosmetic: (a OR b) AND c is a different constraint from
-			// a OR b AND c, and normalization must keep them distinct.
+			// a OR b AND c, and canonicalization must keep them distinct.
 			name:     "CheckConstraintMovedParensStillDiffs",
 			source:   "CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT, c INT, CONSTRAINT chk_expr CHECK ((a = 1 OR b = 2) AND c = 3))",
 			target:   "CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT, c INT, CONSTRAINT chk_expr CHECK (a = 1 OR b = 2 AND c = 3))",
@@ -1454,7 +1466,7 @@ func TestDiff(t *testing.T) {
 		// Composite Primary Key
 		{
 			// Primary key columns are implicitly NOT NULL, so the target's
-			// `a` and `b` normalize to NOT NULL and the diff states that
+			// `a` and `b` canonicalize to NOT NULL and the diff states that
 			// explicitly.
 			name:     "CompositePrimaryKey",
 			source:   "CREATE TABLE t1 (a INT, b INT)",
@@ -2482,7 +2494,7 @@ func TestDiff(t *testing.T) {
 		},
 		// Unnamed index auto-naming tests
 		{
-			name:     "UnnamedIndexMatchesNormalized",
+			name:     "UnnamedIndexMatchesCanonicalized",
 			source:   "CREATE TABLE t1 (id INT NOT NULL AUTO_INCREMENT, branch_name VARCHAR(100) DEFAULT NULL, PRIMARY KEY (id), INDEX (branch_name))",
 			target:   "CREATE TABLE t1 (id INT NOT NULL AUTO_INCREMENT, branch_name VARCHAR(100) DEFAULT NULL, PRIMARY KEY (id), KEY `branch_name` (`branch_name`))",
 			expected: "",

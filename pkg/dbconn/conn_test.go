@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func assertDSNConfig(t *testing.T, dsnStr string, user, password, addr, dbName, tlsConfig string, interpolateParams bool) {
+func assertDSNConfig(t *testing.T, dsnStr string, user, password, addr, dbName, tlsConfig string) {
 	t.Helper()
 	cfg, err := mysql.ParseDSN(dsnStr)
 	require.NoError(t, err)
@@ -30,7 +30,8 @@ func assertDSNConfig(t *testing.T, dsnStr string, user, password, addr, dbName, 
 	require.True(t, cfg.AllowNativePasswords)
 	// Nothing to assert about rejectReadOnly: the driver applies it
 	// unconditionally and no longer carries the option (see DBConfig).
-	require.Equal(t, interpolateParams, cfg.InterpolateParams)
+	// Always on, so no "?" query is prepared on the server (see newDSN).
+	require.True(t, cfg.InterpolateParams)
 	require.Equal(t, "utf8mb4_bin", cfg.Collation)
 	require.Equal(t, `"NO_AUTO_VALUE_ON_ZERO"`, cfg.Params["sql_mode"])
 	require.Equal(t, `"+00:00"`, cfg.Params["time_zone"])
@@ -47,6 +48,18 @@ func TestNewDSNStrictSQLMode(t *testing.T) {
 	cfg, err := mysql.ParseDSN(resp)
 	require.NoError(t, err)
 	require.Equal(t, `"NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION"`, cfg.Params["sql_mode"])
+}
+
+// TestNewDSNServerTimeZone checks that ServerTimeZone gives the session the
+// server's global time_zone instead of UTC.
+func TestNewDSNServerTimeZone(t *testing.T) {
+	config := NewDBConfig()
+	config.ServerTimeZone = true
+	resp, err := newDSN("root:password@tcp(127.0.0.1:3306)/test", config)
+	require.NoError(t, err)
+	cfg, err := mysql.ParseDSN(resp)
+	require.NoError(t, err)
+	require.Equal(t, "@@GLOBAL.time_zone", cfg.Params["time_zone"])
 }
 
 // TestNewDSNMaxAllowedPacket checks that the driver takes its packet limit
@@ -92,45 +105,43 @@ func TestNewDSN(t *testing.T) {
 	dsn := "root:password@tcp(127.0.0.1:3306)/test"
 	resp, err := newDSN(dsn, NewDBConfig())
 	require.NoError(t, err)
-	assertDSNConfig(t, resp, "root", "password", "127.0.0.1:3306", "test", "custom", false)
+	assertDSNConfig(t, resp, "root", "password", "127.0.0.1:3306", "test", "custom")
 
-	// With interpolate on.
-	config := NewDBConfig()
-	config.InterpolateParams = true
-	resp, err = newDSN(dsn, config)
+	// A DSN that turns interpolation off is overridden.
+	resp, err = newDSN(dsn+"?interpolateParams=false", NewDBConfig())
 	require.NoError(t, err)
-	assertDSNConfig(t, resp, "root", "password", "127.0.0.1:3306", "test", "custom", true)
+	assertDSNConfig(t, resp, "root", "password", "127.0.0.1:3306", "test", "custom")
 
 	// Also with TLS for non-RDS hosts (now includes tls=custom)
 	dsn = "root:password@tcp(mydbhost.internal:3306)/test"
 	resp, err = newDSN(dsn, NewDBConfig())
 	require.NoError(t, err)
-	assertDSNConfig(t, resp, "root", "password", "mydbhost.internal:3306", "test", "custom", false)
+	assertDSNConfig(t, resp, "root", "password", "mydbhost.internal:3306", "test", "custom")
 
 	// However, if it is RDS - it will be changed to use rds bundle.
 	dsn = "root:password@tcp(tern-001.cluster-ro-ckxxxxxxvm.us-west-2.rds.amazonaws.com)/test"
 	resp, err = newDSN(dsn, NewDBConfig())
 	require.NoError(t, err)
-	assertDSNConfig(t, resp, "root", "password", "tern-001.cluster-ro-ckxxxxxxvm.us-west-2.rds.amazonaws.com:3306", "test", "rds", false)
+	assertDSNConfig(t, resp, "root", "password", "tern-001.cluster-ro-ckxxxxxxvm.us-west-2.rds.amazonaws.com:3306", "test", "rds")
 
 	// This is with optional port too
 	dsn = "root:password@tcp(tern-001.cluster-ro-ckxxxxxxvm.us-west-2.rds.amazonaws.com:12345)/test"
 	resp, err = newDSN(dsn, NewDBConfig())
 	require.NoError(t, err)
-	assertDSNConfig(t, resp, "root", "password", "tern-001.cluster-ro-ckxxxxxxvm.us-west-2.rds.amazonaws.com:12345", "test", "rds", false)
+	assertDSNConfig(t, resp, "root", "password", "tern-001.cluster-ro-ckxxxxxxvm.us-west-2.rds.amazonaws.com:12345", "test", "rds")
 
 	// Password with special characters (e.g. AWS IAM auth token with ?, @, &)
 	iamToken := "dbhost.rds.amazonaws.com:3306/?Action=connect&DBUser=iam_user&X-Amz-Signature=abc123"
 	dsn = fmt.Sprintf("iam_user:%s@tcp(host.docker.internal:8410)/mydb", iamToken)
 	resp, err = newDSN(dsn, NewDBConfig())
 	require.NoError(t, err)
-	assertDSNConfig(t, resp, "iam_user", iamToken, "host.docker.internal:8410", "mydb", "custom", false)
+	assertDSNConfig(t, resp, "iam_user", iamToken, "host.docker.internal:8410", "mydb", "custom")
 
 	// DSN with explicit tls parameter — TLS config preserved, but session vars still applied
 	dsn = "root:password@tcp(127.0.0.1:3306)/test?tls=skip-verify"
 	resp, err = newDSN(dsn, NewDBConfig())
 	require.NoError(t, err)
-	assertDSNConfig(t, resp, "root", "password", "127.0.0.1:3306", "test", "skip-verify", false)
+	assertDSNConfig(t, resp, "root", "password", "127.0.0.1:3306", "test", "skip-verify")
 
 	// Invalid DSN, can't parse.
 	dsn = "invalid"

@@ -423,6 +423,11 @@ func newDSN(dsn string, config *DBConfig) (string, error) {
 	}
 	cfg.Params["sql_mode"] = sessionSQLMode(config)
 	cfg.Params["time_zone"] = `"+00:00"`
+	if config.ServerTimeZone {
+		// The driver sends each param as SET name=value, so this copies
+		// the global value into the session.
+		cfg.Params["time_zone"] = "@@GLOBAL.time_zone"
+	}
 	cfg.Params["innodb_lock_wait_timeout"] = strconv.Itoa(config.InnodbLockWaitTimeout)
 	cfg.Params["lock_wait_timeout"] = strconv.Itoa(config.LockWaitTimeout)
 	cfg.Params["range_optimizer_max_mem_size"] = strconv.FormatInt(config.RangeOptimizerMaxMemSize, 10)
@@ -438,7 +443,16 @@ func newDSN(dsn string, config *DBConfig) (string, error) {
 	// connection that reports a read-only error unconditionally — the option
 	// and its default-off are gone — so the blue/green and Aurora-failover
 	// protection spirit used to opt into is now simply how the driver behaves.
-	cfg.InterpolateParams = config.InterpolateParams
+	// Always interpolate query arguments in the client. A query that passes
+	// "?" arguments is then sent as one text query, and never prepared on
+	// the server, where each prepared statement holds one of the server's
+	// max_prepared_stmt_count slots. While other clients hold every slot, a
+	// server-side PREPARE fails with error 1461. The driver still prepares on
+	// the server when it cannot interpolate (see interpolateParams in
+	// github.com/block/mysql): a "?" count that does not match the
+	// arguments, an argument type it does not handle, or a result larger
+	// than max_allowed_packet.
+	cfg.InterpolateParams = true
 	// Use the server's max_allowed_packet as the driver's packet limit
 	// instead of the driver's fixed 64 MiB default, unless the DSN sets a
 	// different value. A DSN that sets exactly the default (67108864) cannot

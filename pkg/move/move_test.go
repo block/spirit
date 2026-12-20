@@ -1127,10 +1127,8 @@ func TestMoveDoesNotYetRequireRoutineVisibility(t *testing.T) {
 	}
 	t.Cleanup(func() { testutils.RunSQLInDatabaseAsRoot(t, "", "DROP USER IF EXISTS "+user) })
 
-	cfg, err := mysql.ParseDSN(testutils.DSN())
-	require.NoError(t, err)
 	runner, err := NewRunner(&Move{
-		SourceDSN: fmt.Sprintf("%s:@tcp(%s)/%s", user, cfg.Addr, srcDB),
+		SourceDSN: testutils.DSNForUser(user, "", srcDB),
 		TargetDSN: testutils.DSNForDatabase(destDB),
 		Common:    flags.Common{Threads: 2, WriteThreads: 2},
 	})

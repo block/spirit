@@ -94,7 +94,7 @@ func restoreValueExprText(expr ast.ExprNode, bareTimestampKeyword bool) any {
 
 // restoreValueExprTextWith is restoreValueExprText with extra restore flags
 // added to whichever flag set the expression's shape selects, so that a
-// normalization rule can render in the shape's own form plus, say,
+// canonicalization rule can render in the shape's own form plus, say,
 // RestoreSkipRedundantParentheses.
 func restoreValueExprTextWith(expr ast.ExprNode, bareTimestampKeyword bool, extra format.RestoreFlags) any {
 	if expr == nil {
@@ -168,7 +168,7 @@ func isTimestampFuncName(name string) bool {
 }
 
 // parseExpressionText re-parses an expression that was previously restored to
-// text, returning its AST node. Normalization rules use it to work on the tree
+// text, returning its AST node. Canonicalization rules use it to work on the tree
 // rather than on the text: the structured form is where a MySQL canonical form
 // can be reasoned about.
 //
@@ -219,7 +219,7 @@ func rewriteExpressionText(p *parser.Parser, text *string, render func(ast.ExprN
 		return false
 	}
 	// A rewriter edits nodes in place, so the node handed back is the
-	// expression it was given. Check rather than assert anyway: normalization
+	// expression it was given. Check rather than assert anyway: canonicalization
 	// runs on every parse, and leaving the text alone beats panicking if a
 	// future visitor change breaks that.
 	rewritten, ok := node.(ast.ExprNode)

@@ -41,7 +41,6 @@ type DBConfig struct {
 	MaxRetries               int // Total attempts, not retries after the first: 1 means a single attempt.
 	MaxOpenConnections       int
 	RangeOptimizerMaxMemSize int64
-	InterpolateParams        bool
 	ForceKill                bool // If true, kill locking transactions to acquire metadata locks (default: true)
 	// StrictSQLMode adds STRICT_ALL_TABLES and NO_ENGINE_SUBSTITUTION to the
 	// session sql_mode (see newDSN), for a caller that runs DDL natively with
@@ -60,6 +59,13 @@ type DBConfig struct {
 	// Setting it only on the DBConfig passed to ForceExec leaves the pool's
 	// sessions non-strict. Default: false.
 	StrictSQLMode bool
+	// ServerTimeZone keeps the server's global time_zone for the session,
+	// instead of "+00:00" (see newDSN). It is for a caller that runs a query
+	// the user wrote, such as `spirit archive`: there NOW() and a literal
+	// compared with a DATETIME or TIMESTAMP column must mean what they mean
+	// in a default session. Like StrictSQLMode it takes effect when the pool
+	// is opened. Default: false.
+	ServerTimeZone bool
 	// There is deliberately no RejectReadOnly here. It used to map to the
 	// driver's rejectReadOnly option and defaulted to true, guarding against
 	// landing on a demoted, now-read-only Aurora primary after a blue/green
@@ -92,10 +98,9 @@ func NewDBConfig() *DBConfig {
 		LockWaitTimeout:          30,
 		InnodbLockWaitTimeout:    3,
 		MaxRetries:               3,
-		MaxOpenConnections:       32,    // default is high for historical tests; every real caller overwrites it (migrate with --max-connections, move from its thread counts).
-		RangeOptimizerMaxMemSize: 0,     // default is 8M, we set to unlimited. Not user configurable (may reconsider in the future).
-		InterpolateParams:        false, // default is false
-		ForceKill:                true,  // default is true
+		MaxOpenConnections:       32,   // default is high for historical tests; every real caller overwrites it (migrate with --max-connections, move from its thread counts).
+		RangeOptimizerMaxMemSize: 0,    // default is 8M, we set to unlimited. Not user configurable (may reconsider in the future).
+		ForceKill:                true, // default is true
 		// TLS defaults
 		TLSMode:            "PREFERRED", // default to PREFERRED mode like MySQL
 		TLSCertificatePath: "",          // no custom certificate by default

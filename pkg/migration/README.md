@@ -112,6 +112,7 @@ After preflight checks pass, `setup` tries `resumeFromCheckpoint` first. If the 
 
 1. `DROP TABLE IF EXISTS _<table>_new`, then `CREATE TABLE _<table>_new LIKE <table>`.
 2. `ALTER TABLE _<table>_new <alter>`, with `ALGORITHM=COPY` (retried without it). `CHECK` constraint names are rewritten, because `CREATE TABLE ... LIKE` renames them. The source's `AUTO_INCREMENT` counter is carried across.
+   If MySQL rejects the ALTER with error 1674 (a nondeterministic expression default such as `DEFAULT (UUID())` in `ADD COLUMN`: DDL is statement-logged, so MySQL refuses it even on an empty table), `retryExpressionDefaults` splits it in two with `statement.SplitAddColumnExpressionDefaults`: add the columns without their expression defaults, then `ALTER COLUMN ... SET DEFAULT`. Both run on the empty `_new` table before any row is copied, so the row copy evaluates the default for each row under row-based logging. The split accepts ALTERs that only add columns (including generated columns), indexes (including `UNIQUE`) and `CHECK` constraints; anything else keeps the original error. The source table and the checkpointed statement are unchanged. Rows the change feed replays are rewritten with a newly generated value while `_new` is still private.
 3. Create the checkpoint table (drop and recreate).
 4. If `--defer-cutover` is set, create `_spirit_sentinel`.
 
@@ -197,6 +198,7 @@ Package [`pkg/check`](../check/README.md) holds the rules that decide whether Sp
 |-------|-------------|--------|
 | `PhasePreRun` | `Migration.Run`, before `Runner.Run` (see [below](#using-spirit-migration-as-a-go-package)) | `version` |
 | `PhaseStatement` | Before advisory locks and the INSTANT/INPLACE attempt | `addforeignkey`, `enumReorder`, `enumSetRemoval`, `illegalClause`, `primarykey`, `primarykeybit`, `primarykeycollationstatement`, `primarykeyexists`, `primarykeyfloat`, `setReorder`, `tableidentifier` |
+| `PhasePrivileges` | Before any statement runs, including a single `CREATE TABLE` or `DROP TABLE` that Spirit runs directly | `referencesprivilege` |
 | `PhasePreflight` | After the INSTANT/INPLACE attempt fails, before setup | `addforeignkey`, `configuration`, `dropadd`, `enumReorder`, `enumSetRemoval`, `hasforeignkeys`, `hastriggers`, `illegalClause`, `primarykey`, `privileges`, `rename`, `replica`, `setReorder`, `settings`, `tableidentifier`, `tablename`, `version` |
 | `PhasePostSetup` | After `_new` exists, before the copy | `hasforeignkeys`, `primarykeybit`, `primarykeycollation`, `primarykeyfloat`, `replicahealth` |
 | `PhaseCutover` | After the sentinel wait, before cutover | `hasforeignkeys`, `hastriggers`, `replicahealth` |
@@ -205,6 +207,7 @@ Package [`pkg/check`](../check/README.md) holds the rules that decide whether Sp
 What the checks enforce, grouped:
 
 - **Server configuration and privileges** (`version`, `configuration`, `privileges`, `replica`, `replicahealth`): MySQL 8.0+, row-based binlogs with full row images, the privileges listed in the root [README](../../README.md#requirements), and healthy, readable replicas when `--replica-dsn` is set.
+- **Statement privileges** (`referencesprivilege`): a `CREATE TABLE` with a foreign key needs `REFERENCES` on each parent table, granted globally, on the parent's database, or on the parent table. A column-level grant is not enough: MySQL refuses the foreign key without a table-level grant. A column's inline `REFERENCES` counts from MySQL 9.0, the first version that creates a foreign key from it. Table names are compared exactly when `lower_case_table_names` is 0, and ignoring case otherwise. `check.PrivilegeRefusal` exposes this phase to callers that want to know before running a statement.
 - **Settings** (`settings`): `--threads` between 1 and 64, `--replica-max-lag` between 10s and 4h.
 - **Names** (`tablename`, `tableidentifier`): non-empty, at most 64 characters, and no `.` or backtick in the schema or table name.
 - **Primary key** (`primarykey`, `primarykeyexists`, `primarykeybit`, `primarykeyfloat`, `primarykeycollation`, `primarykeycollationstatement`): the table must have a primary key, and the `ALTER` must not drop it, change its collation, or involve a `BIT` or `FLOAT` primary key column. The chunkers and the change source depend on comparing key values exactly.
@@ -213,7 +216,7 @@ What the checks enforce, grouped:
 
 Statement-phase checks use only the statement and the table's current definition, with no database connection. A failure in this phase is certain: Spirit can never run the statement. Checks that MySQL's own DDL might satisfy (`dropadd`, `rename`) are excluded from it. `check.StatementRefusal` exposes this phase to callers that want to classify a statement before running it.
 
-A check wraps its error with `refuse()` (matched by `check.ErrRefused`) when retrying cannot help. Only `hasforeignkeys` and `hastriggers` do this, so that cutover stops retrying when they fail. No flag skips a check.
+A check wraps its error with `refuse()` (matched by `check.ErrRefused`) when retrying cannot help. `hasforeignkeys` and `hastriggers` do this so that cutover stops retrying when they fail, and `referencesprivilege` does it because a missing grant does not appear on its own. No flag skips a check.
 
 To add a check, see [pkg/check](../check/README.md#adding-a-check).
 
@@ -309,8 +312,7 @@ func (sm *Spirit) Execute(ctx context.Context, m *ExecutableTask) error {
 		// flags.Common and flags.Cutover are embedded, so a composite
 		// literal must name them.
 		Common: flags.Common{
-			Threads:           m.Concurrency,
-			InterpolateParams: true,
+			Threads: m.Concurrency,
 		},
 		Cutover: flags.Cutover{
 			LockWaitTimeout: m.LockWaitTimeout, // time.Duration

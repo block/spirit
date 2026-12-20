@@ -112,7 +112,7 @@ func formatColumnDefinition(col *Column) string {
 	// Nullable. A nullable AUTO_INCREMENT column writes its NULL after the
 	// AUTO_INCREMENT attribute: MySQL applies the attributes in order and
 	// AUTO_INCREMENT implies NOT NULL, so `int NULL AUTO_INCREMENT` is stored
-	// NOT NULL (see autoIncrementNotNullNormalizer).
+	// NOT NULL (see autoIncrementNotNullCanonicalizer).
 	nullAfterAutoInc := col.Nullable && col.AutoInc
 	switch {
 	case !col.Nullable:
@@ -219,7 +219,7 @@ func formatColumnDefinition(col *Column) string {
 
 	// NOTE: column-level CHECK constraints are deliberately not emitted here.
 	// The parser hoists them into table-level constraints (see
-	// columnCheckNormalizer), so they are emitted as ADD CONSTRAINT ... CHECK
+	// columnCheckCanonicalizer), so they are emitted as ADD CONSTRAINT ... CHECK
 	// by diffConstraints. Emitting them inline in a MODIFY/ADD COLUMN would
 	// make MySQL hoist them to a table-level CHECK with an auto-name, breaking
 	// re-diff convergence and risking a spurious DROP CHECK.
@@ -232,7 +232,7 @@ func formatAddIndex(idx *Index) string {
 	var parts []string
 
 	// Build the ADD clause: keyword + optional name.
-	// The name is omitted when empty (safety net; indexNameNormalizer should
+	// The name is omitted when empty (safety net; indexNameCanonicalizer should
 	// have already assigned one during parsing).
 	var keyword string
 	switch idx.Type {
