@@ -427,6 +427,12 @@ Requires indexes to be made invisible before dropping them as a safety measure. 
 
 A drop that another index covers is reported as Info instead, with the reason it is safe. An index covers the dropped one when the table keeps it visible, or the same ALTER TABLE adds it visible, and its columns with the primary key appended start with the dropped index's columns with the primary key appended. That is the order InnoDB keeps secondary index entries in, so every query that uses the dropped index can use the covering one. This includes rebuilding an index under the same name on the same columns, or on its columns followed by the primary key. A unique index is covered only by a unique index on the same columns, because making an index invisible keeps its constraint in force. When an index serves a unique index's queries but not its uniqueness, the violation keeps the configured severity and says the table will accept duplicate values. No coverage is claimed when the table has no primary key, the ALTER TABLE changes the primary key, the changes hold more than one ALTER TABLE for the table, or the existing table definition is not available.
 
+The violation names the dropped index's columns, and says when it is unique, because a `DROP INDEX` statement names only the index. It reads from the existing table definition, so a drop on a table whose definition is not available names only the index:
+
+```
+Unique index "uk_email" on columns ("tenant_id", "email") should be made invisible before dropping to ensure it's not needed
+```
+
 When an ALTER TABLE drops an index and adds a narrower one under the same name, the violation names the columns the index loses. The index cannot be made invisible first in that case, because the new index has the same name, so the suggestion is to add the new index under another name.
 
 **Configuration Options:**

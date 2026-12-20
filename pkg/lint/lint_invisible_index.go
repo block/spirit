@@ -154,7 +154,7 @@ func (l *InvisibleIndexBeforeDropLinter) Lint(existingTables []*statement.Create
 			violations = append(violations, Violation{
 				Linter:     l,
 				Severity:   severity,
-				Message:    fmt.Sprintf("Index %q should be made invisible before dropping to ensure it's not needed", indexName),
+				Message:    invisibleFirstMessage(existing, indexName),
 				Location:   location,
 				Suggestion: &suggestion,
 			})
@@ -162,6 +162,38 @@ func (l *InvisibleIndexBeforeDropLinter) Lint(existingTables []*statement.Create
 	}
 
 	return violations
+}
+
+// invisibleFirstMessage asks for an index to be made invisible before it is
+// dropped. It names the index's key parts, and whether it is unique, when the
+// table as it is now defines the index, because the drop statement names only
+// the index and a reviewer needs to know what it covered.
+func invisibleFirstMessage(existing *statement.CreateTable, indexName string) string {
+	const rest = "should be made invisible before dropping to ensure it's not needed"
+	idx, ok := indexNamed(existing, indexName)
+	if !ok {
+		return fmt.Sprintf("Index %q %s", indexName, rest)
+	}
+	kind := "Index"
+	if idx.Type == "UNIQUE" {
+		kind = "Unique index"
+	}
+	return fmt.Sprintf("%s %q on %s %s", kind, indexName, indexColumnsPhrase(idx), rest)
+}
+
+// indexNamed returns the index of existing named name, matched
+// case-insensitively as MySQL matches index names. It returns false when
+// existing is nil or has no such index with key parts.
+func indexNamed(existing *statement.CreateTable, name string) (statement.Index, bool) {
+	if existing == nil {
+		return statement.Index{}, false
+	}
+	for _, idx := range existing.GetIndexes() {
+		if strings.EqualFold(idx.Name, name) && len(indexParts(idx)) > 0 {
+			return idx, true
+		}
+	}
+	return statement.Index{}, false
 }
 
 // alterStatementsPerTable counts the ALTER TABLE statements in changes for

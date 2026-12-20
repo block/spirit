@@ -27,6 +27,41 @@ func TestInvisibleIndexBeforeDropLinter_DropWithoutInvisible(t *testing.T) {
 	require.Contains(t, *violations[0].Suggestion, "ALTER INDEX idx_email INVISIBLE")
 }
 
+// A drop names the index's columns, and says when it is unique, because the
+// statement itself names only the index. The index is found whatever letter
+// case the statement spells it in.
+func TestInvisibleIndexBeforeDropLinter_NamesTheDroppedIndexColumns(t *testing.T) {
+	tests := []struct {
+		name  string
+		index string
+		want  string
+	}{
+		{
+			name:  "one column",
+			index: "INDEX idx_email (email)",
+			want:  `Index "IDX_EMAIL" on column "email" should be made invisible before dropping to ensure it's not needed`,
+		},
+		{
+			name:  "several columns, unique",
+			index: "UNIQUE KEY idx_email (tenant_id, email(20))",
+			want:  `Unique index "IDX_EMAIL" on columns ("tenant_id", "email(20)") should be made invisible before dropping to ensure it's not needed`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ct, err := statement.ParseCreateTable("CREATE TABLE users (id bigint NOT NULL, tenant_id bigint NOT NULL, email varchar(255) NOT NULL, PRIMARY KEY (id), " + tt.index + ")")
+			require.NoError(t, err)
+			stmts, err := statement.New("ALTER TABLE users DROP INDEX IDX_EMAIL")
+			require.NoError(t, err)
+
+			violations := (&InvisibleIndexBeforeDropLinter{}).Lint([]*statement.CreateTable{ct}, stmts)
+
+			require.Len(t, violations, 1)
+			require.Equal(t, tt.want, violations[0].Message)
+		})
+	}
+}
+
 func TestInvisibleIndexBeforeDropLinter_DropAfterInvisibleInSameAlter(t *testing.T) {
 	sql := "ALTER TABLE users ALTER INDEX idx_email INVISIBLE, DROP INDEX idx_email"
 	stmts, err := statement.New(sql)
