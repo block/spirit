@@ -169,7 +169,7 @@ pkg/
   statement/  → SQL parsing via pkg/parser (ALTER, CREATE, DROP, RENAME)
   lint/       → Static analysis framework for schemas and DDL (built-in linters)
   fmt/        → Schema file formatter (canonicalize CREATE TABLE .sql files)
-  archive/    → Row archiver: moves the rows a query matches into a staging table, one chunk per transaction, then renames it to the destination
+  archive/    → Row archiver (experimental): moves the rows a query matches into a staging table, one chunk per transaction, then renames it to the destination
   throttler/  → Rate limiting interface (noop, mock, replica-lag based)
   status/     → State machine and progress reporting
   runtime/    → Runner pieces shared by the triplet: status block, Progress report, fatal change-feed handler, Run lifecycle
@@ -268,7 +268,7 @@ These three runners began as copy-paste forks and **drift silently** — a safet
 | Lockless (optimistic) checksum, N sources × M targets | `pkg/checksum` `LocklessChecker` | move (always), datasync (always), migration (default; `--legacy-checksum` selects `SingleChecker`) |
 | Row copy, write layer, chunking, change feed, connections, throttling | `pkg/copier`, `pkg/applier`, `pkg/table`, `pkg/change`, `pkg/dbconn`, `pkg/throttler` | all |
 | Aurora load throttling, always on when the watched server is Aurora (`throttler.AuroraSetup`: threads + commit-latency throttlers and their monitor pool; `--max-commit-latency`, default `100ms`, `0` disables — same semantics in all three). Open the monitor pool with `dbconn.MonitorOpener`, build with `throttler.BuildAurora` (the probe field tests replace), release a result with `AuroraResult.Close` | `pkg/throttler`, `pkg/dbconn` | migration (its source), move (every target), datasync (its target) |
-| Shared CLI flags: `--threads`, `--write-threads`, `--max-connections`, `--target-chunk-size`, `--max-commit-latency`, `--skip-autoscaling`, `--checkpoint-max-age`, `--interpolate-params`, `--tls-mode`, `--tls-ca` (one Kong struct embedded anonymously in `Migration`/`Move`/`Sync`; `Validate`, `Normalize` for programmatic zero values, `ApplyTo` for the `dbconn.DBConfig`) | `pkg/flags` (`Common`) | migration, move, datasync |
+| Shared CLI flags: `--threads`, `--write-threads`, `--max-connections`, `--target-chunk-size`, `--max-commit-latency`, `--skip-autoscaling`, `--checkpoint-max-age`, `--tls-mode`, `--tls-ca` (one Kong struct embedded anonymously in `Migration`/`Move`/`Sync`; `Validate`, `Normalize` for programmatic zero values, `ApplyTo` for the `dbconn.DBConfig`) | `pkg/flags` (`Common`) | migration, move, datasync |
 | Cutover CLI flags: `--force-kill-after`, `--lock-wait-timeout`, `--defer-cutover` (`Validate`, `ApplyTo`, and `WaitsOnSentinel` — `DeferCutOver` — which decides whether the run blocks on the sentinel; only a deferred run waits, so a sentinel left behind by another run never holds a cutover nobody deferred) | `pkg/flags` (`Cutover`) | migration, move (datasync has no cutover and takes no table locks) |
 | Aurora autoscaling setup: the engage/disable decision, bounds derivation and logging, sized from the same `AuroraResult` that built the throttlers | `pkg/concurrency` (`Engage`, `Derive`, `Plan`) | migration, move, datasync |
 | `Close` teardown order: cancel, wait for the checkpoint dumper, run every step and join the errors | `pkg/runtime` (`Lifecycle.Teardown`; the runner supplies its steps) | migration, move, datasync |

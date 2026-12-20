@@ -1281,7 +1281,6 @@ func (r *Runner) buildReplicaThrottlers() ([]throttler.Throttler, error) {
 	// Create a separate DB config for replica connections
 	replicaDBConfig := dbconn.NewDBConfig()
 	replicaDBConfig.LockWaitTimeout = r.dbConfig.LockWaitTimeout
-	replicaDBConfig.InterpolateParams = r.dbConfig.InterpolateParams
 	replicaDBConfig.MaxOpenConnections = r.dbConfig.MaxOpenConnections
 
 	// Copy TLS settings from main DB config to replica config

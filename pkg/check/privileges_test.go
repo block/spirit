@@ -3,7 +3,6 @@ package check
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"log/slog"
 	"testing"
 
@@ -18,7 +17,7 @@ func TestPrivileges(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root" // needs grant privilege
-	db, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	db, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 
@@ -33,7 +32,7 @@ func TestPrivileges(t *testing.T) {
 	config.User = "testprivsuser"
 	config.Passwd = ""
 
-	lowPrivDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	lowPrivDB, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 
 	r := Resources{
@@ -78,7 +77,7 @@ func TestPrivileges(t *testing.T) {
 	// There seems to be a race in MySQL where privileges don't show up immediately
 	// That this can work around.
 	require.NoError(t, lowPrivDB.Close())
-	lowPrivDB, err = sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	lowPrivDB, err = sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(lowPrivDB)
 	r.Sources[0].DB = lowPrivDB
@@ -110,7 +109,7 @@ func TestPrivilegesWithRDSSuperuserRole(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root"
-	db, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	db, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	// Close in a cleanup, not a defer: cleanups run last-in first-out after
 	// the test returns, so the drops registered below still have a connection.
@@ -146,7 +145,7 @@ func TestPrivilegesWithRDSSuperuserRole(t *testing.T) {
 
 	// check reconnects, so each new grant to the role is picked up.
 	check := func() error {
-		lowPrivDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+		lowPrivDB, err := sql.Open("block-mysql", config.FormatDSN())
 		require.NoError(t, err)
 		defer utils.CloseAndLog(lowPrivDB)
 		r := Resources{
@@ -184,7 +183,7 @@ func TestPrivilegesShadowedDatabaseGrant(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root" // needs grant privilege
-	db, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	db, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(db)
 
@@ -207,7 +206,7 @@ func TestPrivilegesShadowedDatabaseGrant(t *testing.T) {
 
 	config.User = "testprivsshadow"
 	config.Passwd = ""
-	lowPrivDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	lowPrivDB, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(lowPrivDB)
 

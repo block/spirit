@@ -3,7 +3,6 @@ package check
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
 
 	"github.com/block/mysql"
@@ -24,7 +23,7 @@ func TestReferencesPrivilege(t *testing.T) {
 	config, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
 	config.User = "root" // needs grant privilege
-	rootDB, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+	rootDB, err := sql.Open("block-mysql", config.FormatDSN())
 	require.NoError(t, err)
 	// Closed by a cleanup registered before the one that drops the test's
 	// tables and user, so the drops run while the connection is still open.
@@ -52,7 +51,7 @@ func TestReferencesPrivilege(t *testing.T) {
 	config.User = user
 	config.Passwd = ""
 	openUserDB := func(t *testing.T) *sql.DB {
-		db, err := sql.Open("block-mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", config.User, config.Passwd, config.Addr, config.DBName))
+		db, err := sql.Open("block-mysql", config.FormatDSN())
 		require.NoError(t, err)
 		t.Cleanup(func() { utils.CloseAndLog(db) })
 		return db

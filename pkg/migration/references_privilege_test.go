@@ -3,7 +3,6 @@ package migration
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
 
 	"github.com/block/mysql"
@@ -21,7 +20,7 @@ import (
 func TestCreateTableWithoutReferencesPrivilegeIsRefused(t *testing.T) {
 	cfg, err := mysql.ParseDSN(testutils.DSN())
 	require.NoError(t, err)
-	rootDB, err := sql.Open("block-mysql", fmt.Sprintf("root:%s@tcp(%s)/%s", cfg.Passwd, cfg.Addr, cfg.DBName))
+	rootDB, err := sql.Open("block-mysql", testutils.DSNForUser("root", cfg.Passwd, cfg.DBName))
 	require.NoError(t, err)
 	// Closed by a cleanup registered before the one that drops the test's
 	// tables and user, so the drops run while the connection is still open.
