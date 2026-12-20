@@ -20,7 +20,11 @@ import (
 type ResumeWindowState string
 
 const (
-	// ResumeWindowOpen means a run can resume until ResumeBy.
+	// ResumeWindowOpen means a run can resume now, and should until ResumeBy.
+	// ResumeBy can already be in the past: MySQL purges an expired binary log
+	// only when it rotates, flushes or restarts its logs, so a quiet source can
+	// keep the checkpointed position after its retention runs out. The window
+	// can then close at any moment.
 	ResumeWindowOpen ResumeWindowState = "open"
 	// ResumeWindowRetentionUnknown means a run can resume now, but Spirit
 	// cannot read when the source will purge the binary logs it needs, as on
@@ -43,7 +47,9 @@ type ResumeWindow struct {
 	// when the checkpoint was written, which is shortly after its position was
 	// committed, so the source can purge the position a little before
 	// ResumeBy. When the retention is unknown it is the max-age limit alone.
-	// Zero when State is ResumeWindowClosed.
+	// It is in the past when the retention ran out but the source has not
+	// purged the position yet, which leaves State open. Zero when State is
+	// ResumeWindowClosed.
 	ResumeBy time.Time
 }
 

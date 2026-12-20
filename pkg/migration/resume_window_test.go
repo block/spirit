@@ -7,8 +7,10 @@ import (
 
 	"github.com/block/spirit/pkg/change"
 	"github.com/block/spirit/pkg/checkpoint"
+	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/status"
 	"github.com/block/spirit/pkg/testutils"
+	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +18,9 @@ import (
 // TestReadResumeWindowAfterStop stops a migration during its copy, as an
 // operator's stop does, and reads how long it can stay stopped: open, with a
 // deadline no later than --checkpoint-max-age after the checkpoint. Once the
-// table the copy writes to is gone, the window is closed.
+// table the copy writes to is gone, the window is closed. The checkpoint's
+// position is a GTID set on a server with GTIDs enabled and a binlog file and
+// offset otherwise, so the CI runners with and without GTIDs cover both.
 func TestReadResumeWindowAfterStop(t *testing.T) {
 	t.Parallel()
 	tt := testutils.NewTestTable(t, "resumewindow",
@@ -39,6 +43,15 @@ func TestReadResumeWindowAfterStop(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-errCh, context.Canceled)
 	require.NoError(t, m.Close())
+
+	db, err := dbconn.New(testutils.DSN(), dbconn.NewDBConfig())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	gtidEnabled, err := change.GTIDEnabled(t.Context(), db)
+	require.NoError(t, err)
+	rec, err := checkpoint.NewTable(db, utils.CheckpointTableName("resumewindow"), checkpoint.Transient).ReadLatest(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, gtidEnabled, change.IsGTIDPosition(rec.Position), "checkpoint position %q", rec.Position)
 
 	migration := NewTestMigration(t, WithStatement("ALTER TABLE `resumewindow` ENGINE=InnoDB"))
 	window, err := ReadResumeWindow(t.Context(), migration)
@@ -95,6 +108,14 @@ func TestPresentPositionWindow(t *testing.T) {
 			name:      "never purges",
 			retention: change.BinlogRetention{Known: true},
 			want:      ResumeWindow{State: ResumeWindowOpen, ResumeBy: created.Add(week)},
+		},
+		{
+			// MySQL purges an expired binary log only when it rotates its
+			// logs, so a checkpoint older than the retention can still have
+			// its position. The window stays open with a deadline in the past.
+			name:      "retention already passed while the position is present",
+			retention: change.BinlogRetention{Known: true, Expires: true, Duration: day},
+			want:      ResumeWindow{State: ResumeWindowOpen, ResumeBy: created.Add(day)},
 		},
 		{
 			name:      "unknown retention",
