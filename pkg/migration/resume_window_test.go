@@ -57,7 +57,7 @@ func TestReadResumeWindowAfterStop(t *testing.T) {
 
 // TestPresentPositionWindow pins the window of a checkpoint whose position the
 // source still has: the earlier of the retention and --checkpoint-max-age, and
-// no deadline when the retention is unknown.
+// the max age alone when the retention is unknown.
 func TestPresentPositionWindow(t *testing.T) {
 	created := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 	day := 24 * time.Hour
@@ -85,7 +85,7 @@ func TestPresentPositionWindow(t *testing.T) {
 		{
 			name:      "unknown retention",
 			retention: change.BinlogRetention{},
-			want:      ResumeWindow{State: ResumeWindowNoDeadline},
+			want:      ResumeWindow{State: ResumeWindowRetentionUnknown, ResumeBy: created.Add(week)},
 		},
 	}
 	for _, tt := range tests {

@@ -22,10 +22,11 @@ type ResumeWindowState string
 const (
 	// ResumeWindowOpen means a run can resume until ResumeBy.
 	ResumeWindowOpen ResumeWindowState = "open"
-	// ResumeWindowNoDeadline means a run can resume now, but Spirit cannot
-	// read when the source will purge the binary logs it needs, as on Amazon
-	// RDS and Aurora.
-	ResumeWindowNoDeadline ResumeWindowState = "no deadline"
+	// ResumeWindowRetentionUnknown means a run can resume now, but Spirit
+	// cannot read when the source will purge the binary logs it needs, as on
+	// Amazon RDS and Aurora. ResumeBy is then only the latest the window can
+	// close: the source can purge the position before it.
+	ResumeWindowRetentionUnknown ResumeWindowState = "retention unknown"
 	// ResumeWindowClosed means a run starts the copy over: the source no
 	// longer has the checkpointed position, a table the copy writes to is
 	// gone, or the checkpoint is older than --checkpoint-max-age.
@@ -36,12 +37,13 @@ const (
 // its checkpoint.
 type ResumeWindow struct {
 	State ResumeWindowState
-	// ResumeBy is the estimated end of an open window: the earlier of when the
+	// ResumeBy is the estimated end of the window: the earlier of when the
 	// source's binlog retention purges the checkpointed position and when the
 	// checkpoint becomes older than --checkpoint-max-age. Both are counted from
 	// when the checkpoint was written, which is shortly after its position was
 	// committed, so the source can purge the position a little before
-	// ResumeBy. Zero unless State is ResumeWindowOpen.
+	// ResumeBy. When the retention is unknown it is the max-age limit alone.
+	// Zero when State is ResumeWindowClosed.
 	ResumeBy time.Time
 }
 
@@ -108,10 +110,10 @@ func ReadResumeWindow(ctx context.Context, m *Migration) (ResumeWindow, error) {
 // presentPositionWindow is the window of a checkpoint written at createdAt
 // whose position the source still has.
 func presentPositionWindow(createdAt time.Time, maxAge time.Duration, retention change.BinlogRetention) ResumeWindow {
-	if !retention.Known {
-		return ResumeWindow{State: ResumeWindowNoDeadline}
-	}
 	resumeBy := createdAt.Add(maxAge)
+	if !retention.Known {
+		return ResumeWindow{State: ResumeWindowRetentionUnknown, ResumeBy: resumeBy}
+	}
 	if purgeAt := createdAt.Add(retention.Duration); retention.Expires && purgeAt.Before(resumeBy) {
 		resumeBy = purgeAt
 	}
