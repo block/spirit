@@ -914,6 +914,20 @@ func TestRunLinters_ErrorsOnlyForWhatAChangeIntroduces(t *testing.T) {
 			want:     SeverityWarning,
 		},
 		{
+			name:     "a new value on an existing ENUM primary key",
+			linter:   &PrimaryKeyLinter{},
+			existing: []string{"CREATE TABLE ledgers (kind enum('cash','card') NOT NULL, PRIMARY KEY (kind))"},
+			change:   "ALTER TABLE ledgers MODIFY COLUMN kind enum('cash','card','bank') NOT NULL",
+			want:     SeverityWarning,
+		},
+		{
+			name:     "a comment on an existing INT AUTO_INCREMENT primary key",
+			linter:   &PrimaryKeyLinter{},
+			existing: []string{"CREATE TABLE batches (id int NOT NULL AUTO_INCREMENT, PRIMARY KEY (id))"},
+			change:   "ALTER TABLE batches MODIFY COLUMN id int NOT NULL AUTO_INCREMENT COMMENT 'batch id'",
+			want:     SeverityWarning,
+		},
+		{
 			name:     "a primary key changed to VARCHAR",
 			linter:   &PrimaryKeyLinter{},
 			existing: []string{bigintKey},
