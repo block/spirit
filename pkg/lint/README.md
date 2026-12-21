@@ -122,6 +122,8 @@ Each configurable linter defines its own settings keys and values. See the indiv
 - **WARNING**: Best practice violations, potential issues
 - **INFO**: Suggestions, style preferences
 
+An error is only for what the changes introduce. `RunLinters` also runs each linter on the existing schema alone, and reports as a warning any error that the existing schema already has: the same message on the same table and column. A change that only adds a comment to a `VARCHAR` primary key, or to a `TIMESTAMP` column, reports a warning for that column, because the change did not create the problem. A finding about a statement, such as an unsafe `DROP COLUMN`, has no counterpart in the existing schema and stays an error. So does a finding on a table or column the changes create or rename into, even when it reuses a name the changes drop.
+
 ### Violation
 
 ```go
