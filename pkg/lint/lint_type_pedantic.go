@@ -265,6 +265,13 @@ func (l *TypePedanticLinter) tpEffectiveCollation(t *statement.CreateTable, col 
 // exactly like the same-charset case. Deciding which applies would mean
 // reproducing MySQL's charset-superset table, so one sentence names both
 // rather than claiming the milder one.
+func tpCollationConsequence(charsetA, charsetB string) string {
+	if charsetA != charsetB {
+		return "joining columns with different charsets forces an implicit conversion — it prevents index use on the narrower side, and fails outright with ERROR 1267 (Illegal mix of collations) when neither charset converts to the other"
+	}
+	return "comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)"
+}
+
 // tpConvertTo names what a column's suggestion converts it to: the collation
 // alone when its character set stays the same, and both when that changes too.
 // The values are quoted so a reader can copy them as written.
@@ -273,13 +280,6 @@ func tpConvertTo(fromCharset, toCharset, toCollation string) string {
 		return fmt.Sprintf("collation %q", toCollation)
 	}
 	return fmt.Sprintf("character set %q with collation %q", toCharset, toCollation)
-}
-
-func tpCollationConsequence(charsetA, charsetB string) string {
-	if charsetA != charsetB {
-		return "joining columns with different charsets forces an implicit conversion — it prevents index use on the narrower side, and fails outright with ERROR 1267 (Illegal mix of collations) when neither charset converts to the other"
-	}
-	return "comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)"
 }
 
 // tpTieConsequence is tpCollationConsequence for a tied vote, where more than
