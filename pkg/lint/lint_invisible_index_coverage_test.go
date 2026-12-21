@@ -8,7 +8,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const uncoveredDropMessage = `Index "idx_a" should be made invisible before dropping to ensure it's not needed`
+// uncoveredDropMessage is the finding for dropping idx_a with no index left
+// to cover it. on names its key parts, or is empty when the table is unknown.
+func uncoveredDropMessage(on string) string {
+	if on == "" {
+		return `Index "idx_a" should be made invisible before dropping to ensure it's not needed`
+	}
+	return `Index "idx_a" on ` + on + ` should be made invisible before dropping to ensure it's not needed`
+}
 
 // lintIndexDrop runs the linter, configured to raise errors, on alterSQL
 // against the table createSQL defines, and returns its single violation.
@@ -33,10 +40,10 @@ func requireCovered(t *testing.T, v Violation, message string) {
 	assert.Nil(t, v.Suggestion)
 }
 
-func requireUncovered(t *testing.T, v Violation) {
+func requireUncovered(t *testing.T, v Violation, on string) {
 	t.Helper()
 	assert.Equal(t, SeverityError, v.Severity)
-	assert.Equal(t, uncoveredDropMessage, v.Message)
+	assert.Equal(t, uncoveredDropMessage(on), v.Message)
 	require.NotNil(t, v.Suggestion)
 	assert.Contains(t, *v.Suggestion, "ALTER INDEX idx_a INVISIBLE")
 }
@@ -82,7 +89,7 @@ func TestInvisibleIndexBeforeDrop_WiderIndexDoesNotCover(t *testing.T) {
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, b INT, PRIMARY KEY (id), INDEX idx_a (a), INDEX idx_ab (a, b))",
 		"ALTER TABLE t DROP INDEX idx_a")
-	requireUncovered(t, v)
+	requireUncovered(t, v, `column "a"`)
 }
 
 func TestInvisibleIndexBeforeDrop_WiderRebuildNamesTheOrderChange(t *testing.T) {
@@ -131,7 +138,7 @@ func TestInvisibleIndexBeforeDrop_NoCoverageWithoutAStablePrimaryKey(t *testing.
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			requireUncovered(t, lintIndexDrop(t, tt.create, tt.alter))
+			requireUncovered(t, lintIndexDrop(t, tt.create, tt.alter), `column "a"`)
 		})
 	}
 }
@@ -143,7 +150,7 @@ func TestInvisibleIndexBeforeDrop_UnknownTableIsNotCovered(t *testing.T) {
 	require.NoError(t, linter.Configure(map[string]string{"raiseError": "true"}))
 	violations := linter.Lint(nil, stmts)
 	require.Len(t, violations, 1)
-	requireUncovered(t, violations[0])
+	requireUncovered(t, violations[0], "")
 }
 
 // Only an index queries can use covers the dropped one: not one that is or
@@ -194,13 +201,15 @@ func TestInvisibleIndexBeforeDrop_PrefixLengthsAndDirection(t *testing.T) {
 		dropped string
 		kept    string
 		covered bool
+		// on is how an uncovered finding names the dropped index's key part.
+		on string
 	}{
 		{name: "whole column covers a prefix", dropped: "(a(10))", kept: "(a)", covered: true},
 		{name: "longer prefix covers a shorter one", dropped: "(a(10))", kept: "(a(20))", covered: true},
-		{name: "shorter prefix does not cover a longer one", dropped: "(a(20))", kept: "(a(10))", covered: false},
-		{name: "prefix does not cover the whole column", dropped: "(a)", kept: "(a(10))", covered: false},
+		{name: "shorter prefix does not cover a longer one", dropped: "(a(20))", kept: "(a(10))", on: `column "a(20)"`},
+		{name: "prefix does not cover the whole column", dropped: "(a)", kept: "(a(10))", on: `column "a"`},
 		{name: "same direction covers", dropped: "(a DESC)", kept: "(a DESC)", covered: true},
-		{name: "opposite direction does not cover", dropped: "(a DESC)", kept: "(a)", covered: false},
+		{name: "opposite direction does not cover", dropped: "(a DESC)", kept: "(a)", on: `column "a DESC"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -212,7 +221,7 @@ func TestInvisibleIndexBeforeDrop_PrefixLengthsAndDirection(t *testing.T) {
 				assert.Contains(t, v.Message, `index "idx_kept"`)
 				return
 			}
-			requireUncovered(t, v)
+			requireUncovered(t, v, tt.on)
 		})
 	}
 }
@@ -329,5 +338,5 @@ func TestInvisibleIndexBeforeDrop_AppendedPrimaryKeyKeepsItsDirection(t *testing
 	v := lintIndexDrop(t,
 		"CREATE TABLE t (id BIGINT NOT NULL, a INT, PRIMARY KEY (id DESC), INDEX idx_a (a), INDEX idx_a_id (a, id))",
 		"ALTER TABLE t DROP INDEX idx_a")
-	requireUncovered(t, v)
+	requireUncovered(t, v, `column "a"`)
 }
