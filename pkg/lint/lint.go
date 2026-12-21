@@ -61,6 +61,8 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/statement"
@@ -131,7 +133,7 @@ func RunLinters(existingSchema []*statement.CreateTable, changes []*statement.Ab
 
 		// Run the linter
 		lintViolations := linter.l.Lint(existingSchema, changes)
-		violations = append(violations, lintViolations...)
+		violations = append(violations, lowerPreExistingErrors(linter.l, existingSchema, changes, lintViolations)...)
 	}
 
 	// The linters are agnostic to this, but depending on how RunLinters is called,
@@ -160,6 +162,130 @@ func RunLinters(existingSchema []*statement.CreateTable, changes []*statement.Ab
 	}
 
 	return violations, errors.Join(errs...)
+}
+
+// lowerPreExistingErrors reports as a warning each error that the linter
+// also finds in the existing schema on its own, before any change. Such a
+// finding is about what a table already has, such as a VARCHAR primary key
+// that a change only adds a comment to. Only what a change introduces is an
+// error, so a change is never blocked by a finding it did not cause. A
+// finding about a statement, such as an unsafe DROP COLUMN, has no
+// counterpart in the existing schema and keeps its severity, and so does a
+// finding on a table or column the changes create, even one that reuses a
+// dropped name.
+func lowerPreExistingErrors(l Linter, existingSchema []*statement.CreateTable, changes []*statement.AbstractStatement, violations []Violation) []Violation {
+	if len(changes) == 0 || !HasErrors(violations) {
+		return violations
+	}
+	// A linter may return the same slice on every call, so lower severities
+	// on a copy that the existing-schema run below cannot touch.
+	violations = slices.Clone(violations)
+	created := createdInChanges(changes)
+	before := make(map[findingKey]bool)
+	for _, v := range l.Lint(existingSchema, nil) {
+		before[keyOfFinding(v)] = true
+	}
+	for i, v := range violations {
+		if v.Severity != SeverityError || created.has(v.Location) {
+			continue
+		}
+		if before[keyOfFinding(v)] {
+			violations[i].Severity = SeverityWarning
+		}
+	}
+	return violations
+}
+
+// findingKey identifies a finding apart from its severity: what it says and
+// where. A finding the existing schema already has carries the same key in a
+// change's post-state. The table is kept as the linter reports it, because
+// table names can be case-sensitive. Columns never are, so the column and
+// the message, which spells the column as each schema does, are lowercased.
+type findingKey struct {
+	table, column, message string
+}
+
+func keyOfFinding(v Violation) findingKey {
+	key := findingKey{message: strings.ToLower(v.Message)}
+	if v.Location == nil {
+		return key
+	}
+	key.table = v.Location.Table
+	if v.Location.Column != nil {
+		key.column = strings.ToLower(*v.Location.Column)
+	}
+	return key
+}
+
+// createdObjects holds the tables and columns that changes create, by
+// lowercased name. Lowercasing errs toward treating a table as created, which
+// keeps a finding's severity rather than lowering it.
+type createdObjects struct {
+	tables  map[string]bool
+	columns map[string]map[string]bool
+}
+
+// createdInChanges returns the tables that changes create or rename into,
+// and the columns they add or rename into. A column only modified, or renamed
+// to a different letter case of its own name, is not created.
+func createdInChanges(changes []*statement.AbstractStatement) createdObjects {
+	created := createdObjects{tables: newTablesInChanges(changes), columns: make(map[string]map[string]bool)}
+	addColumn := func(table, column string) {
+		t := strings.ToLower(table)
+		if created.columns[t] == nil {
+			created.columns[t] = make(map[string]bool)
+		}
+		created.columns[t][strings.ToLower(column)] = true
+	}
+	for _, change := range changes {
+		if change == nil {
+			continue
+		}
+		if rename, ok := (*change.StmtNode).(*ast.RenameTableStmt); ok {
+			for _, t := range rename.TableToTables {
+				created.tables[strings.ToLower(t.NewTable.Name.O)] = true
+			}
+			continue
+		}
+		at, ok := change.AsAlterTable()
+		if !ok {
+			continue
+		}
+		for _, spec := range at.Specs {
+			if spec.Tp == ast.AlterTableRenameTable && spec.NewTable != nil {
+				created.tables[strings.ToLower(spec.NewTable.Name.O)] = true
+			}
+			for _, col := range spec.NewColumns {
+				if col.Name != nil && columnCreatedBy(spec, col.Name.Name.O) {
+					addColumn(change.Table, col.Name.Name.O)
+				}
+			}
+		}
+	}
+	return created
+}
+
+// columnCreatedBy reports whether an ALTER TABLE spec creates the named
+// column: ADD COLUMN does, and so does CHANGE COLUMN when it renames the
+// column to anything other than a different letter case of its own name.
+func columnCreatedBy(spec *ast.AlterTableSpec, column string) bool {
+	if spec.Tp == ast.AlterTableAddColumns {
+		return true
+	}
+	return spec.Tp == ast.AlterTableChangeColumn && spec.OldColumnName != nil && !strings.EqualFold(column, spec.OldColumnName.Name.O)
+}
+
+// has reports whether a finding's location is a table or column that the
+// changes create.
+func (c createdObjects) has(loc *Location) bool {
+	if loc == nil {
+		return false
+	}
+	table := strings.ToLower(loc.Table)
+	if c.tables[table] {
+		return true
+	}
+	return loc.Column != nil && c.columns[table][strings.ToLower(*loc.Column)]
 }
 
 func extractTablesFromChanges(changes []*statement.AbstractStatement) map[string]struct{} {
