@@ -664,8 +664,8 @@ func TestTypePedantic_SameName_CharsetMismatchWording(t *testing.T) {
 	require.Equal(t, true, v.Context["charset_differs"])
 	require.Contains(t, v.Message, "prevents index use")
 	require.NotNil(t, v.Suggestion)
-	require.Equal(t, `Convert "legacy"."email" to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci for consistency`,
-		*v.Suggestion, "identifiers are quoted; the CHARACTER SET clause stays as SQL")
+	require.Equal(t, `Convert "legacy"."email" to character set "utf8mb4" with collation "utf8mb4_0900_ai_ci" for consistency`,
+		*v.Suggestion, "a changed character set is named beside the collation, both quoted")
 }
 
 func TestTypePedantic_SameName_CollationUndeclaredTablesAgree(t *testing.T) {
@@ -744,8 +744,8 @@ func TestTypePedantic_InferredFK_CollationUndeclaredTargetUsesAssumedCharset(t *
 	require.Len(t, flagged, 1)
 	require.Equal(t, "utf8mb4_0900_ai_ci", flagged[0].Context["expected_collation"])
 	require.NotNil(t, flagged[0].Suggestion)
-	require.Equal(t, `Convert "orders"."customer_id" to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci to match "customers".id`,
-		*flagged[0].Suggestion, "identifiers are quoted; the CHARACTER SET clause stays as SQL")
+	require.Equal(t, `Convert "orders"."customer_id" to collation "utf8mb4_0900_ai_ci" to match "customers"."id"`,
+		*flagged[0].Suggestion, "an unchanged character set is left out, and every value is quoted")
 	require.Equal(t, false, flagged[0].Context["convert_referenced"], "0900_ai_ci replaces general_ci, so the column is the side to convert")
 }
 
@@ -992,7 +992,7 @@ func TestTypePedantic_SameName_CollationReplacementOutranksMajority(t *testing.T
 		require.Contains(t, v.Message, `but 1 other table uses "utf8mb4_0900_ai_ci" (e.g. "accounts"), which replaces it`)
 		require.NotNil(t, v.Suggestion)
 		require.Equal(t,
-			fmt.Sprintf(`Convert %q."email" to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, which replaces utf8mb4_general_ci`, v.Location.Table),
+			fmt.Sprintf(`Convert %q."email" to collation "utf8mb4_0900_ai_ci", which replaces "utf8mb4_general_ci"`, v.Location.Table),
 			*v.Suggestion)
 	}
 }
@@ -1036,9 +1036,9 @@ func TestTypePedantic_SameName_CollationMajorityNamesReplacementPerColumn(t *tes
 	require.Contains(t, byTable, "c")
 	require.Contains(t, byTable, "d")
 	require.Equal(t, false, byTable["c"].Context["replaces_current"])
-	require.Equal(t, `Convert "c"."email" to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci for consistency`, *byTable["c"].Suggestion)
+	require.Equal(t, `Convert "c"."email" to collation "utf8mb4_0900_ai_ci" for consistency`, *byTable["c"].Suggestion)
 	require.Equal(t, true, byTable["d"].Context["replaces_current"])
-	require.Equal(t, `Convert "d"."email" to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, which replaces utf8mb4_general_ci`, *byTable["d"].Suggestion)
+	require.Equal(t, `Convert "d"."email" to collation "utf8mb4_0900_ai_ci", which replaces "utf8mb4_general_ci"`, *byTable["d"].Suggestion)
 }
 
 func TestTypePedantic_SameName_CollationReplacementAcrossCharsets(t *testing.T) {
@@ -1075,7 +1075,7 @@ func TestTypePedantic_InferredFK_CollationConvertsObsoleteTarget(t *testing.T) {
 	require.Equal(t, "orders", v.Location.Table)
 	require.Equal(t, true, v.Context["convert_referenced"])
 	require.NotNil(t, v.Suggestion)
-	require.Equal(t, `Convert "customers".id to CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, which replaces utf8mb4_general_ci`, *v.Suggestion)
+	require.Equal(t, `Convert "customers"."id" to collation "utf8mb4_0900_ai_ci", which replaces "utf8mb4_general_ci"`, *v.Suggestion)
 }
 
 func TestTypePedantic_SameName_DroppedTablesDoNotVote(t *testing.T) {

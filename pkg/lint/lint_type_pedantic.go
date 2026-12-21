@@ -265,6 +265,16 @@ func (l *TypePedanticLinter) tpEffectiveCollation(t *statement.CreateTable, col 
 // exactly like the same-charset case. Deciding which applies would mean
 // reproducing MySQL's charset-superset table, so one sentence names both
 // rather than claiming the milder one.
+// tpConvertTo names what a column's suggestion converts it to: the collation
+// alone when its character set stays the same, and both when that changes too.
+// The values are quoted so a reader can copy them as written.
+func tpConvertTo(fromCharset, toCharset, toCollation string) string {
+	if fromCharset == toCharset {
+		return fmt.Sprintf("collation %q", toCollation)
+	}
+	return fmt.Sprintf("character set %q with collation %q", toCharset, toCollation)
+}
+
 func tpCollationConsequence(charsetA, charsetB string) string {
 	if charsetA != charsetB {
 		return "joining columns with different charsets forces an implicit conversion — it prevents index use on the narrower side, and fails outright with ERROR 1267 (Illegal mix of collations) when neither charset converts to the other"
@@ -496,8 +506,8 @@ func (l *TypePedanticLinter) sameNameCollations(refs []tpColRef) []Violation {
 				tpCollationConsequence(r.charset, charsetOf[expected]),
 			)
 			suggestion := fmt.Sprintf(
-				"Convert %q.%q to CHARACTER SET %s COLLATE %s for consistency",
-				r.table.TableName, r.col.Name, charsetOf[expected], expected,
+				"Convert %q.%q to %s for consistency",
+				r.table.TableName, r.col.Name, tpConvertTo(r.charset, charsetOf[expected], expected),
 			)
 			if replaces {
 				message = fmt.Sprintf(
@@ -506,8 +516,8 @@ func (l *TypePedanticLinter) sameNameCollations(refs []tpColRef) []Violation {
 					tpCollationConsequence(r.charset, charsetOf[expected]),
 				)
 				suggestion = fmt.Sprintf(
-					"Convert %q.%q to CHARACTER SET %s COLLATE %s, which replaces %s",
-					r.table.TableName, r.col.Name, charsetOf[expected], expected, r.collation,
+					"Convert %q.%q to %s, which replaces %q",
+					r.table.TableName, r.col.Name, tpConvertTo(r.charset, charsetOf[expected], expected), r.collation,
 				)
 			}
 			violations = append(violations, Violation{
@@ -619,16 +629,16 @@ func (l *TypePedanticLinter) lintInferredFK(tables []*statement.CreateTable, tab
 				continue
 			}
 			suggestion := fmt.Sprintf(
-				"Convert %q.%q to CHARACTER SET %s COLLATE %s to match %q.id",
-				t.TableName, c.Name, idCharset, idCollation, target.TableName,
+				"Convert %q.%q to %s to match %q.%q",
+				t.TableName, c.Name, tpConvertTo(colCharset, idCharset, idCollation), target.TableName, "id",
 			)
 			convertTarget := tpReplaces(colCollation, idCollation)
 			if convertTarget {
 				// Matching the target would move the column onto an obsolete
 				// collation, so the target is the side to convert.
 				suggestion = fmt.Sprintf(
-					"Convert %q.id to CHARACTER SET %s COLLATE %s, which replaces %s",
-					target.TableName, colCharset, colCollation, idCollation,
+					"Convert %q.%q to %s, which replaces %q",
+					target.TableName, "id", tpConvertTo(idCharset, colCharset, colCollation), idCollation,
 				)
 			}
 			violations = append(violations, Violation{
