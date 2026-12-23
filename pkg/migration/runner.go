@@ -1045,11 +1045,12 @@ func (r *Runner) newMigration(ctx context.Context) error {
 
 // closeReplicas closes all open replica database connections, aggregating
 // errors with errors.Join so a failure on one replica doesn't leak the
-// handles of the rest. Matches the cleanup discipline in Close().
+// handles of the rest. Matches the cleanup discipline in Close(), including
+// the report of a connection still checked out (see dbconn.ClosePool).
 func (r *Runner) closeReplicas() error {
 	var errs []error
-	for _, replica := range r.replicas {
-		if err := replica.Close(); err != nil {
+	for i, replica := range r.replicas {
+		if err := dbconn.ClosePool(replica, fmt.Sprintf("replica %d", i)); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1260,18 +1261,19 @@ func (r *Runner) setupThrottler(ctx context.Context) error {
 		// are owned by r.replicas (and the Aurora monitor pool is owned
 		// by r.monitorDB) — clean those up too rather than leaving them
 		// dangling until Runner.Close() runs. Closing the Aurora throttlers
-		// a second time is safe: their Close is idempotent.
+		// a second time is safe: their Close is idempotent. A replica
+		// connection still checked out is joined to the error.
 		_ = r.aurora.Close()
 		r.monitorDB = nil
-		_ = r.closeReplicas()
-		return fmt.Errorf("opening throttlers: %w", err)
+		return errors.Join(fmt.Errorf("opening throttlers: %w", err), r.closeReplicas())
 	}
 	return nil
 }
 
 // buildReplicaThrottlers opens the configured replica DSN(s) and returns a
 // throttler per replica. Replica connections are tracked on the runner so
-// they get closed alongside the main DB.
+// Close closes them alongside the main DB. On failure it closes them itself,
+// and joins a connection still checked out to the error.
 func (r *Runner) buildReplicaThrottlers() ([]throttler.Throttler, error) {
 	dsns := dbconn.SplitDSNs(r.migration.ReplicaDSN)
 	if len(dsns) == 0 {
@@ -1302,15 +1304,13 @@ func (r *Runner) buildReplicaThrottlers() ([]throttler.Throttler, error) {
 
 		replicaDB, err := dbconn.NewWithConnectionType(enhancedDSN, replicaDBConfig, "replica database")
 		if err != nil {
-			_ = r.closeReplicas()
-			return nil, fmt.Errorf("failed to connect to replica database (DSN: %s): %w", dbconn.RedactDSN(dsn), err)
+			return nil, errors.Join(fmt.Errorf("failed to connect to replica database (DSN: %s): %w", dbconn.RedactDSN(dsn), err), r.closeReplicas())
 		}
 		r.replicas = append(r.replicas, replicaDB)
 
 		replicaThrottler, err := throttler.NewReplicationThrottler(replicaDB, r.migration.ReplicaMaxLag, r.logger)
 		if err != nil {
-			_ = r.closeReplicas()
-			return nil, fmt.Errorf("could not create replication throttler (DSN: %s): %w", dbconn.RedactDSN(dsn), err)
+			return nil, errors.Join(fmt.Errorf("could not create replication throttler (DSN: %s): %w", dbconn.RedactDSN(dsn), err), r.closeReplicas())
 		}
 		throttlers = append(throttlers, replicaThrottler)
 	}
@@ -1528,7 +1528,7 @@ func (r *Runner) Close() error {
 			if r.monitorDB == nil {
 				return nil
 			}
-			err := r.monitorDB.Close()
+			err := dbconn.ClosePool(r.monitorDB, "monitor")
 			r.monitorDB = nil
 			return err
 		},
@@ -1537,7 +1537,7 @@ func (r *Runner) Close() error {
 			if r.db == nil {
 				return nil
 			}
-			return r.db.Close()
+			return dbconn.ClosePool(r.db, "source")
 		},
 	)
 }

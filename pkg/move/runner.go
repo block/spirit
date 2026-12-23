@@ -347,7 +347,7 @@ func (r *Runner) Close() error {
 		func() error {
 			var errs []error
 			for _, db := range r.monitorDBs {
-				errs = append(errs, db.Close())
+				errs = append(errs, dbconn.ClosePool(db, "monitor"))
 			}
 			return errors.Join(errs...)
 		},
@@ -369,7 +369,7 @@ func (r *Runner) Close() error {
 			var errs []error
 			for _, target := range r.targets {
 				if target.DB != nil {
-					errs = append(errs, target.DB.Close())
+					errs = append(errs, dbconn.ClosePool(target.DB, "target "+target.KeyRange))
 				}
 			}
 			return errors.Join(errs...)
@@ -1536,11 +1536,16 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 
 	// Open connections to all sources. The close is registered before the
 	// first connect, so a failure at source i still closes sources 0..i-1.
+	// A connection still checked out is logged, not returned: the move may
+	// already have cut over, and the leak does not undo that.
 	r.sources = make([]sourceInfo, len(sourceDSNs))
 	defer func() {
 		for i := range r.sources {
-			if r.sources[i].db != nil {
-				utils.CloseAndLog(r.sources[i].db)
+			if r.sources[i].db == nil {
+				continue
+			}
+			if err := dbconn.ClosePool(r.sources[i].db, fmt.Sprintf("source %d", i)); err != nil {
+				r.logger.Error("closing a source pool failed", "error", err)
 			}
 		}
 	}()

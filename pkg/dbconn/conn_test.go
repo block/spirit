@@ -555,3 +555,27 @@ func TestMonitorOpener(t *testing.T) {
 	require.Contains(t, err.Error(), "TEST-MONITOR")
 	require.Equal(t, 17, cfg.MaxOpenConnections)
 }
+
+// A connection still checked out when its pool closes keeps its server
+// session: database/sql's Close leaves it open until it is returned. ClosePool
+// names the pool and the count, so a runner whose Close leaks one says so
+// there, rather than through a later statement's lock wait (issue #1223).
+func TestClosePoolReportsCheckedOutConnections(t *testing.T) {
+	db, err := New(testutils.DSN(), NewDBConfig())
+	require.NoError(t, err)
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+
+	err = ClosePool(db, "target 0")
+	require.ErrorContains(t, err, "target 0 pool: 1 connection(s) still checked out after close")
+	var id int
+	require.NoError(t, conn.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&id),
+		"the checked-out session survives the close")
+	require.NoError(t, conn.Close())
+	require.Zero(t, db.Stats().OpenConnections, "returning it to the closed pool closes it")
+
+	idle, err := New(testutils.DSN(), NewDBConfig())
+	require.NoError(t, err)
+	require.NoError(t, idle.PingContext(t.Context()))
+	require.NoError(t, ClosePool(idle, "source"), "idle connections close with the pool")
+}

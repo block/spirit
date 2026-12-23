@@ -2006,7 +2006,7 @@ func (r *Runner) Close() error {
 			if r.monitorDB == nil {
 				return nil
 			}
-			return r.monitorDB.Close()
+			return dbconn.ClosePool(r.monitorDB, "monitor")
 		},
 		func() error {
 			if r.copyChunker == nil {
@@ -2018,13 +2018,13 @@ func (r *Runner) Close() error {
 			if !r.ownsTarget || r.target.DB == nil {
 				return nil
 			}
-			return r.target.DB.Close()
+			return dbconn.ClosePool(r.target.DB, "target")
 		},
 		func() error {
 			if r.source.db == nil {
 				return nil
 			}
-			return r.source.db.Close()
+			return dbconn.ClosePool(r.source.db, "source")
 		},
 	)
 }
