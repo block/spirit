@@ -503,12 +503,12 @@ func (s *bufferedMap) LastDrainHitBudget() bool {
 // the status block to diagnose.
 func (s *bufferedMap) FlushShapes() (effective, configured contract.FlushShape) {
 	return contract.FlushShape{
-			Concurrency: s.effectiveFlushConcurrency(),
-			BatchSize:   s.effectiveBatchSize(),
-		}, contract.FlushShape{
-			Concurrency: s.configuredFlushConcurrency(),
-			BatchSize:   s.configuredBatchSize(),
-		}
+		Concurrency: s.effectiveFlushConcurrency(),
+		BatchSize:   s.effectiveBatchSize(),
+	}, contract.FlushShape{
+		Concurrency: s.configuredFlushConcurrency(),
+		BatchSize:   s.configuredBatchSize(),
+	}
 }
 
 // lengthLocked is Length without the Mutex, for callers that already hold it.
