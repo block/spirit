@@ -255,11 +255,11 @@ func TestProcessRowsEventImmutableColumn(t *testing.T) {
 
 	newUpdateEvent := func(tableName string, rows ...[]any) (*replication.BinlogEvent, *replication.RowsEvent) {
 		return &replication.BinlogEvent{
-				Header: &replication.EventHeader{EventType: replication.UPDATE_ROWS_EVENTv2},
-			}, &replication.RowsEvent{
-				Table: &replication.TableMapEvent{Schema: []byte("test"), Table: []byte(tableName)},
-				Rows:  rows,
-			}
+			Header: &replication.EventHeader{EventType: replication.UPDATE_ROWS_EVENTv2},
+		}, &replication.RowsEvent{
+			Table: &replication.TableMapEvent{Schema: []byte("test"), Table: []byte(tableName)},
+			Rows:  rows,
+		}
 	}
 
 	// The clients are never started; we drive processRowsEvent directly.
