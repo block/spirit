@@ -18,6 +18,7 @@ import (
 
 // Compile-time assertion that the GTID-backed Client satisfies Source.
 var _ ParkableSource = (*gtidClient)(nil)
+var _ DiscardCounter = (*gtidClient)(nil)
 
 // gtidClient is a change.Source that uses MySQL GTIDs as the resume
 // coordinate instead of (binlog-file, offset). It is selected automatically

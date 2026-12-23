@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/block/spirit/pkg/change"
 	"github.com/block/spirit/pkg/checksum"
 	"github.com/block/spirit/pkg/status"
 	"github.com/block/spirit/pkg/testutils"
@@ -40,17 +41,47 @@ func genColDML(ctx context.Context, db *sql.DB, tbl string, i int) error {
 	return nil
 }
 
-// requireNoConfirmedDifferences asserts the checksum confirmed no divergence.
+// requireNoConfirmedDifferences asserts the checksum repaired no wrong value.
 // The lockless checker's DifferencesFound also counts mismatches that were
 // only replication lag and reconciled on retry, which concurrent DML produces,
 // so for it the confirmed count is the one that means "had to repair".
+//
+// A confirmed divergence whose only differing rows are missing on one side is
+// accepted. That is the known race between the change feed's above-watermark
+// discard and the copier's read (pkg/change/README.md, "Above-watermark discard
+// vs. binlog visibility"), which the checksum repairs by design: a lost INSERT
+// leaves a row missing on the target, a lost DELETE one missing on the source.
+// A wrong value of a row both sides hold, which is what a conversion regression
+// produces, still fails, and so does a divergence the checker could not
+// classify. The same race losing an UPDATE also leaves a wrong value; it cannot
+// be told apart from a regression, so it fails too.
+//
+// Each row the race leaves missing is a change the feed discarded as above the
+// watermark, so more missing rows than discards is a lost row the race cannot
+// explain, for example from a copier that skips a chunk boundary.
 func requireNoConfirmedDifferences(t *testing.T, m *Runner, msg string) {
 	t.Helper()
-	if r, ok := m.checker.(checksum.StatusReporter); ok {
-		require.Zero(t, r.ChecksumStatus().Optimistic.ConfirmedDifferences, msg)
+	r, ok := m.checker.(checksum.StatusReporter)
+	if !ok {
+		require.Zero(t, m.checker.DifferencesFound(), msg)
 		return
 	}
-	require.Zero(t, m.checker.DifferencesFound(), msg)
+	stats := r.ChecksumStatus().Optimistic
+	rows := stats.ConfirmedRows
+	require.Zero(t, rows.ValueMismatches, "%s: rows held on both sides had different values", msg)
+	require.Zero(t, rows.Unclassified, "%s: a confirmed divergence could not be classified by row", msg)
+	require.Equal(t, stats.ConfirmedDifferences, rows.Classified, "%s: every confirmed divergence is classified", msg)
+	missing := rows.MissingOnTarget + rows.MissingOnSource
+	if missing == 0 {
+		return
+	}
+	feed, ok := m.replClient.(change.DiscardCounter)
+	require.True(t, ok, "%s: rows were missing, and the change feed cannot count its above-watermark discards", msg)
+	discarded := feed.KeysDiscardedAboveWatermark()
+	require.LessOrEqual(t, missing, uint64(discarded),
+		"%s: %d rows were missing but the change feed discarded only %d changes above the watermark, so the race cannot explain them", msg, missing, discarded)
+	t.Logf("the checksum repaired %d divergences of missing rows only (%d missing on the target, %d on the source, %d changes discarded above the watermark): the known above-watermark visibility race",
+		stats.ConfirmedDifferences, rows.MissingOnTarget, rows.MissingOnSource, discarded)
 }
 
 // TestGeneratedColumnModify covers ALTERs that change whether a column is

@@ -1,6 +1,7 @@
 package table
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
@@ -236,6 +237,33 @@ func (m *ColumnMapping) ChecksumExprs() (source, target string, err error) {
 		targetExprs[i] = "IFNULL(" + tgtCast + ",'')" + checksumSeparator + "ISNULL(" + sqlescape.EscapeIdentifier(m.targetColumns[i]) + ")"
 	}
 	return strings.Join(sourceExprs, checksumSeparator), strings.Join(targetExprs, checksumSeparator), nil
+}
+
+// KeyExprs returns the source table's primary key as an argument list for
+// CONCAT_WS() on each side, every column cast as ChecksumExprs casts it. A row
+// then reads the same key on both sides even when the ALTER changes how the key
+// renders (DECIMAL(10,1) to DECIMAL(10,2) renders 1.5 as 1.50), so a per-row
+// comparison matches each row with itself.
+func (m *ColumnMapping) KeyExprs() (source, target string, err error) {
+	castTps, err := m.ChecksumCastTypes()
+	if err != nil {
+		return "", "", err
+	}
+	mapped := make(map[string]int, len(m.sourceColumns))
+	for i, col := range m.sourceColumns {
+		mapped[col] = i
+	}
+	sourceExprs := make([]string, len(m.sourceTable.KeyColumns))
+	targetExprs := make([]string, len(m.sourceTable.KeyColumns))
+	for k, col := range m.sourceTable.KeyColumns {
+		i, ok := mapped[col]
+		if !ok {
+			return "", "", fmt.Errorf("primary key column %q of table %q is not mapped to the new table", col, m.sourceTable.TableName)
+		}
+		sourceExprs[k] = castExpr(m.sourceColumns[i], castTps[i], castSource)
+		targetExprs[k] = castExpr(m.targetColumns[i], castTps[i], castTarget)
+	}
+	return strings.Join(sourceExprs, ", "), strings.Join(targetExprs, ", "), nil
 }
 
 // ChecksumCastTypes returns the type each mapped column is CAST to by

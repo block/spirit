@@ -323,6 +323,8 @@ type LocklessChecker struct {
 	// every other counter it is never reset. Tests read it to tell a
 	// confirmed divergence apart from lag that reconciled on retry.
 	confirmedDifferences atomic.Uint64
+	// confirmedRows classifies each confirmed divergence row by row.
+	confirmedRows confirmedRowCounters
 	// divergence is the first divergence this run confirmed without repairing
 	// it. Only a continuous run reads it; see divergenceLatch.
 	divergence      divergenceLatch
@@ -1636,10 +1638,10 @@ func (c *LocklessChecker) resolveSettledDivergence(ctx context.Context, res *wor
 		res.permanentEvidence = fmt.Sprintf("settled against the change stream after %d attempts, %d rows still outstanding; see the logged row differences",
 			res.snapshot.attempts, len(res.snapshot.pending))
 		c.reportPermanent(res)
-		c.logRowDifferences(ctx, chunk, "hot chunk has diverged")
+		c.logRowDifferences(ctx, chunk, nil, "hot chunk has diverged")
 		return
 	}
-	c.logRowDifferences(ctx, chunk, "recopying diverged hot chunk")
+	c.logRowDifferences(ctx, chunk, nil, "recopying diverged hot chunk")
 	if err := recopier.Recopy(ctx, chunk); err != nil {
 		res.err = fmt.Errorf("recopy hot chunk %s: %w", chunk.String(), err)
 		return
@@ -1769,7 +1771,7 @@ func (c *LocklessChecker) executeWork(ctx context.Context, item *workItem) *work
 	// before the repair, so a rewritten range is never reported as clean.
 	c.confirmedDifferences.Add(1)
 	if recopier := c.repairer(); recopier != nil {
-		c.logRowDifferences(ctx, item.chunk, "recopying diverged chunk")
+		c.logRowDifferences(ctx, item.chunk, &newSrc, "recopying diverged chunk")
 		if err := recopier.Recopy(ctx, item.chunk); err != nil {
 			res.err = fmt.Errorf("recopy chunk %s: %w", item.chunk.String(), err)
 			return res
@@ -1791,7 +1793,7 @@ func (c *LocklessChecker) executeWork(ctx context.Context, item *workItem) *work
 	}
 
 	c.reportPermanent(res)
-	c.logRowDifferences(ctx, item.chunk, "chunk has diverged")
+	c.logRowDifferences(ctx, item.chunk, &newSrc, "chunk has diverged")
 	return res
 }
 
@@ -1821,29 +1823,31 @@ func (c *LocklessChecker) reportPermanent(res *workResult) {
 }
 
 // logRowDifferences logs one line per diverged row in the chunk, so an operator
-// sees *which* rows are wrong and not merely that a range is. The snapshot
-// checker does the same thing before it repairs or fails (see
-// SingleChecker.inspectDifferences) and the two share an implementation.
+// sees *which* rows are wrong and not merely that a range is, and records how
+// they differ in confirmedRows. The snapshot checker logs the same lines before
+// it repairs or fails (see SingleChecker.inspectDifferences).
 //
-// Best-effort and diagnostic only: the verdict has already been reached, so an
-// inspection that itself fails is logged and dropped rather than turned into
-// the error the caller sees.
+// reference is the source signature the divergence was confirmed on, read
+// before the last drain of the feeds, or nil when the caller has none; see
+// divergenceInspector for why the rows are only classified against one.
 //
-// Unlike the snapshot checker's call, this read is not inside any snapshot, so
-// rows that are merely changing concurrently can be reported. That is log noise
-// on a path that only runs after a change-feed drain proved the range stable.
-func (c *LocklessChecker) logRowDifferences(ctx context.Context, chunk *table.Chunk, reason string) {
+// Best-effort: the verdict has already been reached, so an inspection that
+// itself fails is logged and dropped rather than turned into the error the
+// caller sees. It is then recorded as unclassified.
+func (c *LocklessChecker) logRowDifferences(ctx context.Context, chunk *table.Chunk, reference *chunkSig, reason string) {
 	c.cfg.Logger.Info("inspecting differences for chunk", "chunk", chunk.String(), "reason", reason)
 	if !c.sameServer() {
 		// Cross-server (`spirit sync`, `spirit move`): the inspector compares
-		// both sides within one query session, which does not exist across
-		// servers.
+		// both sides within one snapshot, which does not exist across servers.
 		// The aggregate mismatch has already been logged by the caller.
+		c.confirmedRows.record(rowDifferences{}, false)
 		return
 	}
-	if err := inspectDifferences(ctx, c.sourceDBs[0], chunk, c.cfg.Logger); err != nil {
+	diffs, classified, err := newDivergenceInspector(c.sourceDBs[0], c.flushFeeds, c.cfg.Logger).inspect(ctx, chunk, reference)
+	if err != nil {
 		c.cfg.Logger.Warn("failed to inspect row differences", "chunk", chunk.String(), "error", err)
 	}
+	c.confirmedRows.record(diffs, classified)
 }
 
 // handleResult applies pass/retry policy in the dispatcher goroutine. enqueueRetry
@@ -2312,6 +2316,7 @@ func (c *LocklessChecker) Stats() LocklessCheckerStats {
 		MismatchesDetected:            c.mismatchesDetected.Load(),
 		PermanentFailures:             c.permanentFailures.Load(),
 		ConfirmedDifferences:          c.confirmedDifferences.Load(),
+		ConfirmedRows:                 c.confirmedRows.snapshot(),
 		FirstCleanPassAt:              firstAt,
 		NextPassAt:                    nextAt,
 		PassStartedAt:                 passStartedAt,
