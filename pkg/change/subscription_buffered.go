@@ -258,6 +258,9 @@ type bufferedMap struct {
 	keysAdded        atomic.Int64
 	keysDroppedAbove atomic.Int64
 	keysSkippedBelow atomic.Int64
+	// keysDiscardedTotal counts the same discards as keysDroppedAbove, for
+	// the life of the subscription: the bookend log resets keysDroppedAbove.
+	keysDiscardedTotal atomic.Int64
 	// timesParked counts every park on a soft limit, cumulatively for the
 	// life of the subscription. Unlike its neighbours it is not reset by the
 	// watermark-toggle bookend log, because the status block reports it
@@ -947,6 +950,7 @@ func (s *bufferedMap) HasChanged(key, row []any, deleted bool) {
 	// every change is admitted.
 	if s.watermarkOptimizationEnabled() && s.keyNoter != nil && s.chunker.KeyAboveHighWatermark(key[0]) {
 		s.keysDroppedAbove.Add(1)
+		s.keysDiscardedTotal.Add(1)
 		s.logger.Debug("key above watermark", "key", key[0])
 		return
 	}

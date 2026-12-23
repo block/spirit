@@ -392,6 +392,17 @@ func (c *feedCore) GetDeltaLen() int {
 	return deltaLen
 }
 
+// KeysDiscardedAboveWatermark satisfies DiscardCounter.
+func (c *feedCore) KeysDiscardedAboveWatermark() int64 {
+	var n int64
+	for _, sub := range c.subs.Snapshot() {
+		if buffered, ok := sub.(*bufferedMap); ok {
+			n += buffered.keysDiscardedTotal.Load()
+		}
+	}
+	return n
+}
+
 // buildSyncerConfig returns the BinlogSyncerConfig used by both clients'
 // Start. Shared so the decode options below cannot drift between the two;
 // TestSyncerConfigDecodeOptions still asserts them for both.

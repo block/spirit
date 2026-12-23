@@ -233,3 +233,15 @@ type ParkableSource interface {
 	// not the case this exists for.
 	VerifyRowAtNextChange(ctx context.Context, watch contract.RowWatch, verify contract.RowVerifier) error
 }
+
+// DiscardCounter is implemented by the built-in sources. It is not part of
+// Source, so a source that never discards need not implement it.
+type DiscardCounter interface {
+	// KeysDiscardedAboveWatermark returns how many row changes the source's
+	// subscriptions discarded because their key was above the copier's high
+	// watermark, over the source's whole life. Each one is a change the
+	// copier was trusted to read. The visibility race in this package's
+	// README is a discard the copier did not read, so every row it leaves
+	// missing on one side is one of these changes.
+	KeysDiscardedAboveWatermark() int64
+}
