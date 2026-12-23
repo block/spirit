@@ -101,6 +101,21 @@ func SetPoolSize(db *sql.DB, n int) {
 	}
 }
 
+// ClosePool closes db and reports connections still checked out of it, naming
+// the pool. database/sql's Close closes only idle connections: one that a
+// caller has not returned keeps its server session, and any lock that session
+// holds, until it is returned. A runner's Close joins every goroutine that uses
+// its pools before closing them, so a connection still checked out afterwards
+// was leaked, and whatever the session holds would otherwise surface later as
+// another statement's lock wait.
+func ClosePool(db *sql.DB, name string) error {
+	err := db.Close()
+	if inUse := db.Stats().InUse; inUse > 0 {
+		err = errors.Join(err, fmt.Errorf("%s pool: %d connection(s) still checked out after close; their sessions outlive it", name, inUse))
+	}
+	return err
+}
+
 var once sync.Once
 
 // IsRDSHost reports whether host is an Amazon RDS or Aurora endpoint.

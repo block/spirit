@@ -296,6 +296,27 @@ func TestCloseRunsAllClosersOnError(t *testing.T) {
 		"target DB 2 must be closed despite the chunker error")
 }
 
+// TestCloseReportsCheckedOutTargetConnection pins that Close does not return
+// cleanly while a target connection is still checked out. database/sql's Close
+// leaves such a connection open, so its session, and any metadata lock it holds
+// on a target table, outlives the runner: in issue #1223 that showed up only as
+// a later statement on the checkpoint table blocking. Close names the pool
+// instead.
+func TestCloseReportsCheckedOutTargetConnection(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("block-mysql", testutils.DSN())
+	require.NoError(t, err)
+	leaked, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(leaked)
+
+	r := &Runner{
+		logger:  slog.Default(),
+		targets: []applier.Target{{KeyRange: "0", DB: db}},
+	}
+	require.ErrorContains(t, r.Close(), "target 0 pool: 1 connection(s) still checked out after close")
+}
+
 // TestRunClosesOpenedSourcesWhenALaterSourceFailsToConnect pins that Run
 // closes the sources it already opened when a later source fails to connect.
 // The close used to be registered only after every source had connected, so

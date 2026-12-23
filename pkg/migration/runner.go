@@ -1528,7 +1528,7 @@ func (r *Runner) Close() error {
 			if r.monitorDB == nil {
 				return nil
 			}
-			err := r.monitorDB.Close()
+			err := dbconn.ClosePool(r.monitorDB, "monitor")
 			r.monitorDB = nil
 			return err
 		},
@@ -1537,7 +1537,7 @@ func (r *Runner) Close() error {
 			if r.db == nil {
 				return nil
 			}
-			return r.db.Close()
+			return dbconn.ClosePool(r.db, "source")
 		},
 	)
 }

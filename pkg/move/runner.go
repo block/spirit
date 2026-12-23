@@ -347,7 +347,7 @@ func (r *Runner) Close() error {
 		func() error {
 			var errs []error
 			for _, db := range r.monitorDBs {
-				errs = append(errs, db.Close())
+				errs = append(errs, dbconn.ClosePool(db, "monitor"))
 			}
 			return errors.Join(errs...)
 		},
@@ -369,7 +369,7 @@ func (r *Runner) Close() error {
 			var errs []error
 			for _, target := range r.targets {
 				if target.DB != nil {
-					errs = append(errs, target.DB.Close())
+					errs = append(errs, dbconn.ClosePool(target.DB, "target "+target.KeyRange))
 				}
 			}
 			return errors.Join(errs...)
