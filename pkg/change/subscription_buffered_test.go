@@ -1029,7 +1029,8 @@ func TestBufferedMapHasChangedNilAndEmpty(t *testing.T) {
 // TestBufferedMapKeyAboveWatermarkCounters pins the keysAdded / keysDroppedAbove
 // telemetry contract: keys above the high watermark are dropped without
 // entering the map and increment keysDroppedAbove instead of keysAdded.
-// SetWatermarkOptimization resets the counters as a bookend side effect.
+// SetWatermarkOptimization resets the counters as a bookend side effect, but
+// not the cumulative count KeysDiscardedAboveWatermark reports.
 // Below-watermark behaviour and keysSkippedBelow are covered by
 // TestBufferedMapFlushWithoutLockRespectsWatermark.
 func TestBufferedMapKeyAboveWatermarkCounters(t *testing.T) {
@@ -1088,6 +1089,15 @@ func TestBufferedMapKeyAboveWatermarkCounters(t *testing.T) {
 	require.Equal(t, 2, sub.Length(), "above-watermark key must not enter the map")
 	require.Equal(t, int64(1), sub.keysAdded.Load(), "above-watermark key must not increment keysAdded")
 	require.Equal(t, int64(1), sub.keysDroppedAbove.Load())
+
+	// The feed's cumulative discard count survives the bookend reset, which
+	// happens when the copy ends and before the checksum reads it.
+	client.subs = newSubscriptionRegistry()
+	require.True(t, client.subs.Add("test.subscription_test", sub))
+	require.Equal(t, int64(1), client.KeysDiscardedAboveWatermark())
+	require.NoError(t, sub.SetWatermarkOptimization(t.Context(), false))
+	require.Equal(t, int64(0), sub.keysDroppedAbove.Load())
+	require.Equal(t, int64(1), client.KeysDiscardedAboveWatermark(), "the bookend log must not reset the cumulative discard count")
 }
 
 // TestBufferedMapQueueFlushEmpty verifies that Flush on an empty queue-mode

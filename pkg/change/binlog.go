@@ -19,6 +19,7 @@ import (
 
 // Compile-time assertion that the binlog-backed Client satisfies Source.
 var _ ParkableSource = (*binlogClient)(nil)
+var _ DiscardCounter = (*binlogClient)(nil)
 
 // binlogClient is the change.Source that resumes by (binlog-file, offset).
 // NewAutoClient selects it when the source server does not have GTIDs

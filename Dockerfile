@@ -1,9 +1,9 @@
-FROM golang:1.26.12 as builder
+FROM golang:1.27.5 as builder
 
 RUN go install github.com/mfridman/tparse@latest
 
 # copy the installed tparse binary to the final image
-FROM golang:1.26.12
+FROM golang:1.27.5
 
 COPY --from=builder /go/bin/tparse /usr/local/bin/tparse
 

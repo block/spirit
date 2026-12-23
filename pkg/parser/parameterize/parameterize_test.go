@@ -639,7 +639,7 @@ func (lf *literalFinder) walk(v reflect.Value, parent any, idx, n int) {
 			return
 		}
 		lf.seen[v.Pointer()] = true
-		if ve, ok := v.Interface().(*ast.ValueExpr); ok {
+		if ve, ok := reflect.TypeAssert[*ast.ValueExpr](v); ok {
 			lf.check(ve, parent, idx, n)
 			return
 		}
