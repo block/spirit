@@ -1261,18 +1261,19 @@ func (r *Runner) setupThrottler(ctx context.Context) error {
 		// are owned by r.replicas (and the Aurora monitor pool is owned
 		// by r.monitorDB) — clean those up too rather than leaving them
 		// dangling until Runner.Close() runs. Closing the Aurora throttlers
-		// a second time is safe: their Close is idempotent.
+		// a second time is safe: their Close is idempotent. A replica
+		// connection still checked out is joined to the error.
 		_ = r.aurora.Close()
 		r.monitorDB = nil
-		_ = r.closeReplicas()
-		return fmt.Errorf("opening throttlers: %w", err)
+		return errors.Join(fmt.Errorf("opening throttlers: %w", err), r.closeReplicas())
 	}
 	return nil
 }
 
 // buildReplicaThrottlers opens the configured replica DSN(s) and returns a
 // throttler per replica. Replica connections are tracked on the runner so
-// they get closed alongside the main DB.
+// Close closes them alongside the main DB. On failure it closes them itself,
+// and joins a connection still checked out to the error.
 func (r *Runner) buildReplicaThrottlers() ([]throttler.Throttler, error) {
 	dsns := dbconn.SplitDSNs(r.migration.ReplicaDSN)
 	if len(dsns) == 0 {
@@ -1303,15 +1304,13 @@ func (r *Runner) buildReplicaThrottlers() ([]throttler.Throttler, error) {
 
 		replicaDB, err := dbconn.NewWithConnectionType(enhancedDSN, replicaDBConfig, "replica database")
 		if err != nil {
-			_ = r.closeReplicas()
-			return nil, fmt.Errorf("failed to connect to replica database (DSN: %s): %w", dbconn.RedactDSN(dsn), err)
+			return nil, errors.Join(fmt.Errorf("failed to connect to replica database (DSN: %s): %w", dbconn.RedactDSN(dsn), err), r.closeReplicas())
 		}
 		r.replicas = append(r.replicas, replicaDB)
 
 		replicaThrottler, err := throttler.NewReplicationThrottler(replicaDB, r.migration.ReplicaMaxLag, r.logger)
 		if err != nil {
-			_ = r.closeReplicas()
-			return nil, fmt.Errorf("could not create replication throttler (DSN: %s): %w", dbconn.RedactDSN(dsn), err)
+			return nil, errors.Join(fmt.Errorf("could not create replication throttler (DSN: %s): %w", dbconn.RedactDSN(dsn), err), r.closeReplicas())
 		}
 		throttlers = append(throttlers, replicaThrottler)
 	}
