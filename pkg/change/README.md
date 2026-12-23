@@ -308,7 +308,7 @@ This is the same mechanism as [issue #746](https://github.com/block/spirit/issue
 
 This is the same reliance already accepted knowingly for collation-imprecise key comparisons ([issue #479](https://github.com/block/spirit/issues/479), "checksum will fix any discrepancies") — except the visibility window affects every key type, not just collated strings.
 
-**Field signature:** a run that hit the race shows `keys_dropped_above_high > 0` in the watermark-toggle log line **and** non-zero checksum differences. Semi-sync sources, Aurora under heavy commit load, and replica-fed syncs should expect that correlation to be reproducible.
+**Field signature:** a run that hit the race shows `keys_dropped_above_high > 0` in the watermark-toggle log line **and** non-zero checksum differences. The lockless checksum's `ConfirmedRows` stat classifies each repaired row, read in one snapshot of a range the feeds had settled: missing on the target (a lost INSERT), missing on the source (a lost DELETE), or a value mismatch. A lost UPDATE leaves the earlier image on the target, which is a value mismatch and cannot be told apart from a value-conversion bug. Tests that must not let the checksum hide a conversion regression (`requireNoConfirmedDifferences` in pkg/migration) therefore accept missing rows and fail on value mismatches. Semi-sync sources, Aurora under heavy commit load, and replica-fed syncs should expect that correlation to be reproducible.
 
 **If we want to stop relying on the checksum**, the options are:
 

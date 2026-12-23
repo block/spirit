@@ -125,6 +125,10 @@ type LocklessCheckerStats struct {
 	// run of this checker.
 	ConfirmedDifferences uint64
 
+	// ConfirmedRows classifies the ConfirmedDifferences row by row. Like
+	// ConfirmedDifferences it is never reset.
+	ConfirmedRows ConfirmedRowDifferences
+
 	// FirstCleanPassAt is the wall-clock time at which the first clean
 	// pass completed (zero before that). It equals LastCleanPass.CompletedAt
 	// until a later clean pass replaces LastCleanPass. That pass can be one
@@ -149,6 +153,28 @@ type LocklessCheckerStats struct {
 	// see PassSummary.Resumed.
 	LastPass      *PassSummary
 	LastCleanPass *PassSummary
+}
+
+// ConfirmedRowDifferences classifies confirmed divergences by how their rows
+// differ, read in a snapshot of a range the feeds had settled. A row the target
+// lacks, or holds alone, is the signature of the change feed's above-watermark
+// discard racing a copier read (see pkg/change/README.md, "Above-watermark
+// discard vs. binlog visibility"). A row held on both sides with different
+// values is not: it means a value was written wrongly.
+type ConfirmedRowDifferences struct {
+	// Classified counts confirmed divergences whose rows were read from a
+	// settled range; the row counts below are theirs.
+	Classified uint64
+	// Unclassified counts confirmed divergences with no row-level verdict: the
+	// source and target are on different servers, the inspection failed, or the
+	// source kept changing.
+	Unclassified uint64
+	// MissingOnTarget counts rows only the source held.
+	MissingOnTarget uint64
+	// MissingOnSource counts rows only the target held.
+	MissingOnSource uint64
+	// ValueMismatches counts rows both sides held, with different values.
+	ValueMismatches uint64
 }
 
 // PassSummary is the record of one completed pass: what it compared, when, and
