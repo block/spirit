@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/block/spirit/pkg/contract"
 	"github.com/block/spirit/pkg/status"
+	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -218,4 +220,20 @@ func TestCancelAbortAndCloseCancelTheRun(t *testing.T) {
 	r.Abort(abortErr)
 	require.NoError(t, r.Close())
 	require.Equal(t, []error{nil, abortErr, nil}, causes)
+}
+
+// TestCloseReplicasReportsCheckedOutConnection pins that closing the replica
+// pools names one whose connection is still checked out, as Close does for the
+// runner's other pools (see dbconn.ClosePool).
+func TestCloseReplicasReportsCheckedOutConnection(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("block-mysql", testutils.DSN())
+	require.NoError(t, err)
+	leaked, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, leaked.Close()) }()
+
+	r := &Runner{replicas: []*sql.DB{db}}
+	require.ErrorContains(t, r.closeReplicas(), "replica 0 pool: 1 connection(s) still checked out after close")
+	require.Nil(t, r.replicas)
 }

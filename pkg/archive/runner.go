@@ -367,12 +367,16 @@ func (r *Runner) Abort(cause error) {
 	}
 }
 
-// Close closes the runner's connections.
+// Close closes the runner's connections, and reports a connection of theirs
+// still checked out (see dbconn.ClosePool).
 func (r *Runner) Close() error {
 	var errs []error
-	for _, db := range []*sql.DB{r.db, r.chkpntDB, r.replica} {
-		if db != nil {
-			errs = append(errs, db.Close())
+	for _, pool := range []struct {
+		db   *sql.DB
+		name string
+	}{{r.db, "source"}, {r.chkpntDB, "checkpoint"}, {r.replica, "replica"}} {
+		if pool.db != nil {
+			errs = append(errs, dbconn.ClosePool(pool.db, pool.name))
 		}
 	}
 	return errors.Join(errs...)

@@ -1045,11 +1045,12 @@ func (r *Runner) newMigration(ctx context.Context) error {
 
 // closeReplicas closes all open replica database connections, aggregating
 // errors with errors.Join so a failure on one replica doesn't leak the
-// handles of the rest. Matches the cleanup discipline in Close().
+// handles of the rest. Matches the cleanup discipline in Close(), including
+// the report of a connection still checked out (see dbconn.ClosePool).
 func (r *Runner) closeReplicas() error {
 	var errs []error
-	for _, replica := range r.replicas {
-		if err := replica.Close(); err != nil {
+	for i, replica := range r.replicas {
+		if err := dbconn.ClosePool(replica, fmt.Sprintf("replica %d", i)); err != nil {
 			errs = append(errs, err)
 		}
 	}
