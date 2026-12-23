@@ -99,16 +99,18 @@ type confirmedRowCounters struct {
 }
 
 // record counts one confirmed divergence. An unclassified one adds no rows: its
-// rows were not read from a settled range.
+// rows were not read from a settled range. The rows are counted before the
+// divergence, so a concurrent snapshot never shows a classified divergence
+// without its rows.
 func (c *confirmedRowCounters) record(diffs rowDifferences, classified bool) {
 	if !classified {
 		c.unclassified.Add(1)
 		return
 	}
-	c.classified.Add(1)
 	c.missingOnTarget.Add(diffs.count(rowMissingOnTarget))
 	c.missingOnSource.Add(diffs.count(rowMissingOnSource))
 	c.valueMismatches.Add(diffs.count(rowValueMismatch))
+	c.classified.Add(1)
 }
 
 func (c *confirmedRowCounters) snapshot() ConfirmedRowDifferences {

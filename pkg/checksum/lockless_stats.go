@@ -126,7 +126,9 @@ type LocklessCheckerStats struct {
 	ConfirmedDifferences uint64
 
 	// ConfirmedRows classifies the ConfirmedDifferences row by row. Like
-	// ConfirmedDifferences it is never reset.
+	// ConfirmedDifferences it is never reset. It lags ConfirmedDifferences
+	// while a divergence is being inspected, because a divergence is counted
+	// before the inspection, so compare the two after the checksum returns.
 	ConfirmedRows ConfirmedRowDifferences
 
 	// FirstCleanPassAt is the wall-clock time at which the first clean
@@ -160,7 +162,13 @@ type LocklessCheckerStats struct {
 // lacks, or holds alone, is the signature of the change feed's above-watermark
 // discard racing a copier read (see pkg/change/README.md, "Above-watermark
 // discard vs. binlog visibility"). A row held on both sides with different
-// values is not: it means a value was written wrongly.
+// values usually means a value was written wrongly, for example by a column
+// conversion. The same race losing an UPDATE also leaves one, and the two
+// cannot be told apart.
+//
+// Rows are matched on their primary key as the checksum casts it, so a change
+// to how the key renders (DECIMAL(10,1) to DECIMAL(10,2)) still matches each
+// row with itself.
 type ConfirmedRowDifferences struct {
 	// Classified counts confirmed divergences whose rows were read from a
 	// settled range; the row counts below are theirs.

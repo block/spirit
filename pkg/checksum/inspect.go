@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/utils"
 )
@@ -14,7 +13,9 @@ import (
 // queryTemplate selects a per-row checksum and PK. The first %s is the column
 // expression list from table.ColumnMapping.ChecksumExprs(), which already
 // interleaves a '#' separator between values so content cannot shift across
-// column boundaries undetected.
+// column boundaries undetected. The second is the key list from
+// table.ColumnMapping.KeyExprs(), cast like the checksum columns so both sides
+// render a row's key the same way.
 const queryTemplate = "SELECT CRC32(CONCAT(%s)) as row_checksum, CONCAT_WS(',', %s) as pk FROM %s WHERE %s"
 
 // rowQuerier is the subset of *sql.DB / *sql.Tx that inspectDifferences needs.
@@ -101,15 +102,19 @@ func inspectDifferences(ctx context.Context, q rowQuerier, chunk *table.Chunk, l
 // transaction they see one snapshot. Read outside a snapshot, rows that are
 // merely changing concurrently can be reported.
 func diffRows(ctx context.Context, q rowQuerier, chunk *table.Chunk) (rowDifferences, error) {
-	sourceChecksumCols, targetChecksumCols, err := chunk.ColumnMapping.ChecksumExprs()
+	sourceCols, targetCols, err := chunk.ColumnMapping.ChecksumExprs()
 	if err != nil {
 		return rowDifferences{}, err
 	}
-	source, err := readRowChecksums(ctx, q, rowChecksumQuery(sourceChecksumCols, chunk.Table, chunk))
+	sourceKey, targetKey, err := chunk.ColumnMapping.KeyExprs()
+	if err != nil {
+		return rowDifferences{}, err
+	}
+	source, err := readRowChecksums(ctx, q, rowChecksumQuery(rowExprs{checksum: sourceCols, key: sourceKey}, chunk.Table, chunk))
 	if err != nil {
 		return rowDifferences{}, fmt.Errorf("failed to query source rows: %w", err)
 	}
-	target, err := readRowChecksums(ctx, q, rowChecksumQuery(targetChecksumCols, chunk.NewTable, chunk))
+	target, err := readRowChecksums(ctx, q, rowChecksumQuery(rowExprs{checksum: targetCols, key: targetKey}, chunk.NewTable, chunk))
 	if err != nil {
 		return rowDifferences{}, fmt.Errorf("failed to query target rows: %w", err)
 	}
@@ -139,15 +144,17 @@ func compareRowChecksums(source, target map[string]uint64) rowDifferences {
 	return diffs
 }
 
+// rowExprs is one side's expressions for a rowChecksumQuery: the checksum
+// column list and the key column list.
+type rowExprs struct {
+	checksum string
+	key      string
+}
+
 // rowChecksumQuery selects the per-row checksum and primary key of every row of
 // the chunk in tbl.
-func rowChecksumQuery(checksumCols string, tbl *table.TableInfo, chunk *table.Chunk) string {
-	return fmt.Sprintf(queryTemplate,
-		checksumCols,
-		sqlescape.EscapeIdentifierList(tbl.KeyColumns),
-		tbl.QuotedTableName,
-		chunk.String(),
-	)
+func rowChecksumQuery(exprs rowExprs, tbl *table.TableInfo, chunk *table.Chunk) string {
+	return fmt.Sprintf(queryTemplate, exprs.checksum, exprs.key, tbl.QuotedTableName, chunk.String())
 }
 
 // readRowChecksums runs a rowChecksumQuery and returns each row's checksum,
