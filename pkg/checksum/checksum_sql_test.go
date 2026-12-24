@@ -117,8 +117,13 @@ func TestFixCorrupt(t *testing.T) {
 	require.NoError(t, f.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM _fixcorruption_t1_new").Scan(&n))
 	require.Equal(t, 1, n, "the row only the target held was deleted")
 
+	// A checker's first run continues from the chunker's position, so that a
+	// resumed run keeps its watermark. The first checker left the chunker at
+	// the end of the table: without a reset the second one would walk nothing.
+	require.NoError(t, f.chunker.Reset())
 	checker, err = f.run(t, newTestCheckerConfig(t, f.db))
 	require.NoError(t, err)
+	require.NotZero(t, checker.ChecksumStatus().Optimistic.ChunksPassedThisPass, "the second checker verified chunks")
 	require.Zero(t, checker.DifferencesFound(), "the repaired table verifies clean")
 }
 
