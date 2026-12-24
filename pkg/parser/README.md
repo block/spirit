@@ -146,8 +146,11 @@ first. It allows for the ways MySQL rewrites grants when it reads them
 back: the `USAGE` pseudo-privilege, the order of privileges and columns,
 the case of column, routine and dynamic privilege names, and the column
 privileges that a table-level `REVOKE` also removes. It returns an error
-for `ALL PRIVILEGES`, because what `ALL` covers depends on the grant level
-and the MySQL version; list the privileges instead.
+for grants it cannot diff as a list of privileges: `ALL PRIVILEGES`
+(what `ALL` covers depends on the grant level and the MySQL version, so
+list the privileges instead), `GRANT OPTION` and `WITH GRANT OPTION`,
+`WITH ADMIN OPTION`, and grants that do not name the database, such as
+`ON *` or `ON t`.
 
 ```go
 changes, err := privs.Diff(

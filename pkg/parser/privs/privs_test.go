@@ -488,6 +488,59 @@ func TestDiff(t *testing.T) {
 				},
 			},
 		},
+		{
+			description: "column revokes covered by a table-level revoke of the same privilege are skipped",
+			expected:    []string{"GRANT INSERT ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT SELECT, SELECT (a, b), INSERT ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Select on `db`.`t`",
+					Stmt:        "REVOKE Select ON `db`.`t` FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "USAGE listed with other privileges is ignored",
+			expected:    []string{"GRANT USAGE, SELECT ON `db`.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "WITH GRANT OPTION is rejected",
+			expected:    []string{"GRANT SELECT ON `db`.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%` WITH GRANT OPTION"},
+			err:         true,
+		},
+		{
+			description: "GRANT OPTION as a privilege is rejected",
+			expected:    []string{"GRANT SELECT, GRANT OPTION ON `db`.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "WITH ADMIN OPTION is rejected",
+			expected:    []string{"GRANT `reader`@`%` TO `u`"},
+			observed:    []string{"GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION"},
+			err:         true,
+		},
+		{
+			description: "a database-level grant without a database name is rejected",
+			expected:    []string{"GRANT SELECT ON * TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "a table-level grant without a database name is rejected",
+			expected:    []string{"GRANT SELECT ON `t` TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.`t` TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "a routine grant without a database name is rejected",
+			expected:    []string{"GRANT EXECUTE ON PROCEDURE `p` TO `u`"},
+			observed:    []string{"GRANT EXECUTE ON PROCEDURE `db`.`p` TO `u`@`%`"},
+			err:         true,
+		},
 	}
 	for _, test := range tests {
 		diffs, err := Diff(test.expected, test.observed)

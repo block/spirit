@@ -20,7 +20,7 @@ import (
 
 // PrivilegeSet is a simplification of mysql privilege because
 // it doesn't handle GRANT OPTION which is per-privilege on dynamic privs,
-// and global on non-dynamic.
+// and global on non-dynamic. Diff returns an error for grants that use it.
 type PrivilegeSet struct {
 	User            string
 	GlobalPrivs     []string // sorted string
@@ -84,6 +84,11 @@ func Diff(expectedStr, actualStr []string) ([]Change, error) {
 		var revoked []string
 		for _, diff := range diffs {
 			if slices.Contains(actual.IndividualPrivs[key], diff) {
+				// A table-level REVOKE already clears column privileges of the same type.
+				// Diffs are sorted, so "Select" is handled before "Select (`a`)".
+				if base, _, isColumn := strings.Cut(diff, " ("); isColumn && slices.Contains(revoked, base) {
+					continue
+				}
 				revoked = append(revoked, diff)
 				changes = append(changes, Change{
 					Description: fmt.Sprintf("Has extra privilege: %s on %s", diff, key),
@@ -139,14 +144,11 @@ func extractPrivs(privs []string) (*PrivilegeSet, error) {
 			// Record the account before skipping USAGE: an account with no privileges
 			// reads back as only GRANT USAGE, and it still has to match the expected user.
 			ps.User = escapeUser(grantStmt.Users[0].User)
-			if len(grantStmt.Privs) == 1 && grantStmt.Privs[0].Priv.String() == "USAGE" {
-				continue // ignore USAGE
+			if err := validateGrant(grantStmt); err != nil {
+				return nil, fmt.Errorf("%w: %s", err, ps.User)
 			}
-			// ALL stands for a set of privileges that depends on the grant level and the
-			// MySQL version. Diffing it as one privilege would produce GRANT ALL followed by
-			// REVOKEs of privileges that ALL includes, so require an explicit list instead.
-			if slices.ContainsFunc(grantStmt.Privs, func(p *ast.PrivElem) bool { return p.Priv == mysql.AllPriv }) {
-				return nil, fmt.Errorf("ALL PRIVILEGES is not supported, list the privileges explicitly: %s", ps.User)
+			if !slices.ContainsFunc(grantStmt.Privs, isNotUsage) {
+				continue // ignore USAGE
 			}
 			// Add the privileges to the ps struct
 
@@ -186,6 +188,9 @@ func extractPrivs(privs []string) (*PrivilegeSet, error) {
 				)
 			}
 			ps.User = escapeUser(grantStmt.Users[0])
+			if grantStmt.WithAdminOption {
+				return nil, fmt.Errorf("WITH ADMIN OPTION is not supported: %s", ps.User)
+			}
 
 			// Add the privileges to the ps struct
 			for _, role := range grantStmt.Roles {
@@ -198,6 +203,30 @@ func extractPrivs(privs []string) (*PrivilegeSet, error) {
 	}
 	ps.sort() // force sort
 	return ps, nil
+}
+
+// validateGrant rejects grants that Diff cannot represent as a set of privilege names.
+func validateGrant(grantStmt *ast.GrantStmt) error {
+	// GRANT OPTION applies to every privilege the account holds at that level, so it
+	// cannot be granted or revoked as one more privilege in the list.
+	if grantStmt.WithGrant || slices.ContainsFunc(grantStmt.Privs, func(p *ast.PrivElem) bool { return p.Priv == mysql.GrantPriv }) {
+		return errors.New("GRANT OPTION is not supported")
+	}
+	// ALL stands for a set of privileges that depends on the grant level and the
+	// MySQL version. Diffing it as one privilege would produce GRANT ALL followed by
+	// REVOKEs of privileges that ALL includes, so require an explicit list instead.
+	if slices.ContainsFunc(grantStmt.Privs, func(p *ast.PrivElem) bool { return p.Priv == mysql.AllPriv }) {
+		return errors.New("ALL PRIVILEGES is not supported, list the privileges explicitly")
+	}
+	// ON * and ON t refer to the session's current database, which the diff cannot know.
+	if grantStmt.Level.Level != ast.GrantLevelGlobal && grantStmt.Level.DBName == "" {
+		return errors.New("grants must name the database, such as ON db.* or ON db.t")
+	}
+	return nil
+}
+
+func isNotUsage(p *ast.PrivElem) bool {
+	return p.Priv != mysql.UsagePriv
 }
 
 // regrantColumns returns the grants that restore column privileges which a
@@ -253,6 +282,9 @@ func toSet[K comparable](s []K) map[K]struct{} {
 func extractPrivsFromElem(privs []*ast.PrivElem) []string {
 	var privStrs []string
 	for _, priv := range privs {
+		if !isNotUsage(priv) {
+			continue // USAGE means "no privileges", so it is never granted or revoked
+		}
 		privName := priv.Priv.String()
 		if privName == "" {
 			// Dynamic privileges such as SHOW_ROUTINE have no enum value; the parser keeps
