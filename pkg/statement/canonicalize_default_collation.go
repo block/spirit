@@ -13,8 +13,7 @@ func init() { registerCanonicalizer(defaultCollationCanonicalizer{}) }
 // column or table that declares the charset without a COLLATE, for every
 // charset whose default collation is fixed. MySQL applies that default when
 // the table is created, and SHOW CREATE TABLE writes it out on a column whose
-// charset was written explicitly. Verified against MySQL 8.0.28, 8.0.43, 8.4
-// and 9.7:
+// charset was written explicitly. Verified against MySQL 8.0.43, 8.4 and 9.7:
 //
 //	c varchar(3) CHARACTER SET latin1    (table charset utf8mb4)
 //	  -> varchar(3) CHARACTER SET latin1 COLLATE latin1_swedish_ci
@@ -22,7 +21,6 @@ func init() { registerCanonicalizer(defaultCollationCanonicalizer{}) }
 //	  -> varchar(3) CHARACTER SET latin1 COLLATE latin1_swedish_ci
 //	c NVARCHAR(10)                       (table charset utf8mb4)
 //	  -> varchar(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci
-//	     (8.0.28: CHARACTER SET utf8 COLLATE utf8_general_ci)
 //	DEFAULT CHARSET=latin1
 //	  -> DEFAULT CHARSET=latin1          (COLLATE omitted: it is the default)
 //

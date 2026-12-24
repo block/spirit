@@ -19,7 +19,6 @@ import (
 func TestForNonInstantBurn(t *testing.T) {
 	t.Parallel()
 
-	testutils.SkipBeforeMySQLVersion(t, "8.0.29", "total_row_versions was added in 8.0.29; earlier versions use INSTANT_COLS")
 	testutils.SkipFromMySQLVersion(t, "9.0.0", "the total_row_versions limit was raised beyond 64")
 
 	tt := testutils.NewTestTable(t, "instantburn", `CREATE TABLE instantburn (

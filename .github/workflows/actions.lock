@@ -22,10 +22,10 @@ workflows:
     '.github/workflows/mysql267-docker.yml':
         - 'actions/checkout@v7.0.1'
         - 'dorny/paths-filter@v4.0.3'
-    '.github/workflows/mysql8.0.28-docker.yml':
+    '.github/workflows/mysql8.0.42-docker.yml':
         - 'actions/checkout@v7.0.1'
         - 'dorny/paths-filter@v4.0.3'
-    '.github/workflows/mysql8.0.42-docker.yml':
+    '.github/workflows/mysql8.0.42-nogtid-docker.yml':
         - 'actions/checkout@v7.0.1'
         - 'dorny/paths-filter@v4.0.3'
     '.github/workflows/mysql8.0.46-docker.yml':

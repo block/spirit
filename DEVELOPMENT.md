@@ -15,8 +15,8 @@ If the `MYSQL_DSN` is not specified, it currently defaults to `spirit:spirit@tcp
 ### Running tests with docker on specific MySQL version
 ```bash
 cd compose/
-docker compose -f compose.yml -f 8.0.28.yml down --volumes
-docker compose -f compose.yml -f 8.0.28.yml up mysql test --abort-on-container-exit
+docker compose -f compose.yml -f 8.0.42.yml down --volumes
+docker compose -f compose.yml -f 8.0.42.yml up mysql test --abort-on-container-exit
 ```
 
 ## Running linter

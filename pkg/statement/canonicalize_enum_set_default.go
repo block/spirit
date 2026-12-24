@@ -23,8 +23,7 @@ func init() { registerCanonicalizer(enumSetDefaultCanonicalizer{}) }
 // and the members are reported once each in definition order. MySQL strips
 // trailing spaces from the members themselves too (see
 // [enumSetMemberSpacesCanonicalizer]).
-// Verified against MySQL 8.0.28, 8.0.43, 8.4 and 9.7, which agree on every
-// case:
+// Verified against MySQL 8.0.43, 8.4 and 9.7, which agree on every case:
 //
 //	enum('a','b') DEFAULT 'b ' / 'b' ' ' / _latin1'b '  -> 'b'
 //	enum('','b') DEFAULT ' '                            -> ''

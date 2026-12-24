@@ -21,7 +21,7 @@ func init() { registerCanonicalizer(charDefaultSpacesCanonicalizer{}) }
 // space (U+0020) is stripped, in every charset and collation, NO PAD
 // collations (utf8mb4_0900_*) included. A varchar value keeps its trailing
 // spaces, except that spaces past the column's width are dropped instead of
-// being rejected. Verified against MySQL 8.0.28, 8.0.43, 8.4 and 9.7:
+// being rejected. Verified against MySQL 8.0.43, 8.4 and 9.7:
 //
 //	char(4) DEFAULT 'a  ' / 'a'           -> 'a'
 //	char(4) DEFAULT '    '                -> ''

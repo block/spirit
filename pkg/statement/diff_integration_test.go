@@ -2555,28 +2555,12 @@ func TestDiffIntegrationTextBlobLengthUndeterminedCharset(t *testing.T) {
 	})
 }
 
-// binaryDefaultHexReason is why the binary and utf8mb4 default tests that read
-// back a non-utf8mb3 default skip before MySQL 8.0.33: earlier servers' SHOW
-// CREATE TABLE replaces each such byte of a binary default, or character of a
-// utf8mb4 one, with '?' instead of reporting the default as a hex literal
-// (MySQL Bug #104840).
-const binaryDefaultHexReason = "SHOW CREATE TABLE reports a non-utf8mb3 default as '?' rather than hex"
-
 // TestDiffIntegrationDefaultLiteralMatchesLive verifies, for each group of
 // cases below, that a column default MySQL rewrites when it stores the table
 // matches its live form (SHOW CREATE TABLE) in both Diff directions. Without
 // the conversion the diff emits a MODIFY that MySQL rewrites to its own form
 // again, on every run. Each group's comment says what MySQL does to it.
-//
-// A case whose live form is a hex literal skips before MySQL 8.0.33, which
-// reports it as '?' instead (see binaryDefaultHexReason).
 func TestDiffIntegrationDefaultLiteralMatchesLive(t *testing.T) {
-	needsHexReporting := map[string]bool{
-		"diff_binpad_hex_not_utf8": true,
-		"diff_binpad_4byte_char":   true,
-		"diff_varbin_hex_not_utf8": true,
-		"diff_binlit_char_4byte":   true,
-	}
 	type defaultCase struct{ name, ddl, live string }
 
 	// binaryDefaultBytesCases: MySQL stores a literal default on a binary(N)
@@ -2585,11 +2569,6 @@ func TestDiffIntegrationDefaultLiteralMatchesLive(t *testing.T) {
 	// valid utf8mb3. A char(N) column that the binary charset makes binary(N) is
 	// padded the same way. A varbinary default is stored as the same bytes,
 	// unpadded (varbinary(4) DEFAULT x'61' is reported as DEFAULT 'a').
-	//
-	// The hex form is only reported from MySQL 8.0.33. Before that, SHOW CREATE
-	// TABLE replaces each byte that is not valid utf8mb3 with '?', so the stored
-	// default cannot be read back and the column cannot converge. The cases in
-	// needsHexReporting skip on those servers.
 	binaryDefaultBytesCases := []defaultCase{
 		{"diff_binpad_string", "CREATE TABLE diff_binpad_string (id int NOT NULL, b binary(3) DEFAULT 'a', PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", "`b` binary(3) DEFAULT 'a\\0\\0'"},
 		{"diff_binpad_empty", "CREATE TABLE diff_binpad_empty (id int NOT NULL, b binary(3) NOT NULL DEFAULT '', PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", "`b` binary(3) NOT NULL DEFAULT '\\0\\0\\0'"},
@@ -2621,7 +2600,7 @@ func TestDiffIntegrationDefaultLiteralMatchesLive(t *testing.T) {
 	// x'61' as DEFAULT b'1100001', and varchar(4) DEFAULT 0x61 as DEFAULT 'a'.
 	// An integer default on a bit column is converted the same way (bit(1)
 	// DEFAULT 0 is reported as DEFAULT b'0'). A char default that is not valid
-	// utf8mb3 is reported as a hex literal, so that case is in needsHexReporting.
+	// utf8mb3 is reported as a hex literal.
 	binaryLiteralDefaultsCases := []defaultCase{
 		{"diff_binlit_int_hex", "CREATE TABLE diff_binlit_int_hex (id int NOT NULL, b int DEFAULT 0x1A, PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", "`b` int DEFAULT '26'"},
 		{"diff_binlit_int_bit", "CREATE TABLE diff_binlit_int_bit (id int NOT NULL, b int DEFAULT b'1010', PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", "`b` int DEFAULT '10'"},
@@ -2709,9 +2688,6 @@ func TestDiffIntegrationDefaultLiteralMatchesLive(t *testing.T) {
 			for _, tc := range group.cases {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
-					if needsHexReporting[tc.name] {
-						testutils.SkipBeforeMySQLVersion(t, "8.0.33", binaryDefaultHexReason)
-					}
 					tt := testutils.NewTestTable(t, tc.name, tc.ddl)
 					liveSQL := showCreateTable(t, tt.DB, tt.Name)
 					require.Contains(t, liveSQL, tc.live, "the reading this case pins")
@@ -2765,10 +2741,8 @@ func TestDiffIntegrationBinaryDefaultBytesConverges(t *testing.T) {
 
 // TestDiffIntegrationBinaryDefaultBytesHexConverges verifies that a binary or
 // varbinary default that is not valid utf8mb3 is emitted as a bare hex literal MySQL
-// stores unchanged, after which a re-diff converges to nil. It needs MySQL
-// 8.0.33+, which reports such a default as hex (see binaryDefaultHexReason).
+// stores unchanged, after which a re-diff converges to nil.
 func TestDiffIntegrationBinaryDefaultBytesHexConverges(t *testing.T) {
-	testutils.SkipBeforeMySQLVersion(t, "8.0.33", binaryDefaultHexReason)
 	tt := testutils.NewTestTable(t, "diff_binpad_hex_converge",
 		"CREATE TABLE diff_binpad_hex_converge (id int NOT NULL, h binary(3), v varbinary(4), PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 	desired, err := ParseCreateTable(
@@ -2953,10 +2927,8 @@ func TestDiffIntegrationZerofillExplicitWidthKept(t *testing.T) {
 // utf8mb4 char or varchar column that is not valid utf8mb3 matches its live
 // form, which SHOW CREATE TABLE reports as a hex literal (char(4) DEFAULT '😀'
 // is reported as DEFAULT 0xF09F9880). Without the conversion the diff emits a
-// MODIFY that MySQL reports as hex again, on every run. It needs MySQL
-// 8.0.33+, which reports such a default as hex (see binaryDefaultHexReason).
+// MODIFY that MySQL reports as hex again, on every run.
 func TestDiffIntegrationCharUTF8MB4Default(t *testing.T) {
-	testutils.SkipBeforeMySQLVersion(t, "8.0.33", binaryDefaultHexReason)
 	for _, tc := range []struct{ name, ddl, live string }{
 		{"diff_mb4def_char", "CREATE TABLE diff_mb4def_char (id int NOT NULL, b char(4) DEFAULT '😀', PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", "`b` char(4) DEFAULT 0xF09F9880"},
 		{"diff_mb4def_varchar", "CREATE TABLE diff_mb4def_varchar (id int NOT NULL, b varchar(4) NOT NULL DEFAULT 'a😀', PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", "`b` varchar(4) NOT NULL DEFAULT 0x61F09F9880"},
@@ -2994,7 +2966,6 @@ func TestDiffIntegrationCharUTF8MB4Default(t *testing.T) {
 // literal with a _utf8mb4 introducer, that MySQL applies it and stores the
 // intended character, and that a re-diff then converges to nil.
 func TestDiffIntegrationCharUTF8MB4DefaultConverges(t *testing.T) {
-	testutils.SkipBeforeMySQLVersion(t, "8.0.33", binaryDefaultHexReason)
 	tt := testutils.NewTestTable(t, "diff_mb4def_converge",
 		"CREATE TABLE diff_mb4def_converge (id int NOT NULL, c char(4), v varchar(4) DEFAULT 'a', PRIMARY KEY (id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 	desired, err := ParseCreateTable(
@@ -3033,7 +3004,6 @@ func TestDiffIntegrationCharUTF8MB4DefaultConverges(t *testing.T) {
 // x'f09f9880' would be read as utf16 there, storing U+F09F U+9880; the
 // _utf8mb4 introducer makes MySQL convert the character instead.
 func TestDiffIntegrationCharUTF8MB4DefaultIgnoreCharsetCollation(t *testing.T) {
-	testutils.SkipBeforeMySQLVersion(t, "8.0.33", binaryDefaultHexReason)
 	tt := testutils.NewTestTable(t, "diff_mb4def_ignore_charset",
 		"CREATE TABLE diff_mb4def_ignore_charset (id int NOT NULL, b char(4), PRIMARY KEY (id)) DEFAULT CHARSET=utf16")
 	desired, err := ParseCreateTable(

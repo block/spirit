@@ -52,7 +52,7 @@ If `MYSQL_DSN` is not set, it defaults to `spirit:spirit@tcp(127.0.0.1:3306)/tes
 
 ```bash
 cd compose/
-docker compose down --volumes && docker compose up -f compose.yml -f 8.0.28.yml
+docker compose down --volumes && docker compose up -f compose.yml -f 8.0.42.yml
 docker compose up mysql test --abort-on-container-exit
 ```
 
@@ -140,7 +140,7 @@ Available options: `WithThreads(n)`, `WithWriteThreads(n)`, `WithSkipAutoscaling
 - Test files live alongside their source files (e.g., `mysql_applier.go` / `mysql_applier_test.go`)
 - Use `wg.Go()` (Go 1.26+) instead of `wg.Add(1)` + `go func() { defer wg.Done(); ... }()`
 - Use `tt.DB` for DML in concurrent goroutines — no need to open a separate `*sql.DB` connection
-- To wait for a statement to reach the server, or to check whether a session is still there, poll `performance_schema.processlist`, not `information_schema.processlist`. From MySQL 9.7, `information_schema.processlist` fails with error 3854 while any running statement's text holds a 4-byte character ([MySQL bug 121434](https://bugs.mysql.com/bug.php?id=121434)); other packages' tests run such statements concurrently. `performance_schema.processlist` was added in MySQL 8.0.22, so it exists on every version CI tests (the oldest is 8.0.28); revisit this if an older version is ever supported. Its `state` column reports stage names for some statements (an in-place `ALTER` shows `alter table (read PK and internal sort)`, not `altering table`); `Waiting for table metadata lock` matches in both tables. On 8.0.43 and 26.7, a killed session left `performance_schema.processlist` no later than it left the server's thread list in every measured try; MySQL does not document this, so re-measure before relying on it for another version; `performance_schema.threads` can keep a killed session for a few hundred milliseconds longer, so do not use it to confirm a session is gone. Absence from `performance_schema.processlist` proves a session exited only if performance_schema recorded that session: it omits sessions it has no thread instance for, and every session when performance_schema is disabled. So a test asserting a session is gone should first have seen that session listed (the CI servers run with performance_schema on and its instances autosized). Production code reads neither table: `dbconn.KillSessionAndWait` repeats the `KILL` instead
+- To wait for a statement to reach the server, or to check whether a session is still there, poll `performance_schema.processlist`, not `information_schema.processlist`. From MySQL 9.7, `information_schema.processlist` fails with error 3854 while any running statement's text holds a 4-byte character ([MySQL bug 121434](https://bugs.mysql.com/bug.php?id=121434)); other packages' tests run such statements concurrently. `performance_schema.processlist` was added in MySQL 8.0.22, so it exists on every version CI tests (the oldest is 8.0.42); revisit this if an older version is ever supported. Its `state` column reports stage names for some statements (an in-place `ALTER` shows `alter table (read PK and internal sort)`, not `altering table`); `Waiting for table metadata lock` matches in both tables. On 8.0.43 and 26.7, a killed session left `performance_schema.processlist` no later than it left the server's thread list in every measured try; MySQL does not document this, so re-measure before relying on it for another version; `performance_schema.threads` can keep a killed session for a few hundred milliseconds longer, so do not use it to confirm a session is gone. Absence from `performance_schema.processlist` proves a session exited only if performance_schema recorded that session: it omits sessions it has no thread instance for, and every session when performance_schema is disabled. So a test asserting a session is gone should first have seen that session listed (the CI servers run with performance_schema on and its instances autosized). Production code reads neither table: `dbconn.KillSessionAndWait` repeats the `KILL` instead
 
 ## Linting
 
@@ -358,8 +358,8 @@ Spirit is designed to fail safely. When in doubt:
 
 GitHub Actions workflows (`.github/workflows/`):
 - **linter.yml** — runs `golangci-lint` v2.14.0 on Go 1.27 (push to main + PRs)
-- **mysql8.0.28-docker.yml** — integration tests against MySQL 8.0.28 (Aurora 3.04 LTS) with GTIDs off. Aurora 3.04 reaches end of standard support on 2026-10-31; after the v0.18.0 release this runner moves to the next Aurora LTS
 - **mysql8.0.42-docker.yml** — integration tests against MySQL 8.0.42 (Aurora 3.10 LTS) with replication
+- **mysql8.0.42-nogtid-docker.yml** — integration tests against a standalone MySQL 8.0.42 with GTIDs off (`nogtid.yml`): the only full-suite coverage of the binlog file+offset change source. Aurora MySQL also defaults to GTIDs off
 - **mysql8.0.46-docker.yml** — integration tests against MySQL 8.0.46, the latest 8.0 release, with replication
 - **mysql84-docker.yml** — integration tests against MySQL 8.4 with replication
 - **mysql97-docker.yml** — integration tests against MySQL 9.7 with replication
@@ -368,7 +368,7 @@ GitHub Actions workflows (`.github/workflows/`):
 - **mysql-semisync-docker.yml** — integration tests against MySQL 8.4 with semi-sync replication and a delayed replica
 - **mysql-xa-docker.yml** — XA transaction tests against MySQL 8.4 and 8.0.46, on their own server (XA events are visible to every change stream on the server)
 
-Version-agnostic jobs (single-version, semi-sync, build-and-run) run on MySQL 8.4, the default image in `compose/compose.yml`, `compose/semisync.yml` and `compose/replication-tls/replication-ci.yml`. A job that targets a specific version adds an overlay file (`8.0.28.yml`, `8.0.46.yml`, `26.7.yml`, ...). Non-Aurora MySQL 8.0 is end of life; 8.0 releases are tested because Aurora MySQL 3 is based on them.
+Version-agnostic jobs (single-version, semi-sync, build-and-run) run on MySQL 8.4, the default image in `compose/compose.yml`, `compose/semisync.yml` and `compose/replication-tls/replication-ci.yml`. A job that targets a specific version adds an overlay file (`8.0.42.yml`, `8.0.46.yml`, `26.7.yml`, ...). Non-Aurora MySQL 8.0 is end of life; 8.0 releases are tested because Aurora MySQL 3 is based on them.
 - **govulncheck.yml** — scans dependencies for known vulnerabilities
 - **buildandrun-docker.yml** — build and run smoke test
 - **release.yml** — release automation
