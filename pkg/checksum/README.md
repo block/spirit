@@ -8,7 +8,7 @@ Checksums validate data consistency between two tables. During schema changes, t
 - **Type normalization**: A `CAST` operation converts columns to a comparable type before comparison. This enables comparisons when data types have changed and their string representations differ (e.g., `TIMESTAMP` vs. `TIMESTAMP(6)`).
 - **Repair during initial verification**: `Run` repairs confirmed differences by recopying affected chunks. `RunContinuous` never repairs; a confirmed divergence aborts the run.
 - **Parallel execution**: Checksums process chunks concurrently across multiple threads for efficient handling of large tables. The worker count is resizable while a pass runs — see [Pacing and scaling](#pacing-and-scaling).
-- **Consistent snapshot or optimistic reads**: `SingleChecker` takes a brief table lock to establish a consistent snapshot segment, so reads within that segment are immune to concurrent modifications. `LocklessChecker` takes no lock and re-reads a chunk until it matches (see [Lockless checksum](#lockless-checksum)).
+- **Optimistic reads**: `LocklessChecker` takes no table lock and holds no snapshot. It re-reads a chunk until the target matches a source state it has witnessed (see [Lockless checksum](#lockless-checksum)).
 - **Server-side execution**: The checksum computation is pushed down to MySQL, with each chunk returning only a CRC32 value and row count to Spirit. This minimizes network overhead and is significantly more efficient than approaches that extract all data for client-side comparison.
 
 ## Why Checksums Matter
@@ -40,8 +40,7 @@ what makes them safe.** They are not latent bugs awaiting a fix — they are
 positions taken deliberately, because the airtight alternative costs more than
 the repair does. Automatic repair is in the checksum's `Run` *for
 this reason*, and the initial checksum before cutover is therefore a
-*component of the copy algorithm* rather than an audit of it. Which of the two
-checkers runs makes no difference; both repair.
+*component of the copy algorithm* rather than an audit of it.
 
 **Two properties make that arrangement sound, and they are worth stating before
 the cases themselves:**
@@ -155,39 +154,26 @@ A checksum that reports differences is not automatically a bug report. On a
 table with a collated string key, or on a source with a wide commit-visibility
 window, some rate of repaired chunks is the design working as intended. What
 *is* a signal is differences that **do not resolve**: repeated passes
-re-finding a divergence in the same range is the case both checkers escalate
-and ultimately refuse to pass (see [Chunk repair](#chunk-repair)).
+re-finding a divergence in the same range is the case the checker escalates
+and ultimately refuses to pass (see [Chunk repair](#chunk-repair)).
 
 It also means the checksum is not a 10% tax that a sufficiently confident
 operator could skip. For these two paths it is the only thing standing between
 an accepted optimization and silent data loss.
 
-## Implementations
+## Implementation
 
-The checksum package contains two implementations:
+The package has one checker, `LocklessChecker`: an optimistic verifier using ordinary reads and retries, which takes no lock. It compares one or more sources against one or more targets, aggregating each chunk across all of them, so it serves schema changes, moves (N sources routed onto M targets) and `spirit sync` (a target on another server). One checker serves both halves of the contract over the same pass loop: `Run` returns once a pass has verified the whole table, and `RunContinuous` keeps passing in the background. Used by `spirit migrate`, `spirit move` and `spirit sync`; `NewChecker` always builds it (see [Lockless checksum](#lockless-checksum) below).
 
-1. **SingleChecker** - Compares two tables on the same MySQL server. Used by schema changes only with `--legacy-checksum`
-2. **LocklessChecker** - An optimistic verifier using ordinary reads and retries. It compares one or more sources against one or more targets, aggregating each chunk across all of them, so it also serves moves (N sources routed onto M targets) and `spirit sync` (a target on another server). One checker serves both halves of the contract over the same pass loop: `Run` returns once a pass has verified the whole table, and `RunContinuous` keeps passing in the background. Used by `spirit move`, `spirit sync`, and (by default) `spirit migrate`.
+Spirit previously also shipped a snapshot-based checker, selectable for `spirit migrate` with `--legacy-checksum`. It took a brief table lock to establish a `REPEATABLE READ` snapshot. It was removed, together with the flag.
 
-`SingleChecker` takes a brief table lock to establish a consistent `REPEATABLE READ` snapshot; `LocklessChecker` deliberately does not (see [Lockless checksum](#lockless-checksum) below).
+The checker uses **CRC32 with XOR aggregation** for chunk comparison, and can additionally drain a bounded per-row PK/CRC32 snapshot for unresolved hot ranges.
 
-### Direction: lockless replaces single
+## What the lockless checksum proves
 
-We intend to replace `SingleChecker` with `LocklessChecker`, making lockless the only checksum. Move and sync already use only lockless. Migration defaults to lockless too, and keeps `SingleChecker` behind `--legacy-checksum` as a fallback until it is removed.
-
-The code is arranged so that removing `SingleChecker` is mostly deletion:
-
-- Everything only `SingleChecker` uses lives in `single*.go`: the checker, its topology check and constructor, the snapshot-resume guard, the chunk-size observer, the CRC/count comparison, the continuous-snapshot loop, and `YieldTimeout` handling.
-- `NewChecker` has one `CheckerConfig.Lockless` branch. Removing single means deleting those files, that branch and the `Lockless` field, plus the "Single-only" section of `CheckerConfig`.
-- Everything else (`Checker`, `CheckerConfig`, the recopiers, autoscaling, row-difference logging) is shared, and is written against the `Checker` contract rather than a concrete type.
-
-Both use **CRC32 with XOR aggregation** for chunk comparison. The lockless checker can additionally drain a bounded per-row PK/CRC32 snapshot for unresolved hot ranges.
-
-## Comparing the two algorithms
-
-The two checkers are not a fast one and a careful one. They prove **different
-statements**, and neither statement implies the other. This section is the
-argument for why, what each one costs, and where each one is blind.
+The checker does not claim that source and target were equal at one instant. It
+claims something narrower. This section is the argument for what, what it
+costs, and where it is blind.
 
 ### The premise: Spirit owns the target
 
@@ -233,99 +219,33 @@ point-in-time comparison** — by freezing that row on the side it is allowed to
 freeze rather than the side it is not. What it gives up is not the guarantee;
 it is the guarantee holding at *one instant table-wide*.
 
-### The algorithms, side by side
+### The algorithm
 
 ```
- SingleChecker (snapshot)             LocklessChecker (optimistic)
- ───────────────────────────────      ───────────────────────────────────────
- 1. flush the change feed             1. read the chunk from source and
- 2. LOCK TABLES                          target, no lock, no transaction
- 3. flush again, under the lock       2. CRCs equal?      -> chunk verified
- 4. assert the feed is empty          3. not equal? re-read after RetryDelay
- 5. open N REPEATABLE READ trx           (5s) and one feed flush
-    (all see the same instant)        4. target caught up to a source image
- 6. UNLOCK TABLES                        we have witnessed? -> verified
- 7. read every chunk inside           5. source changed again? -> "hot":
-    those transactions                   split the range and recurse, down
- 8. release the transactions              to ~128 rows
-    at the end of the pass           6. source stable, target still wrong?
-                                         -> drain the feed and re-read;
-                                            repair the chunk, or fail
-                                     7. source never holds still, 10 times
-                                         over? -> settle each row against
-                                            the change stream itself
+ 1. read the chunk from source and target, no lock, no transaction
+ 2. CRCs equal?      -> chunk verified
+ 3. not equal? re-read after RetryDelay (5s) and one feed flush
+ 4. target caught up to a source image we have witnessed? -> verified
+ 5. source changed again? -> "hot": split the range and recurse, down
+    to ~128 rows
+ 6. source stable, target still wrong?
+    -> drain the feed and re-read; repair the chunk, or fail
+ 7. source never holds still, 10 times over?
+    -> settle each row against the change stream itself
 ```
 
-Step 7 of the lockless column is the interesting one and has its own section
+Step 7 is the interesting one and has its own section
 ([Continuously updated hot rows](#continuously-updated-hot-rows)). Everything
 above it is retry and subdivision; it is what makes the algorithm terminate at
 all on a row that is written continuously.
 
-### What each one proves
+### What it proves
 
-**Snapshot.** Every chunk is read inside a transaction whose read view was
-taken at one instant, `T0`, behind the table lock. The reads are spread over
-the wall clock — hours, on a large table — but they all observe `T0`:
-
-```
-                 T0 = the lock instant
-                  │
-  app writes ─────┼─────────────────────────────────────────────────►
-                  │
-                  │   all reads below see the table as it was at T0
-                  ▼
-   chunk A        ├─read─┤
-   chunk B        │      ├─read─┤
-   chunk C        │             ├─read─┤
-   chunk …        │                    ├──  …  ──┤
-                  │                              │           │
-                  └─────── one pass (hours) ─────┘           │
-                                                 └───────────┘
-                                                  not covered by
-                                                  the claim
-```
-
-> **Claim:** at instant `T0`, source and target were equal — everywhere, at
-> once. (Per *yield segment* — see below.)
-
-The weakness is *which* instant. `T0` is where the pass **begins**, so by the
-time the pass ends the claim can be many hours old, and the gap between `T0`
-and cut-over is entirely uncovered.
-
-**One snapshot per segment, not per pass.** Holding a `REPEATABLE READ` view
-open pins undo, so `YieldTimeout` (24h by default, and
-`--legacy-checksum-yield-timeout` lets an operator set it much lower) caps how long
-one snapshot may live. When it fires, `runChecksumWithYield` takes the
-chunker's low watermark, reopens there, and loops back into `runChecksum` —
-which takes a **new** table lock and a **new** transaction pool. So a pass
-that yields is not one instant; it is one instant per segment:
-
-```
-   ├──── snapshot 1 ─────┤──── snapshot 2 ─────┤──── snapshot 3 ─────┤──►
-   T0                    T1                    T2
-     chunks A–F            chunks G–M            chunks N–Z
-                         │                     │
-                         └─ yield: release the transactions, reopen the chunker at
-                            the low watermark, take a new lock, snapshot again
-```
-
-**A yield is not the only thing that starts a new segment.** `Run` retries a
-failed attempt up to `MaxRetries` times, and an attempt that errored *without
-finding a difference* — killed pool connections, for instance — resumes at the
-low watermark rather than discarding the chunks already verified. That path
-also re-enters `runChecksum`, so it also takes a new lock and a new pool. The
-segment boundary is the same shape as a yield's; it just has nothing to do
-with `YieldTimeout`.
-
-Every claim about `T0` below should be read as a claim about *one segment*.
-With the 24h default and no errors, most passes are a single segment, so the
-distinction is usually theoretical — but the hours-long pass on a large table
-is exactly the one that yields, so it is not a corner case.
-
-**Lockless.** Each chunk is read whenever a worker gets to it, and re-read
-until the target agrees with a source image the checker has **witnessed**.
-That is a weaker statement than "they were equal at some instant", and the
-difference matters — see below:
+Each chunk is read whenever a worker gets to it, and re-read until the target
+agrees with a source image the checker has **witnessed**. That is a weaker
+statement than "they were equal at some instant", and the difference matters.
+(An earlier snapshot-based checker, since removed, did claim equality at one
+instant; this checker deliberately does not.)
 
 ```
   app writes ─────────────────────────────────────────────────────────►
@@ -362,24 +282,23 @@ thing to check for a bug in the pipeline.
 
 The weakness, then, is not just that the claim is per-chunk rather than
 table-wide — it is that it is a claim about *delivery*, not about a common
-point in time. The strength is that the evidence is far fresher: the last
-chunk is verified minutes before cut-over rather than hours after the
-snapshot that vouched for it.
+point in time. The strength is that the evidence is fresh: each chunk's
+evidence dates from that chunk's own last read, so the last chunk is verified
+minutes before cut-over rather than hours earlier at the start of the pass.
 
 One exception runs the other way. A row resolved by
 [settling](#continuously-updated-hot-rows) gets a **stronger** guarantee than
 a retried chunk, not a weaker one: the owning feed's reader is parked, so
 nothing can write that row, and the comparison is against the after-image of a
 specific event at a specific position. That is a genuine point-in-time
-equality — the only place in the lockless algorithm where simultaneity is
+equality — the only place in the algorithm where simultaneity is
 actually established. It holds for that row, not for the table: see [the
 premise](#the-premise-spirit-owns-the-target) on what a park does and does not
 stop.
 
-**Neither claim reaches cut-over.** Both diagrams end with an uncovered
-window, and both windows are the same kind of gap: a divergence introduced
-after a chunk was verified is caught by neither. This is the load-bearing
-point about what a checksum is for — see
+**The claim does not reach cut-over.** The diagram above ends with an uncovered
+window: a divergence introduced after a chunk was verified is not caught by that
+verification. This is the load-bearing point about what a checksum is for — see
 [Why checksums matter](#why-checksums-matter). It is a **bug detector**, not a
 serialization point. Cut-over is safe because the change feed is correct; the
 checksum exists to catch the case where it is not.
@@ -415,26 +334,17 @@ one that already has — and be absent from both readings:
 Chunks are walked in key order, so "low range first, high range later" is the
 normal order, not a contrived one.
 
-**This does not, however, make a lockless pass blinder than a snapshot pass
-over the same window.** A snapshot's `T0` is established at the *start* of the
-pass, before any chunk is read, so the move above is after `T0` too: the
-snapshot reads both ranges in their pre-move state, finds them equal, and
-reports clean as well. The loss falls in the post-`T0` window it already does
-not cover.
-
-That argument generalises, and it is worth saying what would falsify it. For
-this hole to hide a divergence, the divergence has to be *created by* the
+For this hole to hide a divergence, the divergence has to be *created by* the
 move — the feed dropping one half of a delete/insert pair — which puts it
-mid-pass, hence post-`T0`. A divergence that existed *before* the pass is
-caught by both: the snapshot mismatches at `T0`, and lockless mismatches
-whichever range holds the row when it reads it. On a moved row it is often
-repaired without either checker's help, because the binlog carries the insert
+mid-pass. A divergence that existed *before* the pass is caught: lockless
+mismatches whichever range holds the row when it reads it. On a moved row it is
+often repaired without the checker's help, because the binlog carries the insert
 half as a full after-image and applying it overwrites whatever the target
 held.
 
-So: cross-chunk sampling changes the *shape* of the coverage — a lockless pass
-can report every chunk equal without having examined a given row at all —
-without widening the set of divergences that survive a single pass. What
+So cross-chunk sampling changes the *shape* of the coverage — a pass can report
+every chunk equal without having examined a given row at all — but only a
+divergence created by the move itself, mid-pass, can hide this way. What
 bounds it:
 
 - The exposure per row is the interval between the two chunk reads, not the
@@ -442,68 +352,51 @@ bounds it:
 - `RunContinuous` re-walks from the start, and the next pass reads both
   ranges after the move.
 
-**And a snapshot pass is not categorically free of this either.** A pass that
-[re-snapshots at the watermark](#what-each-one-proves) — on a yield, or on a
-retry after an attempt errored clean — misses a row that moves from a
-not-yet-read range into an already-read range across that boundary, for exactly
-the same reason. The difference between the two checkers is therefore
-**quantitative, not categorical**: both re-establish their reference point
-periodically and acquire this exposure at every boundary. Lockless does it per
-chunk read; a snapshot pass does it per segment — rarely, rather than never.
-
 ### Cost and operational profile
 
-| | `SingleChecker` (snapshot) | `LocklessChecker` (optimistic) |
-| --- | --- | --- |
-| Proves | equality at one instant, across every chunk in a segment | per chunk, that the target reached a *witnessed* source state — lineage, not simultaneity (settled rows excepted: those are point-in-time) |
-| Reference point re-established | once per segment — a `YieldTimeout` (24h default) or a retry that resumes at the watermark | on every chunk read |
-| Evidence dates from | the start of the current segment | each chunk's own last read, so as late as that chunk got to |
-| Read isolation | `REPEATABLE READ`, pinned pool | `READ COMMITTED`, ordinary reads |
-| Locks | brief `LOCK TABLES` on every table | none |
-| InnoDB history list | grows for the whole pass (read views pin undo); `YieldTimeout` (24h default) exists only to bound this | no growth |
-| Query stalls | every query queues behind the metadata lock, and connection pools fill head-of-line while it is held | none |
-| Concurrency ceiling | fixed at construction — the pool cannot grow once the lock is released, and the ceiling lengthens the lock window in proportion | resizable mid-pass |
-| Busy table | one pass, regardless of write rate | extra reads: retries, subdivision, settling |
-| Temporally blind to | anything after the segment's `T0`, and — across a segment boundary — a row that migrates into an already-read range | anything after each chunk's last read, and a row that migrates between two chunk reads (see [above](#cross-chunk-sampling-a-different-shape-of-coverage)) |
-| Cross-server / N sources | not supported by `SingleChecker`; achievable with locks, at a cost that scales with the topology (see below) | native — each chunk is read from every source and target and aggregated |
-| Implementation | simple | substantially more complex |
-| Used by | `spirit migrate --legacy-checksum` | `spirit move`, `spirit sync`, `spirit migrate` (default) |
+| | `LocklessChecker` |
+| --- | --- |
+| Proves | per chunk, that the target reached a *witnessed* source state — lineage, not simultaneity (settled rows excepted: those are point-in-time) |
+| Reference point re-established | on every chunk read |
+| Evidence dates from | each chunk's own last read, so as late as that chunk got to |
+| Read isolation | `READ COMMITTED`, ordinary reads |
+| Locks | none |
+| InnoDB history list | no growth: no read view is held open across chunks |
+| Query stalls | none |
+| Concurrency ceiling | resizable mid-pass |
+| Busy table | extra reads: retries, subdivision, settling |
+| Temporally blind to | anything after each chunk's last read, and a row that migrates between two chunk reads (see [above](#cross-chunk-sampling-a-different-shape-of-coverage)) |
+| Cross-server / N sources | native — each chunk is read from every source and target and aggregated |
 
-None of those rows is a claim about the digest. Both checkers compare a 32-bit
+None of those rows is a claim about the digest. The checker compares a 32-bit
 `CRC32` aggregated with `BIT_XOR`, plus a row count, so "equal" means *equal
 digest and equal count* — two different chunk contents can in principle
-collide. That caveat is identical for both, and identical to
-[pt-table-checksum](#checksum-algorithm)'s, so it is not part of what
-distinguishes them; "temporally blind to" above is scoped to time on purpose.
+collide. That caveat is identical to
+[pt-table-checksum](#checksum-algorithm)'s, so it is not part of the
+profile above; "temporally blind to" is scoped to time on purpose.
 
-Two rows are worth dwelling on, because both are about cost growing where
-lockless's does not:
+**Why there is no cross-server snapshot.** One MySQL `REPEATABLE READ` view is
+per-server, so there is no single snapshot spanning servers to take. But the
+equivalent can be *manufactured*, and Spirit used to: lock the tables on every
+source **and** every target, drain every change feed to empty under those locks,
+open a `REPEATABLE READ` transaction on each server inside that quiesced
+window, then release. The resulting snapshots are independent but mutually
+consistent, because nothing could write between them. This is what the
+`DistributedChecker` did, and it worked.
 
-- **A cross-server serialization point must be built, not borrowed — and
-  building it is what costs.** One MySQL `REPEATABLE READ` view is per-server,
-  so there is no single snapshot spanning servers to take. But the equivalent
-  can be *manufactured*, and Spirit used to: lock the tables on every source
-  **and** every target, drain every change feed to empty under those locks,
-  open a `REPEATABLE READ` transaction on each server inside that quiesced
-  window, then release. The resulting snapshots are independent but mutually
-  consistent, because nothing could write between them. This is what the
-  `DistributedChecker` did, and it worked.
-
-  What removed it (block/spirit#1281) is that the price scales with the
-  topology while the guarantee does not improve. Every server is frozen
-  simultaneously rather than one at a time; the lock window grows with the
-  number of servers, since locks and then transaction pools are established
-  serially across all of them; any single server failing to lock fails the
-  whole pass; and all of it sits on the critical path of a move. Lockless
-  covers the same topologies by reading each chunk from every source and every
-  target and aggregating the CRCs and counts — no window, nothing frozen.
-  A source fronted by a Vitess vtgate is the case where the locking route is
-  genuinely unavailable rather than merely expensive.
-- **The lock is brief; the stall it causes is not.** `LOCK TABLES` waits for
-  in-flight statements and then blocks new ones behind a metadata lock. Every
-  blocked query holds its connection, so an application's pool drains
-  head-of-line, and recovery outlasts the lock itself. This is the cost that
-  the bullet above multiplies by the number of servers.
+What removed it (block/spirit#1281) is that the price scales with the
+topology while the guarantee does not improve. Every server is frozen
+simultaneously rather than one at a time; the lock window grows with the
+number of servers, since locks and then transaction pools are established
+serially across all of them; any single server failing to lock fails the
+whole pass; and all of it sits on the critical path of a move. The lock is brief,
+but the stall it causes is not: `LOCK TABLES` waits for in-flight statements and
+then blocks new ones behind a metadata lock, every blocked query holds its
+connection, so an application's pool drains head-of-line, and recovery
+outlasts the lock itself. Lockless covers the same topologies by reading each
+chunk from every source and every target and aggregating the CRCs and counts — no
+window, nothing frozen. A source fronted by a Vitess vtgate is the case where
+the locking route is genuinely unavailable rather than merely expensive.
 
 ### Hot rows, and the lag question
 
@@ -598,7 +491,7 @@ not appear to have published prior art.
 
 **Borrowed: the chunk digest.** CRC32 with `BIT_XOR` aggregation, pushed down
 to the server so a chunk costs one row on the wire, is
-[pt-table-checksum](#checksum-algorithm)'s. Both checkers use it unchanged.
+[pt-table-checksum](#checksum-algorithm)'s.
 
 **Borrowed: the stream is the arbiter, and you pause the consumer, not the
 producer.** This is the
@@ -670,20 +563,6 @@ difficulty: the hotter the row, the sooner its verdict arrives.
 > both. It deliberately does not claim the design was derived from DBLog or
 > Debezium — the repo records DBLog as the *copier's* inspiration and
 > pt-table-checksum as the digest's, and nothing more than that.
-
-### Which to use
-
-Today: the defaults. `spirit migrate`, `spirit move` and `spirit sync` all use
-`LocklessChecker`. Move and sync have no alternative, because no snapshot
-checker spans servers today — not because a cross-server snapshot is
-impossible, but because its cost scales with the topology (see [What each one
-proves](#what-each-one-proves)). `--legacy-checksum` selects `SingleChecker` for
-a migration, as a fallback.
-
-The intended end state is lockless everywhere and `SingleChecker` deleted
-(see [Direction: lockless replaces single](#direction-lockless-replaces-single)).
-The snapshot checker has years of production migrations behind it, which is
-why it is kept as a fallback for `migrate` until lockless has the same.
 
 ## Compared with other consistency checks
 
@@ -789,42 +668,29 @@ assumption about the workload rather than a property of the algorithm.
 
 ## Checker contract
 
-`NewChecker` returns a `Checker`: its finite `Run` succeeds only after
-verification completes. `CheckerConfig.Lockless` picks which one, and nothing
-else does:
+`NewChecker` returns a `Checker`, always a `LocklessChecker`: its finite `Run` succeeds only after
+verification completes. It compares N sources against M targets with optimistic `READ COMMITTED` reads and a
+delayed-retry queue, taking no locks; each chunk's CRCs are XORed and its counts summed across every server.
 
-| `Lockless` | checker | compares |
-|---|---|---|
-| `false` (zero value) | `SingleChecker` | two tables on one server, under a REPEATABLE READ snapshot taken behind a brief table lock |
-| `true` | `LocklessChecker` | N sources against M targets with optimistic READ COMMITTED reads and a delayed-retry queue, taking no locks; each chunk's CRCs are XORed and its counts summed across every server |
-
-Selecting the checker explicitly is what lets there be one `Applier`: the write
-path a repair goes through is not also the checker switch.
-
-`SingleChecker` rejects more than one source or feed rather than using the first and
-ignoring the rest; it would otherwise verify one source and report the whole
-topology clean. A checksum that passes by not looking is the one failure mode
-worth refusing to construct. `LocklessChecker` requires one feed per source and takes
+`NewChecker` requires one feed per source and takes
 its targets from, in order: `TargetDB` (one source only), the applier's
 `GetTargets`, or the lone source itself. Several sources with no target named is
-an error for the same reason. Applier targets that share a handle are read once:
+an error: a checker that cannot say which copy it is verifying would pass by not
+looking, which is the one failure mode worth refusing to construct. Applier targets that share a handle are read once:
 a chunk read carries no key range, so each would otherwise return the whole
 table's rows and double the count. Sources must be distinct handles, because
 each is paired with its own feed.
 
-Both checkers are configured from the one `CheckerConfig`. The fields common to
-both (concurrency, autoscaling, throttler, metrics sink, logger,
-`MaxRetries`, `Watermark`) apply whichever is selected; the rest are documented
-in the section for the checker they belong to, and are ignored by the other. `YieldTimeout`
-is snapshot-only — lockless reads are short by construction and hold no snapshot
-to yield — and the retry, splitting and pacing fields are lockless-only.
+The checker is configured from the one `CheckerConfig`: concurrency, autoscaling, throttler, metrics sink, logger,
+`MaxRetries`, `Watermark`, and the retry, splitting and pacing fields (`RetryDelay`, `RetryFlushWait`,
+`MaxQueueSize`, `MaxHotAttempts`, `MaxPasses`).
 
-Repair policy is not configured: it follows the method called, for both
-checkers. `Run` repairs — a confirmed divergence is rewritten from the source
+Repair policy is not configured: it follows the method called, for every
+runner. `Run` repairs — a confirmed divergence is rewritten from the source
 through the `Recopier` the factory builds over the required `Applier`, and
 verification continues. `RunContinuous` never repairs — a confirmed divergence
-returns `ErrPermanentDivergence`. `MaxRetries` bounds whole-run attempts for
-both. Every runner reuses the one factory result for `RunContinuous`, which owns
+returns `ErrPermanentDivergence`. `MaxRetries` bounds whole-run attempts.
+Every runner reuses the one factory result for `RunContinuous`, which owns
 pacing, chunker resets, feed flushing, and safe cancellation. `ContinuousActive`
 reports whether a pass is running rather than waiting for the next interval, so
 callers can report throttling accurately. Lockless passes retain their
@@ -838,25 +704,22 @@ or a cleared per-pass mismatch counter as resume evidence.
 Cross-server callers such as datasync go through the same factory. Naming a
 `TargetDB` says the copy being verified is on another server, which is what
 makes the factory build a repair path that reads one server and writes the
-other; it is lockless-only, because `SingleChecker` locks and snapshots exactly
-one server (a cross-server serialization point can be built, but the checker
-that did it was removed — see
+other. No cross-server serialization point is needed for that (one can be
+built, but the checker that did so was removed — see
 [Cost and operational profile](#cost-and-operational-profile)). Such a caller typically runs the feed's
 periodic flush itself for the whole process rather than per run, and says so
 with `ExternalFlushLoop` — otherwise every run starts and stops it, which is
 what a migration and a move want.
 
 Callers open the chunker before construction unless supplying a nonempty
-`CheckerConfig.Watermark`. In that case the factory opens it at that watermark,
-for both checkers: a watermark means the prefix below it was read on both sides
-and observed equal, which is the same claim whichever checker observed it.
+`CheckerConfig.Watermark`. In that case the factory opens it at that watermark:
+a watermark means the prefix below it was read on both sides and observed equal.
 
 Persist `Checker.ResumeWatermark()`, never the chunker's traversal watermark.
-Snapshot checkers suppress evidence after differences. Lockless verification has
-no equivalent gate and does not need one — optimistic reads mismatch routinely on
-a table taking writes and almost all of those resolve on retry, so gating on the
-mismatch counter would discard the watermark on essentially every real migration.
-What makes the prefix trustworthy instead is that a chunk is reported to the
+The watermark is not gated on a mismatch counter: optimistic reads mismatch
+routinely on a table taking writes and almost all of those resolve on retry, so
+gating on the counter would discard the watermark on essentially every real
+migration. What makes the prefix trustworthy instead is that a chunk is reported to the
 chunker only once it has resolved clean, so a chunk that was repaired, deferred
 as hot, or split parks the watermark below itself and a resumed run re-verifies
 from there. The published answer never moves backwards: a retried attempt, and
@@ -868,14 +731,13 @@ equal.
 the shared `checksum.MockChecker`, whose throttler setter is a no-op and whose
 mismatch count can be changed safely while a runner is active.
 
-The optional `StatusReporter` capability exposes a structured `ChecksumStatus`.
-`Report`, `StatusSummary` and `StatusRow` format it, falling back to basic progress and pacing
-for checkers without that capability. Runners need no concrete checker assertions.
-Optimistic status distinguishes scan completion from verification completion, and
+`ChecksumStatus()` is a method of the `Checker` interface and returns a structured `ChecksumStatus`.
+`Report`, `StatusSummary` and `StatusRow` format it. Runners need no concrete checker assertions.
+The status distinguishes scan completion from verification completion, and
 its line starts with `checksum:` (the phase, not the algorithm), e.g.
 `checksum: scanning scan≈25.0% eta=1m30s passed=40 retrying=0 in-flight=8 deferred=0 settled=0`.
 
-`LocklessChecker` reports an ETA for its current pass in `ChecksumStatus.ETA`, built the
+The checker reports an ETA for its current pass in `ChecksumStatus.ETA`, built the
 same way as the copier's: `status.Rate` averages the chunker's `Progress` over a
 2-minute window of `status.RateSampleInterval` samples, and `status.EstimateETA` divides
 what is left of the walk by it. A sample that spans the chunker reset between passes counts the
@@ -884,7 +746,6 @@ so the wait does not read as a slow checksum. It is in the chunker's unit, so on
 it is paced on key-space distance and a table statistics refresh does not move it. It is
 `TBD` for the first minute of a run. It covers one pass: a pass that ends with chunks
 still retrying or repaired is followed by another, so the checksum can run past `DUE`.
-`SingleChecker` reports no ETA.
 
 ## Checksum Algorithm
 
@@ -1121,7 +982,7 @@ precision is only taken from the source when the source is itself a
 
 ## Chunk repair
 
-When a chunk mismatches during `Run`, the chunk is *repaired* rather than the run failing immediately. Every implementation repairs the same way:
+When a chunk mismatches during `Run`, the chunk is *repaired* rather than the run failing immediately:
 
 1. `DELETE` the chunk's key range on the target — this is what removes rows the source no longer has, which a pure upsert could never do.
 2. `SELECT` the chunk's rows from the source into Spirit.
@@ -1129,7 +990,7 @@ When a chunk mismatches during `Run`, the chunk is *repaired* rather than the ru
 
 Repairs are serialized (one chunk at a time) and run under a cancellation-detached, time-bounded (10 minute) context, so a chunk is never left deleted-but-not-rewritten. Rows are read and submitted in batches, so what Spirit holds is one batch plus the applier's queue — bounded by the write pipeline, not by the size of the chunk.
 
-Going through the applier — rather than the `REPLACE INTO _new (...) SELECT ... FROM original` that `SingleChecker` used historically — matters for lock footprint, and it is what makes large checksum chunks safe to repair without splitting them first:
+Going through the applier — rather than a `REPLACE INTO _new (...) SELECT ... FROM original` statement, which is how Spirit repaired a chunk previously — matters for lock footprint, and it is what makes large checksum chunks safe to repair without splitting them first:
 
 - `INSERT ... SELECT` is a **locking** read under `REPEATABLE READ`: it takes shared next-key locks on every source row it reads, so application `UPDATE`s to the original table blocked behind a repair for as long as the statement ran. Reading into Spirit is a plain consistent read and locks nothing.
 - The write side is split into bounded statements (applier chunklets) instead of one statement whose row locks are held for its whole duration.
@@ -1143,7 +1004,7 @@ The read is not synchronized with the change feed: a row deleted on the source a
 
 ### Who repairs, and when
 
-Repair follows the method called, not a configuration field, and it is the same for every runner and both checkers:
+Repair follows the method called, not a configuration field, and it is the same for every runner:
 
 | Method | Used for | A divergence means |
 |---|---|---|
@@ -1154,13 +1015,13 @@ The reason repair exists at all is the [copy-phase exposure](#not-only-bugs-two-
 
 ## Pacing and scaling
 
-`SingleChecker` paces itself against the same throttler the copier uses. Two things are separate here:
+The checker paces itself against the same throttler the copier uses. Two things are separate here:
 
 - **The hard stop** is not opt-in, but it reacts only to *load*. Before dispatching each chunk the checker calls `Throttler.BlockWait`, so a checksum pauses when server load says to. Chunks already in flight are never interrupted: the checksum stops *dispatching* rather than abandoning work, because an aborted chunk is wasted I/O that must be redone from the same watermark. Wire the throttler with `Checker.SetThrottler` — runners build the checker before their throttlers are open.
 
-  Whatever throttler a checker is given is narrowed by `loadOnlyThrottler` to the children implementing `throttler.GradualThrottler` — in practice the Aurora signals. Binary signals, meaning replica lag, are dropped, and a checker given only those runs unpaced. This is not a shortcut but a correctness point: a checksum reads inside a `REPEATABLE READ` snapshot and writes nothing to the binlog, so it cannot be the cause of replica lag and pausing it cannot reduce that lag — while the pause extends the pass, holding the snapshot open and pinning undo the purge thread cannot advance past. The lag throttler also fails closed on stale polling, so an unreachable replica would stall dispatch until the yield timeout with the snapshot still held. Load is different in kind: a checksum does add read load to the primary, so backing off on load both works and is warranted.
+  Whatever throttler a checker is given is narrowed by `loadOnlyThrottler` to the children implementing `throttler.GradualThrottler` — in practice the Aurora signals. Binary signals, meaning replica lag, are dropped, and a checker given only those runs unpaced. This is not a shortcut but a correctness point: a checksum only reads and writes nothing to the binlog, so it cannot be the cause of replica lag and pausing it cannot reduce that lag — the pause only extends the pass and delays a cutover that is waiting on it. The lag throttler also fails closed on stale polling, so an unreachable replica would stall dispatch indefinitely. Load is different in kind: a checksum does add read load to the primary, so backing off on load both works and is warranted.
 
-  The one part of a checksum that replicates is a chunk repair, and it is deliberately left unpaced — repairs are rare and small, and blocking one incurs exactly the snapshot-hold cost the narrowing exists to avoid.
+  The one part of a checksum that replicates is a chunk repair, and it is deliberately left unpaced — repairs are rare and small.
 - **Scaling** is opt-in via `AutoscaleConfig`, and adjusts the live worker count during a pass. Two signals drive it:
   - The throttler's continuous **utilization** signal, applying the same zone law as the copier (see `pkg/autoscale`). Only the Aurora throttlers provide this signal, so this is where growth comes from and it is Aurora-only.
   - The **change-feed backlog**, whose signal is available everywhere — unlike utilization, it needs nothing from the throttler. The feed flushes concurrently with the checksum, and its backlog gates cut-over — if it grows unboundedly the binlogs may be purged before a resume can replay them. If the feed is losing ground, the checksum's reads are winning a race against writes that have to finish, so a worker is shed. It is the one lever that needs nothing from the utilization signal, but it lives in the scaler, which exists only when autoscaling engages (an Aurora target), so it always acts alongside utilization.
@@ -1186,9 +1047,7 @@ The hard stop is the one behavior that needs no opt-in — but "on load only" ca
 
 Concurrency is gated by a resizable `autoscale.Limiter` rather than `errgroup.SetLimit`, which may not be resized while goroutines are active.
 
-One constraint shapes all of this: the `REPEATABLE READ` transaction pool **cannot grow** once the table lock is released. Every transaction takes its snapshot under that lock, so they all see one point in time; a transaction started later would read a newer snapshot and could compare a chunk against changes its siblings cannot see. The pool is therefore provisioned at the autoscale ceiling up front, whether or not scaling is enabled. Over-provisioning costs one connection per idle transaction and no extra history retention, since every read view pins from the same instant. What it does cost is lock-window time: each transaction is started serially under the lock, so the ceiling lengthens that window in direct proportion. That cost is why `autoscale.ReadBounds` caps the read side at half the instance rather than all of it — for this pool a ceiling is not a hypothesis, it is spent whether or not scaling reaches it.
-
-`LocklessChecker` uses ordinary reads rather than a pinned snapshot pool. It supports load throttling and autoscaling through its worker limiter; `LocklessMinPassInterval` and its retry queue govern pass/retry pacing.
+The checker uses ordinary reads and holds no pinned connection pool, so its worker limiter can be resized in either direction mid-pass. It supports load throttling and autoscaling through that limiter; `LocklessMinPassInterval` and its retry queue govern pass/retry pacing.
 
 Each pass logs a `checksum chunk size distribution` line (chunk count, duration p50/p90/max, row p50/max, and how many chunks hit `table.MaxDynamicRowSize`). The row-capped count is the useful one: the checksum aggregates server-side and returns one row per chunk, so its chunks are far cheaper than the copier's, and if most are pinned at the row ceiling then that — not the `table.ChunkerDefaultTarget` time budget — is what bounds them.
 
@@ -1297,6 +1156,6 @@ When a chunk's source CRC is stable across the retry window but the target still
 - **With one**, a stable divergence is *repaired* by recopying that chunk from the source: `DELETE` the key range on the target, re-`SELECT` from the source, and re-apply through the same write path the change feed uses. `Run` always has one — the factory requires an `Applier` to build it from — so the initial checksum of migration, move and sync each self-heals a divergence and gives up only when repeated passes keep re-finding one. `chunkRepairer` repairs through the applier, deleting the range on every target and reading it from every source (`spirit migrate`, `spirit move`); `mysqlRecopier` is the cross-server one (`spirit sync`). Recopies are serialized and run under a cancellation-detached, time-bounded (10 minute) context, so a chunk is never left deleted-but-not-rewritten.
 - **Without one**, a stable divergence is fatal: the checker returns `ErrPermanentDivergence` and the caller aborts. `RunContinuous` withholds the recopier for this: the initial checksum already passed, so a divergence found while waiting on the sentinel is surfaced rather than repaired near cutover. A resumed run's initial checksum repairs it.
 
-Before either policy acts, the change feed is drained and the chunk re-read, so a target that was merely behind on applying buffered changes is not mistaken for a diverged one. On a confirmed divergence the checker logs a line per differing row (mismatched, missing on the target, missing on the source), the same diagnostic the snapshot checker emits.
+Before either policy acts, the change feed is drained and the chunk re-read, so a target that was merely behind on applying buffered changes is not mistaken for a diverged one. On a confirmed divergence the checker logs a line per differing row (mismatched, missing on the target, missing on the source).
 
 Continuous passes are paced by `LocklessMinPassInterval` so a small table is not re-checksummed back-to-back; the finite gate paces by `RetryDelay` instead, because a cut-over is waiting on the answer. `MaxPasses` bounds the finite gate: a range that never converges returns `ErrVerificationUnresolved` (wrapping `ErrDifferencesExhausted` too when every pass repaired) instead of keeping the caller in an endless re-walk with no error and no end. `FirstCleanPass` exposes a channel that closes the first time a pass completes with every chunk read-verified equal and zero recopies — the signal that the target is known consistent.

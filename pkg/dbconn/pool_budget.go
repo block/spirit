@@ -21,7 +21,7 @@ const DefaultMaxConnections = 128
 const MinMigrationPoolSize = 5
 
 // ValidateMaxConnections validates an explicit pool budget against
-// pinned checksum readers and runner-specific headroom. Zero is unresolved and
+// concurrent checksum readers and runner-specific headroom. Zero is unresolved and
 // is accepted so callers can apply their defaults after validation.
 func ValidateMaxConnections(maxConnections, readers, reserve int) error {
 	if err := ValidateConnectionLimit(maxConnections); err != nil {
@@ -34,7 +34,7 @@ func ValidateMaxConnections(maxConnections, readers, reserve int) error {
 		return fmt.Errorf("--max-connections must be at least %d for the cutover to run, got %d", MinMigrationPoolSize, maxConnections)
 	}
 	if maxConnections < readers+reserve {
-		return fmt.Errorf("--max-connections (%d) is below what the checksum phase needs: %d pinned read transactions plus %d reserved for off-pool queries, the control plane and the drain; use at least %d, or lower --threads", maxConnections, readers, reserve, readers+reserve)
+		return fmt.Errorf("--max-connections (%d) is below what the checksum phase needs: %d checksum readers plus %d reserved for off-pool queries, the control plane and the drain; use at least %d, or lower --threads", maxConnections, readers, reserve, readers+reserve)
 	}
 	return nil
 }
@@ -42,10 +42,8 @@ func ValidateMaxConnections(maxConnections, readers, reserve int) error {
 // ReadBoundsForPool fits BOTH bounds of a reader pool without growing the
 // connection pool. Fitting just the ceiling fails because consumers floor it
 // back to the start (see checksum.NewChecker and the copier's
-// resolveReadCeiling). The legacy SingleChecker also pre-opens a snapshot
-// transaction per ceiling slot under one table lock (initConnPool); the
-// lockless checker borrows a connection per read. Migration, move and sync
-// all fit with it. The caller supplies its lifecycle-specific reserve. holds is how many
+// resolveReadCeiling). The checker borrows a connection per read. Migration,
+// move and sync all fit with it. The caller supplies its lifecycle-specific reserve. holds is how many
 // connections one reader takes from the busiest pool at once: one for a
 // migration, more for a move whose source and target share a handle. Values
 // below one mean one. Unresolved connection limits pass through; a small budget

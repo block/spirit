@@ -12,7 +12,7 @@ import (
 
 // MockChecker is a shared test double for runners. Configure Chunker and RunError
 // before use; SetDifferencesFound may be called concurrently with runner work.
-// It models snapshot resume eligibility without performing verification.
+// It models resume eligibility without performing verification.
 type MockChecker struct {
 	Chunker          table.Chunker
 	RunError         error
@@ -40,6 +40,12 @@ func (*MockChecker) StartTime() time.Time                 { return time.Time{} }
 func (*MockChecker) ExecTime() time.Duration              { return 0 }
 func (m *MockChecker) DifferencesFound() uint64           { return m.differencesFound.Load() }
 func (m *MockChecker) SetDifferencesFound(n uint64)       { m.differencesFound.Store(n) }
+
+// ChecksumStatus reports the mock's progress with no ETA and no verification
+// state.
+func (m *MockChecker) ChecksumStatus() ChecksumStatus {
+	return ChecksumStatus{Progress: m.GetProgress()}
+}
 
 func (m *MockChecker) ResumeWatermark() (string, error) {
 	if m.continuous.Load() || m.Chunker == nil {

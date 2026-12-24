@@ -18,10 +18,9 @@ import (
 // render a row's key the same way.
 const queryTemplate = "SELECT CRC32(CONCAT(%s)) as row_checksum, CONCAT_WS(',', %s) as pk FROM %s WHERE %s"
 
-// rowQuerier is the subset of *sql.DB / *sql.Tx that inspectDifferences needs.
-// The snapshot checker hands it the REPEATABLE READ transaction the chunk
-// mismatched under; the lockless checker has no snapshot to hand over and uses
-// the pool directly.
+// rowQuerier is the subset of *sql.DB / *sql.Tx that diffRows needs. A
+// transaction makes both reads see one snapshot (see readSnapshot); the pool
+// alone reads each side at its own instant.
 type rowQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
@@ -78,23 +77,6 @@ func (d rowDifferences) log(logger *slog.Logger) {
 			logger.Warn("inspection revealed row does not exist in target", "pk", row.pk, "sourceChecksum", row.sourceCRC)
 		}
 	}
-}
-
-// inspectDifferences logs a line per diverged row in the chunk: mismatched
-// checksum, missing on the target, or missing on the source. It is diagnostic
-// only — the caller has already decided the chunk is diverged, and nothing here
-// changes that verdict.
-//
-// The reads are per-row, so this is materially more expensive than the
-// aggregate the checksum itself runs. It is only called on a chunk already
-// known to be diverged, which is rare by construction.
-func inspectDifferences(ctx context.Context, q rowQuerier, chunk *table.Chunk, logger *slog.Logger) error {
-	diffs, err := diffRows(ctx, q, chunk)
-	if err != nil {
-		return err
-	}
-	diffs.log(logger)
-	return nil
 }
 
 // diffRows reads every row of the chunk from both sides and returns the rows

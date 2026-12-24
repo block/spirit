@@ -1,8 +1,8 @@
 // Package checksum — lockless (optimistic) checker.
 //
 // LocklessChecker verifies live source/target tables with optimistic reads
-// and retries. Unlike SingleChecker, it does not acquire a table lock or hold a
-// long-lived REPEATABLE READ snapshot. All reads are plain
+// and retries. It does not acquire a table lock or hold a long-lived
+// REPEATABLE READ snapshot. All reads are plain
 // READ COMMITTED, issued directly through the source and target connections —
 // one or more of each, since a move reads N sources and M targets and
 // aggregates each chunk across them.
@@ -190,8 +190,7 @@ const (
 // them; production never overrides them. Keeping them here makes the pacing
 // identical across every caller (migrate, sync).
 var (
-	// LocklessMinPassInterval is RunContinuous's pacing for every checker:
-	// the minimum time between passes, so a small table whose
+	// LocklessMinPassInterval is RunContinuous's pacing: the minimum time between passes, so a small table whose
 	// pass finishes in seconds doesn't re-scan back-to-back during a possibly
 	// days-long sentinel wait. It is not configurable: every caller runs
 	// continuous verification at the same pace.
@@ -213,16 +212,13 @@ var (
 	DefaultLocklessRetryFlushWait = 2 * change.DefaultFlushInterval
 )
 
-var (
-	_ Checker        = (*LocklessChecker)(nil)
-	_ StatusReporter = (*LocklessChecker)(nil)
-)
+var _ Checker = (*LocklessChecker)(nil)
 
 // LocklessChecker is the optimistic checker. It satisfies the whole Checker
 // contract natively: Run verifies the table once and returns, RunContinuous
 // verifies it forever in the background, and both drive the same pass loop.
-// Construct it through NewChecker with CheckerConfig.Lockless set, naming a
-// TargetDB when the copy being verified is on another server.
+// Construct it through NewChecker, naming a TargetDB when the copy being
+// verified is on another server.
 //
 // Run and RunContinuous must not overlap; everything else — Stats,
 // FirstCleanPass, ResumeWatermark, the status accessors — is safe to call
@@ -251,8 +247,8 @@ type LocklessChecker struct {
 	// get ErrPermanentDivergence from Run too.
 	recopier Recopier
 
-	// ownsFeedFlush makes a run start and stop the feeds' periodic flush, the
-	// way the snapshot checkers do. Set by NewChecker. It is off by default
+	// ownsFeedFlush makes a run start and stop the feeds' periodic flush.
+	// Set by NewChecker. It is off by default
 	// because a caller that constructs the checker itself generally runs its
 	// own flush loop for the whole process (datasync does), and stopping that
 	// on the way out of a run would be stopping someone else's goroutine.
@@ -641,9 +637,8 @@ func (c *LocklessChecker) SetThrottler(t throttler.Throttler) {
 // ErrVerificationUnresolved).
 //
 // A failed attempt is retried up to MaxRetries times when a fresh attempt could
-// plausibly survive the failure. This mirrors SingleChecker.Run, and for the
-// same reason: a checksum is the last thing standing between a migration and a
-// cut-over, and a pool of connections killed mid-pass (or any other transient
+// plausibly survive the failure. A checksum is the last thing standing between
+// a migration and a cut-over, and a pool of connections killed mid-pass (or any other transient
 // infrastructure failure) should not fail the migration outright. The verdicts
 // that are *about the data* (IsReproducible) are not retried, because repeating
 // the read would reach the same conclusion, and neither is
@@ -1059,8 +1054,7 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 		// already applied to the target, re-inserting an orphan that no
 		// future binlog event will remove). The repaired chunk's range is
 		// re-read by the next pass's fresh walk, so the signal fires only
-		// once a full pass needs no repairs at all. This mirrors the
-		// differencesFound == 0 follow-up-pass rule in SingleChecker.
+		// once a full pass needs no repairs at all.
 		recopies := c.recopiesThisPass.Load()
 		deferredHot := c.hotChunksDeferredThisPass.Load()
 		summary := c.recordCompletedPass(passNum, passStart, recopies == 0 && deferredHot == 0)
@@ -1114,8 +1108,8 @@ func (c *LocklessChecker) runPasses(ctx context.Context, untilClean bool, minPas
 				// pass found differences again: the repairs cannot close the
 				// divergence (a lossy ALTER, such as a UNIQUE index added to
 				// non-unique data). Wrap ErrDifferencesExhausted too, so a
-				// caller deciding whether to retry sees the same signal it
-				// gets from SingleChecker.
+				// caller deciding whether to retry sees that it should not
+				// (IsReproducible).
 				return fmt.Errorf("%w: %w: %d passes, each repaired at least one range, last had %d repaired and %d unresolved range(s). %s",
 					ErrVerificationUnresolved, ErrDifferencesExhausted, passNum, recopies, deferredHot, differencesExhaustedGuidance)
 			}
@@ -1824,8 +1818,7 @@ func (c *LocklessChecker) reportPermanent(res *workResult) {
 
 // logRowDifferences logs one line per diverged row in the chunk, so an operator
 // sees *which* rows are wrong and not merely that a range is, and records how
-// they differ in confirmedRows. The snapshot checker logs the same lines before
-// it repairs or fails (see SingleChecker.inspectDifferences).
+// they differ in confirmedRows.
 //
 // reference is the source signature the divergence was confirmed on, read
 // before the last drain of the feeds, or nil when the caller has none; see
@@ -2030,8 +2023,8 @@ func (c *LocklessChecker) feedbackResolved(res *workResult) {
 // Continuous verification reports nothing: it never finishes, so there is no
 // run to resume, and a restart requires full initial verification.
 //
-// Unlike the snapshot checker there is no "any difference found ⇒ no evidence"
-// gate here, and there does not need to be. Optimistic reads mismatch routinely
+// There is no "any difference found ⇒ no evidence" gate here, and there does
+// not need to be. Optimistic reads mismatch routinely
 // on a table taking writes, and almost all of those resolve on retry; gating on
 // the mismatch counter would discard the watermark on essentially every real
 // migration. What makes the prefix trustworthy instead is that a chunk is
@@ -2330,10 +2323,8 @@ func (c *LocklessChecker) Stats() LocklessCheckerStats {
 // their initial (fresh-walk) read — i.e. Stats().MismatchesDetected. It exists
 // so a LocklessChecker can be consumed through the same minimal "has this
 // checker observed any divergence?" view the migration runner uses to gate
-// checkpoint-watermark persistence (DumpCheckpoint / invalidateChecksumWatermark),
-// matching the Checker.DifferencesFound semantics of the SingleChecker. A
-// transient mismatch that later reconciles on retry still
-// counts here, so the gate stays conservative: any hint of divergence blanks the
+// checkpoint-watermark persistence (DumpCheckpoint / invalidateChecksumWatermark).
+// A transient mismatch that later reconciles on retry still counts here, so the gate stays conservative: any hint of divergence blanks the
 // persisted watermark and forces re-verification on resume.
 func (c *LocklessChecker) DifferencesFound() uint64 {
 	return c.mismatchesDetected.Load()

@@ -574,10 +574,9 @@ func (r *Runner) runContinuous(ctx context.Context) error {
 // checksum.ErrPermanentDivergence. A resumed run continues whichever of the two
 // the previous run had in progress, from its checkpointed watermark; one that
 // resumes continuous verification skips Run and fires FirstCleanPass at once
-// (see checksum_checkpoint.go). Sync always picks the lockless algorithm: it reads at
-// READ COMMITTED with no table lock and no TrxPool, which is the only one that
-// can run against a live system indefinitely. See pkg/checksum/lockless.go for
-// the convergence model.
+// (see checksum_checkpoint.go). The checker reads at READ COMMITTED with no
+// table lock, so it can run against a live system indefinitely. See
+// pkg/checksum/lockless.go for the convergence model.
 func (r *Runner) runChecksum(ctx context.Context) error {
 	chunker, err := r.buildLocklessChunker()
 	if err != nil {
@@ -646,9 +645,9 @@ func (r *Runner) runChecksum(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("construct lockless checker: %w", err)
 	}
-	// Lockless decides the concrete type, so this cannot fail. Sync reads the
-	// lockless-only accessors (Stats, FirstCleanPass), which are not part of
-	// the Checker interface.
+	// NewChecker only builds a LocklessChecker, so this cannot fail. Sync reads
+	// its accessors (Stats, FirstCleanPass), which are not part of the Checker
+	// interface.
 	checker := built.(*checksum.LocklessChecker)
 
 	// Publish the checker so accessors (FirstCleanPass,
@@ -786,7 +785,6 @@ func (r *Runner) ChecksumReady() <-chan struct{} {
 // run so its policy can be pinned without a live source and target.
 func (r *Runner) checksumConfig() *checksum.CheckerConfig {
 	return &checksum.CheckerConfig{
-		Lockless: true,
 		// TargetDB is what makes this the cross-server case: the factory builds
 		// a repair path that reads the source and writes the target, rather than
 		// the single-server one that does both on one connection.
