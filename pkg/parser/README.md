@@ -137,6 +137,26 @@ n, err := parameterize.SQL(parser.New(), "SELECT pad FROM sbtest1 WHERE id IN (1
 // n.Binds:    [{Kind: BindList, List: [{BindInt 1} {BindInt 2}]}]
 ```
 
+## Diffing privileges
+
+The [`privs`](privs/) package compares two sets of `GRANT` statements for
+one account (what it should have, and what `SHOW GRANTS` reports) and
+returns the `GRANT` and `REVOKE` statements that turn the second into the
+first. It allows for the ways MySQL rewrites grants when it reads them
+back: the `USAGE` pseudo-privilege, the order of privileges and columns,
+the case of column, routine and dynamic privilege names, and the column
+privileges that a table-level `REVOKE` also removes. It returns an error
+for `ALL PRIVILEGES`, because what `ALL` covers depends on the grant level
+and the MySQL version; list the privileges instead.
+
+```go
+changes, err := privs.Diff(
+	[]string{"GRANT SELECT, INSERT ON `shop`.* TO `app`"},
+	[]string{"GRANT USAGE ON *.* TO `app`@`%`", "GRANT SELECT ON `shop`.* TO `app`@`%`"},
+)
+// changes[0].Stmt: GRANT Insert ON `shop`.* TO `app`@`%`
+```
+
 ## Regenerating the parser
 
 `parser.go` and `hintparser.go` are generated from `parser.y` and
