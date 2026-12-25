@@ -140,8 +140,7 @@ type checksumScaler struct {
 
 // newChecksumScaler builds a controller over limiter. start is the count the
 // pass began at, maxThreads the ceiling it may grow to (which the caller must
-// have provisioned transactions for — see the snapshot note on
-// SingleChecker.initConnPool). t may be any throttler; the continuous signal
+// have budgeted connections for). t may be any throttler; the continuous signal
 // is used only if it provides one.
 func newChecksumScaler(t throttler.Throttler, limiter *autoscale.Limiter, backlog func() (residual, flushes int), start, maxThreads int, logger *slog.Logger, sink metrics.Sink) *checksumScaler {
 	start = max(start, 1)
@@ -171,7 +170,7 @@ func newChecksumScaler(t throttler.Throttler, limiter *autoscale.Limiter, backlo
 }
 
 // run drives the control loop until ctx is cancelled. Callers start it per
-// pass, so a yield/resume cycle gets a fresh controller at start.
+// pass, so each pass gets a fresh controller.
 func (s *checksumScaler) run(ctx context.Context) {
 	autoscale.RunTicker(ctx, csTick, s.tick)
 }

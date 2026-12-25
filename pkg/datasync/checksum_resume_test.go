@@ -380,7 +380,6 @@ func TestDumpCheckpointRecordsTheChecksumState(t *testing.T) {
 	// its pass in progress, which is what a resume opens the chunker at.
 	chunker := table.NewMockChunker("t1", 10)
 	config := checksum.NewCheckerDefaultConfig()
-	config.Lockless = true
 	config.TargetDB = db
 	config.Applier = applier.NewSingleTargetForTest(t, db)
 	config.Watermark = "3"

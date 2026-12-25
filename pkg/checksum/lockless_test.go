@@ -1600,7 +1600,7 @@ func TestRunUntilCleanRepeatedRepairsAreDifferencesExhausted(t *testing.T) {
 			require.ErrorIs(t, err, ErrVerificationUnresolved)
 			if tc.exhausted {
 				require.ErrorIs(t, err, ErrDifferencesExhausted)
-				require.ErrorContains(t, err, differencesExhaustedGuidance, "the operator gets the same guidance as from SingleChecker")
+				require.ErrorContains(t, err, differencesExhaustedGuidance, "the operator is told what to check")
 			} else {
 				require.NotErrorIs(t, err, ErrDifferencesExhausted)
 			}
@@ -1941,8 +1941,7 @@ func (c *failingWalk) IsRead() bool {
 
 func (c *failingWalk) failing() bool { return int(c.failures.Load()) < c.failPasses }
 
-// A transient failure costs an attempt, not the migration. This is the same
-// bargain SingleChecker.Run makes, and for the same reason: a checksum is the
+// A transient failure costs an attempt, not the migration: a checksum is the
 // last thing standing between a migration and a cut-over, so a pool of
 // connections killed mid-pass must not fail the whole thing.
 func TestFiniteLocklessRetriesTransientFailures(t *testing.T) {
@@ -1951,7 +1950,6 @@ func TestFiniteLocklessRetriesTransientFailures(t *testing.T) {
 	newChecker := func(t *testing.T, chunker table.Chunker) Checker {
 		t.Helper()
 		cfg := NewCheckerDefaultConfig()
-		cfg.Lockless = true
 		cfg.noRepair = true
 		cfg.RetryDelay = time.Millisecond
 		checker, err := NewChecker([]*sql.DB{{}}, chunker, []change.Source{&change.MockSource{}}, cfg)
@@ -1999,7 +1997,6 @@ func (c *partialProgressChunker) Progress() (uint64, uint64, uint64) {
 func TestFiniteLocklessReportsFullProgressAfterCleanPass(t *testing.T) {
 	chunker := &partialProgressChunker{MockChunker: newTestChunker(0), verified: 3, total: 10}
 	cfg := NewCheckerDefaultConfig()
-	cfg.Lockless = true
 	cfg.noRepair = true
 	cfg.RetryDelay = time.Millisecond
 	checker, err := NewChecker([]*sql.DB{{}}, chunker, []change.Source{&change.MockSource{}}, cfg)

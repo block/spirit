@@ -143,7 +143,6 @@ func TestLocklessRunReportsConfirmedRows(t *testing.T) {
 	require.NoError(t, chunker.Open())
 
 	checkerConfig := newTestCheckerConfig(t, tt.DB)
-	checkerConfig.Lockless = true
 	checker, err := NewChecker([]*sql.DB{tt.DB}, chunker, []change.Source{feed}, checkerConfig)
 	require.NoError(t, err)
 	lockless, ok := checker.(*LocklessChecker)

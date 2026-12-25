@@ -51,7 +51,7 @@ Lock names are deterministic hashes of `schema.table`, truncated with a SHA1 suf
 
 ## Table Lock
 
-`TableLock` wraps MySQL's `LOCK TABLES ... WRITE` statement. It integrates with the force-kill mechanism to automatically kill blocking transactions if the lock cannot be acquired within the timeout. This is used during legacy snapshot checksum setup and cutover. The default lockless checksum takes no table lock.
+`TableLock` wraps MySQL's `LOCK TABLES ... WRITE` statement. It integrates with the force-kill mechanism to automatically kill blocking transactions if the lock cannot be acquired within the timeout. This is used during cutover. The checksum takes no table lock.
 
 Table locks are session-scoped, so the helper reserves a dedicated `sql.Conn` until `Close`. A transaction cannot provide that ownership: cancellation can automatically roll it back and return its connection to the pool while table locks remain held. Callers must defer `Close` after successful acquisition. It ignores the caller's cancellation and starts its own 30-second cleanup timeout when invoked. A successful unlock returns the connection to the pool; a failed unlock or failed acquisition discards the connection. This does not depend on driver session-reset support.
 
@@ -59,12 +59,7 @@ Discarding prevents reuse of the session, but does not guarantee that server-sid
 
 `ExecUnderLockWithWarnings` is the DML path for a final change-feed flush. It checks `SHOW WARNINGS` on the locking connection after each statement, with the same policy as ordinary flush writes. Unsafe warnings stop the flush and prevent cutover. The DML is already committed when its warnings are read; the method does not start a transaction, which would release `LOCK TABLES`. DDL continues to use `ExecUnderLock` so a warning cannot obscure a completed rename.
 
-## Transaction Pool
-
-`TrxPool` pre-creates a pool of `REPEATABLE READ` transactions with `START TRANSACTION WITH CONSISTENT SNAPSHOT`. This ensures all worker threads see the same point-in-time data, which is essential for parallel checksum verification.
-
 ## See Also
 
 - [pkg/dbconn/sqlescape](sqlescape/README.md) - Client-side SQL escaping
-- [pkg/checksum](../checksum/README.md) - Uses `TrxPool` for consistent parallel checksumming
 - [pkg/migration](../migration/README.md) - Uses force-kill and metadata locks during schema changes
