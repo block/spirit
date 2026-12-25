@@ -6,16 +6,12 @@ import (
 	"github.com/block/spirit/pkg/status"
 )
 
-// StatusReporter optionally exposes algorithm-specific verification state.
-// Callers depend on this capability rather than concrete checker types.
-type StatusReporter interface{ ChecksumStatus() ChecksumStatus }
-
 // ChecksumStatus separates optimistic traversal from completed verification.
 // Optimistic is a point-in-time copy, not mutable checker state.
 type ChecksumStatus struct {
 	Progress status.ChecksumProgress
-	// ETA is the remaining time of the current pass. It is ETANone for a
-	// checker that does not estimate one.
+	// ETA is the remaining time of the current pass. It is ETANone only for a
+	// test double that does not estimate one.
 	ETA        status.ETA
 	Optimistic *LocklessCheckerStats
 }
@@ -44,29 +40,19 @@ func (s ChecksumStatus) String() string {
 	return fmt.Sprintf("checksum: %s scan≈%.1f%%%s passed=%d retrying=%d in-flight=%d deferred=%d settled=%d", phase, float64(stats.ProgressBasisPoints)/100, eta, stats.ChunksPassedThisPass, stats.RetryQueueDepth, stats.InFlight, stats.HotChunksDeferredThisPass, stats.HotChunksSettledThisPass)
 }
 
-// StatusSummary formats rich status when supported, otherwise basic progress.
+// StatusSummary formats the checker's status line.
 func StatusSummary(c Checker) string {
-	_, _, summary := Report(c)
-	return summary
+	return c.ChecksumStatus().String()
 }
 
 // Report reads the checker once and returns its progress, its ETA and the
-// summary line, so the three describe the same instant. A checker that is not
-// a StatusReporter reports no ETA (ETANone).
+// summary line, so the three describe the same instant.
 func Report(c Checker) (status.ChecksumProgress, status.ETA, string) {
-	if reporter, ok := c.(StatusReporter); ok {
-		s := reporter.ChecksumStatus()
-		return s.Progress, s.ETA, s.String()
-	}
-	progress := c.GetProgress()
-	return progress, status.ETA{}, "Checksum Progress=" + progress.String()
+	s := c.ChecksumStatus()
+	return s.Progress, s.ETA, s.String()
 }
 
 // StatusRow formats the checksum's row in a runner status block.
 func StatusRow(c Checker) string {
-	if reporter, ok := c.(StatusReporter); ok {
-		return reporter.ChecksumStatus().String()
-	}
-	progress := c.GetProgress()
-	return fmt.Sprintf("%6.2f%%  %d/%d%s", progress.Fraction()*100, progress.RowsChecked, progress.RowsTotal, StatusSuffix(c))
+	return c.ChecksumStatus().String()
 }

@@ -52,9 +52,8 @@ func TestJSONChecksumDecimalTypeDegradation(t *testing.T) {
 
 	checker, err := NewChecker([]*sql.DB{db}, chunker, []change.Source{feed}, newTestCheckerConfig(t, db))
 	require.NoError(t, err)
-	singleChecker, ok := checker.(*SingleChecker)
-	require.True(t, ok, "checker is not of type *SingleChecker")
-	require.NoError(t, singleChecker.runChecksum(t.Context()))
+	require.NoError(t, checker.Run(t.Context()))
+	require.Zero(t, checker.DifferencesFound(), "verified on the first pass, without a repair")
 }
 
 // TestJSONChecksumFullMantissaTextImage pins the asymmetric-cast contract on
@@ -117,10 +116,8 @@ func TestJSONChecksumFullMantissaTextImage(t *testing.T) {
 	config.noRepair = true
 	checker, err := NewChecker([]*sql.DB{db}, chunker, []change.Source{feed}, config)
 	require.NoError(t, err)
-	singleChecker, ok := checker.(*SingleChecker)
-	require.True(t, ok, "checker is not of type *SingleChecker")
-	require.NoError(t, singleChecker.runChecksum(t.Context()))
-	require.Equal(t, uint64(0), singleChecker.differencesFound.Load())
+	require.NoError(t, checker.Run(t.Context()))
+	require.Zero(t, checker.DifferencesFound())
 }
 
 // TestDistributedJSONChecksumTextImage is the cross-server (move) twin of
@@ -191,7 +188,6 @@ func TestDistributedJSONChecksumTextImage(t *testing.T) {
 	// noRepair: a single pass must find zero differences, i.e. this passes on
 	// the first attempt with no repair.
 	config := NewCheckerDefaultConfig()
-	config.Lockless = true
 	config.Applier = app
 	config.noRepair = true
 
@@ -213,7 +209,7 @@ func TestDistributedJSONChecksumTextImage(t *testing.T) {
 // reading each document as text and writing it back through the applier for the
 // target to re-parse — one text round-trip, exactly the predicted image — so the
 // next attempt converges. A byte-faithful repair, or one that round-tripped
-// twice, would NOT converge (Run would exhaust MaxRetries=2 re-flagging the same
+// twice, would NOT converge (Run would exhaust MaxPasses=2 re-flagging the same
 // rows): that this test passes is the convergence proof.
 func TestJSONChecksumMisparsedDoubleRepairConverges(t *testing.T) {
 	testutils.RunSQL(t, "DROP TABLE IF EXISTS chkjsonasym2, _chkjsonasym2_new, _chkjsonasym2_chkpnt")
@@ -254,17 +250,14 @@ func TestJSONChecksumMisparsedDoubleRepairConverges(t *testing.T) {
 	detectConfig.noRepair = true
 	detectChecker, err := NewChecker([]*sql.DB{db}, chunker, []change.Source{feed}, detectConfig)
 	require.NoError(t, err)
-	singleChecker, ok := detectChecker.(*SingleChecker)
-	require.True(t, ok, "checker is not of type *SingleChecker")
-	err = singleChecker.runChecksum(t.Context())
+	err = detectChecker.Run(t.Context())
 	require.ErrorIs(t, err, ErrPermanentDivergence)
 
-	// Phase 2: Run repairs: attempt 1 repairs and attempt 2 must
-	// come back clean — MaxRetries=2 leaves no room for a repair that fails
-	// to converge.
+	// Phase 2: Run repairs: pass 1 repairs and pass 2 must come back
+	// clean — MaxPasses=2 leaves no room for a repair that fails to converge.
 	require.NoError(t, chunker.Reset())
 	config := newTestCheckerConfig(t, db)
-	config.MaxRetries = 2
+	config.MaxPasses = 2
 	fixChecker, err := NewChecker([]*sql.DB{db}, chunker, []change.Source{feed}, config)
 	require.NoError(t, err)
 	require.NoError(t, fixChecker.Run(t.Context()))
@@ -317,9 +310,7 @@ func TestJSONChecksumDecimalGenuineMismatchStillCaught(t *testing.T) {
 
 	checker, err := NewChecker([]*sql.DB{db}, chunker, []change.Source{feed}, newDetectOnlyCheckerConfig(t, db))
 	require.NoError(t, err)
-	singleChecker, ok := checker.(*SingleChecker)
-	require.True(t, ok, "checker is not of type *SingleChecker")
-	err = singleChecker.runChecksum(t.Context())
+	err = checker.Run(t.Context())
 	require.ErrorIs(t, err, ErrPermanentDivergence)
 }
 
@@ -359,7 +350,6 @@ func TestJSONChecksumTextToJSONConversion(t *testing.T) {
 
 	checker, err := NewChecker([]*sql.DB{db}, chunker, []change.Source{feed}, newTestCheckerConfig(t, db))
 	require.NoError(t, err)
-	singleChecker, ok := checker.(*SingleChecker)
-	require.True(t, ok, "checker is not of type *SingleChecker")
-	require.NoError(t, singleChecker.runChecksum(t.Context()))
+	require.NoError(t, checker.Run(t.Context()))
+	require.Zero(t, checker.DifferencesFound(), "verified on the first pass, without a repair")
 }

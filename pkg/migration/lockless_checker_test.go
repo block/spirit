@@ -12,8 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Lockless is the default checker; --legacy-checksum is the only way to get
-// the snapshot checker.
+// A migration verifies with the lockless checker, also across a column rename.
 func TestLocklessMigration(t *testing.T) {
 	t.Parallel()
 	for _, alter := range []string{"ENGINE=InnoDB", "CHANGE COLUMN value renamed BIGINT NOT NULL"} {
@@ -23,10 +22,10 @@ func TestLocklessMigration(t *testing.T) {
 			r := NewTestRunner(t, "lockless_migration", alter)
 			defer func() { require.NoError(t, r.Close()) }()
 			require.NoError(t, r.Run(t.Context()))
-			checker, ok := r.checker.(checksum.StatusReporter)
-			require.True(t, ok, "the default must select the optimistic checker")
-			require.False(t, checker.ChecksumStatus().Optimistic.FirstCleanPassAt.IsZero())
-			require.Equal(t, uint64(1), checker.ChecksumStatus().Optimistic.PassesCompleted)
+			stats := r.checker.ChecksumStatus().Optimistic
+			require.NotNil(t, stats)
+			require.False(t, stats.FirstCleanPassAt.IsZero())
+			require.Equal(t, uint64(1), stats.PassesCompleted)
 			require.False(t, r.checker.StartTime().IsZero())
 			require.Positive(t, r.checker.ExecTime())
 			var count int
@@ -36,24 +35,7 @@ func TestLocklessMigration(t *testing.T) {
 	}
 }
 
-func TestLegacyChecksumMigration(t *testing.T) {
-	tt := testutils.NewTestTable(t, "legacy_migration", "CREATE TABLE legacy_migration (id INT AUTO_INCREMENT PRIMARY KEY, value INT NOT NULL)")
-	tt.SeedRows(t, "INSERT INTO legacy_migration (value) SELECT 42", 1000)
-	r := NewTestRunner(t, "legacy_migration", "ENGINE=InnoDB", func(m *Migration) {
-		m.LegacyChecksum = true
-	})
-	defer func() { require.NoError(t, r.Close()) }()
-	require.NoError(t, r.Run(t.Context()))
-	_, ok := r.checker.(checksum.StatusReporter)
-	require.False(t, ok, "--legacy-checksum must select the snapshot checker")
-	require.False(t, r.checker.StartTime().IsZero())
-	var count int
-	require.NoError(t, tt.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM legacy_migration").Scan(&count))
-	require.GreaterOrEqual(t, count, 1000)
-}
-
-// A multi-table (atomic) migration verifies through one multiChunker. The
-// lockless checker has to walk it the same way the snapshot checker does.
+// A multi-table (atomic) migration verifies through one multiChunker.
 func TestLocklessMultiTableMigration(t *testing.T) {
 	testutils.NewTestTable(t, "lockless_mt1", `CREATE TABLE lockless_mt1 (
 		id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, val INT NOT NULL)`)
@@ -71,18 +53,17 @@ func TestLocklessMultiTableMigration(t *testing.T) {
 	defer func() { require.NoError(t, r.Close()) }()
 	require.NoError(t, r.Run(t.Context()))
 
-	checker, ok := r.checker.(checksum.StatusReporter)
-	require.True(t, ok)
-	require.False(t, checker.ChecksumStatus().Optimistic.FirstCleanPassAt.IsZero())
+	stats := r.checker.ChecksumStatus().Optimistic
+	require.NotNil(t, stats)
+	require.False(t, stats.FirstCleanPassAt.IsZero())
 	var count int
 	require.NoError(t, tt2.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM lockless_mt2 WHERE extra = 0").Scan(&count))
 	require.Equal(t, 256, count)
 }
 
-// Optimistic verification publishes the same kind of resume evidence the
-// snapshot checker does: a low watermark whose prefix has been read-verified.
-// It used to publish none, so every resumed migration re-verified the whole
-// table from the beginning.
+// The checker publishes resume evidence: a low watermark whose prefix has
+// been read-verified. It used to publish none, so every resumed migration
+// re-verified the whole table from the beginning.
 func TestLocklessCheckpointPersistsChecksumWatermark(t *testing.T) {
 	r := setupRunnerForChecksumTest(t, "lockless_checkpoint")
 	advanceRunnerToChecksumWatermarks(t, r)
@@ -90,9 +71,8 @@ func TestLocklessCheckpointPersistsChecksumWatermark(t *testing.T) {
 	r.status.Set(status.Checksum)
 	require.NoError(t, r.DumpCheckpoint(t.Context()))
 	_, watermark := latestCheckpointWatermarks(t, r)
-	require.NotEmpty(t, watermark, "control: traditional checksum persists a clean watermark")
+	require.NotEmpty(t, watermark, "control: a mock checker persists a clean watermark")
 	cfg := checksum.NewCheckerDefaultConfig()
-	cfg.Lockless = true
 	cfg.Applier = &applier.MockApplier{}
 	var err error
 	r.checker, err = checksum.NewChecker([]*sql.DB{r.db}, r.checksumChunker, []change.Source{r.replClient}, cfg)
@@ -100,33 +80,7 @@ func TestLocklessCheckpointPersistsChecksumWatermark(t *testing.T) {
 	require.NoError(t, r.DumpCheckpoint(t.Context()))
 	copyWatermark, watermark := latestCheckpointWatermarks(t, r)
 	require.NotEmpty(t, copyWatermark)
-	require.NotEmpty(t, watermark, "a verified prefix is resumable evidence under either algorithm")
-}
-
-// A checkpoint written under --legacy-checksum (the previous default) resumes
-// under the default lockless checksum at its saved watermark: the upgrade path.
-func TestLocklessResumesLegacyChecksumWatermark(t *testing.T) {
-	t.Parallel()
-	r := setupRunnerForChecksumTest(t, "legacy_to_lockless")
-	r.migration.LegacyChecksum = true
-	advanceRunnerToChecksumWatermarks(t, r)
-	_, isLockless := r.checker.(checksum.StatusReporter)
-	require.False(t, isLockless, "the checkpoint must be written by the snapshot checker")
-	r.status.Set(status.Checksum)
-	require.NoError(t, r.DumpCheckpoint(t.Context()))
-	_, checksumWM := latestCheckpointWatermarks(t, r)
-	require.NotEmpty(t, checksumWM)
-	statement := r.migration.Statement
-	require.NoError(t, r.Close())
-
-	resumed := NewTestRunnerFromStatement(t, statement)
-	defer func() { require.NoError(t, resumed.Close()) }()
-	require.NoError(t, resumed.Run(t.Context()))
-	require.True(t, resumed.usedResumeFromCheckpoint.Load())
-	checker, ok := resumed.checker.(checksum.StatusReporter)
-	require.True(t, ok)
-	require.False(t, checker.ChecksumStatus().Optimistic.FirstCleanPassAt.IsZero())
-	require.Positive(t, resumed.checker.GetProgress().RowsChecked)
+	require.NotEmpty(t, watermark, "a verified prefix is resumable evidence")
 }
 
 // A saved checksum watermark is honoured by the lockless checker, not
@@ -148,9 +102,9 @@ func TestLocklessResumeHonoursChecksumWatermark(t *testing.T) {
 	defer func() { require.NoError(t, resumed.Close()) }()
 	require.NoError(t, resumed.Run(t.Context()))
 	require.True(t, resumed.usedResumeFromCheckpoint.Load())
-	checker, ok := resumed.checker.(checksum.StatusReporter)
-	require.True(t, ok)
-	require.False(t, checker.ChecksumStatus().Optimistic.FirstCleanPassAt.IsZero())
+	stats := resumed.checker.ChecksumStatus().Optimistic
+	require.NotNil(t, stats)
+	require.False(t, stats.FirstCleanPassAt.IsZero())
 	// Progress is reported from resolved chunks, so it is non-zero rather than
 	// the "0 until the first clean pass, then everything" it used to be.
 	require.Positive(t, resumed.checker.GetProgress().RowsChecked)

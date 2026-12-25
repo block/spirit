@@ -224,6 +224,10 @@ func (*activeContinuousChecker) GetProgress() status.ChecksumProgress {
 	return status.ChecksumProgress{RowsChecked: 25, RowsTotal: 100}
 }
 
+func (c *activeContinuousChecker) ChecksumStatus() checksum.ChecksumStatus {
+	return checksum.ChecksumStatus{Progress: c.GetProgress()}
+}
+
 type explainedLoadThrottler struct{ gradualTestThrottler }
 
 func (*explainedLoadThrottler) ThrottleReason() string { return "server load" }

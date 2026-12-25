@@ -90,7 +90,6 @@ func newShardedFixture(t *testing.T, sourceSQL, targetSQL []string) *shardedFixt
 func (f *shardedFixture) checker(t *testing.T, fix bool) Checker {
 	t.Helper()
 	config := NewCheckerDefaultConfig()
-	config.Lockless = true
 	config.Applier = f.applier
 	config.noRepair = !fix
 	config.RetryDelay = 10 * time.Millisecond

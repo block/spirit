@@ -25,6 +25,10 @@ func (progressChecker) GetProgress() status.ChecksumProgress {
 
 func (progressChecker) ContinuousActive() bool { return false }
 
+func (c progressChecker) ChecksumStatus() checksum.ChecksumStatus {
+	return checksum.ChecksumStatus{Progress: c.GetProgress()}
+}
+
 func TestMoveProgress(t *testing.T) {
 	t.Parallel()
 	r := &Runner{}
@@ -65,7 +69,7 @@ func TestMoveProgress(t *testing.T) {
 	r.status.Set(status.Checksum)
 	p = r.Progress()
 	require.Equal(t, status.ChecksumProgress{RowsChecked: 25, RowsTotal: 100}, p.Checksum)
-	require.Equal(t, "Checksum Progress="+p.Checksum.String(), p.Summary)
+	require.Equal(t, p.Checksum.String(), p.Summary)
 	require.Empty(t, p.ETA)
 	require.Equal(t, status.CopyProgress{RowsCopied: 50, RowsTotal: 100}, p.Copy) // The copy reading outlives the copy phase.
 	r.usedResumeFromCheckpoint.Store(true)
