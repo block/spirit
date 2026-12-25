@@ -2245,7 +2245,6 @@ func (r *Runner) postCopyPhase(ctx context.Context) error {
 	// Repair policy is not configured: the checker repairs in Run (the
 	// initial checksum) and reports in RunContinuous (the sentinel wait).
 	r.checker, err = checksum.NewChecker(sourceDBs, r.checksumChunker, feeds, &checksum.CheckerConfig{
-		Lockless:    true,
 		Watermark:   checksumWatermark,
 		Concurrency: r.move.Threads,
 		DBConfig:    r.dbConfig,

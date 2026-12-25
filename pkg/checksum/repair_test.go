@@ -19,7 +19,7 @@ import (
 
 // newRepairFixture wires a repair path and a chunk for the tests below, which
 // exercise Recopy directly rather than through a whole pass. It is built by the
-// factory, so these tests cover the repairer the single-server checker actually
+// factory, so these tests cover the repairer a migration's checker actually
 // gets. The chunk is deliberately boundless (it covers the entire table, see
 // Chunk.String) so the tests do not depend on how the chunker happens to size
 // chunks.
@@ -52,8 +52,8 @@ func newRepairFixture(t *testing.T, srcName, dstName string, renames map[string]
 	config.Applier = app
 	checkerIntf, err := NewChecker([]*sql.DB{db}, chunker, []change.Source{feed}, config)
 	require.NoError(t, err)
-	checker, ok := checkerIntf.(*SingleChecker)
-	require.True(t, ok, "checker is not of type *SingleChecker")
+	checker, ok := checkerIntf.(*LocklessChecker)
+	require.True(t, ok, "checker is not of type *LocklessChecker")
 	repairer, ok := checker.recopier.(*chunkRepairer)
 	require.True(t, ok, "repair path is not of type *chunkRepairer")
 

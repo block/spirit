@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/block/spirit/pkg/change"
-	"github.com/block/spirit/pkg/checksum"
 	"github.com/block/spirit/pkg/status"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/stretchr/testify/require"
@@ -42,9 +41,9 @@ func genColDML(ctx context.Context, db *sql.DB, tbl string, i int) error {
 }
 
 // requireNoConfirmedDifferences asserts the checksum repaired no wrong value.
-// The lockless checker's DifferencesFound also counts mismatches that were
-// only replication lag and reconciled on retry, which concurrent DML produces,
-// so for it the confirmed count is the one that means "had to repair".
+// The checker's DifferencesFound also counts mismatches that were only
+// replication lag and reconciled on retry, which concurrent DML produces, so
+// the confirmed count is the one that means "had to repair".
 //
 // A confirmed divergence whose only differing rows are missing on one side is
 // accepted. That is the known race between the change feed's above-watermark
@@ -61,12 +60,11 @@ func genColDML(ctx context.Context, db *sql.DB, tbl string, i int) error {
 // explain, for example from a copier that skips a chunk boundary.
 func requireNoConfirmedDifferences(t *testing.T, m *Runner, msg string) {
 	t.Helper()
-	r, ok := m.checker.(checksum.StatusReporter)
-	if !ok {
+	stats := m.checker.ChecksumStatus().Optimistic
+	if stats == nil { // a test double reports no verification state
 		require.Zero(t, m.checker.DifferencesFound(), msg)
 		return
 	}
-	stats := r.ChecksumStatus().Optimistic
 	rows := stats.ConfirmedRows
 	require.Zero(t, rows.ValueMismatches, "%s: rows held on both sides had different values", msg)
 	require.Zero(t, rows.Unclassified, "%s: a confirmed divergence could not be classified by row", msg)

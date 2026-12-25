@@ -14,17 +14,14 @@ import (
 	"github.com/block/spirit/pkg/utils"
 )
 
-// chunkRepairer rewrites a diverged chunk on the targets from the sources. It
-// is the repair path for SingleChecker, which calls it when a chunk mismatches
-// under its snapshot, and for the lockless checker, which is handed one as its
-// Recopier for its Run (RunContinuous never repairs) —
-// whether one server holds both copies (a migration) or N sources are routed
-// onto M targets (a move). Sharing the implementation is what makes the
-// algorithms repair identically rather than nearly-identically — in particular
-// all go through the caller's ColumnMapping, so a repair is correct for an
-// ALTER that renames or drops columns. (mysqlRecopier, the cross-server
-// implementation used by `spirit sync`, reads NonGeneratedColumns instead:
-// there is no mapping between two copies of the same logical table.)
+// chunkRepairer rewrites a diverged chunk on the targets from the sources. The
+// checker is handed one as its Recopier for its Run (RunContinuous never
+// repairs), whether one server holds both copies (a migration) or N sources are
+// routed onto M targets (a move). Every repair goes through the caller's
+// ColumnMapping, so it is correct for an ALTER that renames or drops columns.
+// (mysqlRecopier, the cross-server implementation used by `spirit sync`, reads
+// NonGeneratedColumns instead: there is no mapping between two copies of the
+// same logical table.)
 //
 // The operation is:
 //

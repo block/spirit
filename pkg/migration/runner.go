@@ -181,12 +181,11 @@ func NewRunner(m *Migration) (*Runner, error) {
 }
 
 // checksumOffPoolConns is the connection headroom the checksum phase needs on
-// top of its REPEATABLE READ transaction pool, for the two things it does that
-// the pool does not cover. Both are serialized, so one connection each:
+// top of its readers, for the two things it does besides reading chunks. Both
+// are serialized, so one connection each:
 //
 //   - Chunk repair. When a chunk mismatches, the recopier runs its DELETE and
-//     then its re-read of the source on r.db rather than on the pooled read-view
-//     transaction, and repairs are serialized under the checker's recopyLock —
+//     then its re-read of the source on r.db, and repairs are serialized —
 //     so it is one connection at a time. (The rewrite itself goes through the
 //     applier, whose write connections are already budgeted below as maxWrite;
 //     the copy phase has finished by then, so that headroom is free.)
@@ -195,11 +194,8 @@ func NewRunner(m *Migration) (*Runner, error) {
 //     concurrently but the chunker's own mutex serializes them, so only one
 //     such query is ever in flight.
 //
-// This reserve matters more than it looks. The transaction pool is sized to the
-// read ceiling and every one of its transactions pins a connection for the whole
-// phase whether or not a worker has it checked out, so there is no incidental
-// slack left to absorb either query — without the reserve, chunk dispatch would
-// queue behind applier and control-plane connections.
+// The readers are budgeted at the read ceiling, so without this reserve both
+// queries would queue behind the readers, the applier and the control plane.
 const checksumOffPoolConns = 2
 
 // controlPlaneConns is the connection headroom the main pool reserves above
@@ -237,21 +233,15 @@ const controlPlaneFixedConns = 2
 const drainReserveConns = 1
 
 // checksumPhaseReserve is the number of connections that must stay checkout-able
-// while the checksum holds its read transactions open.
-//
-// The legacy checksum (--legacy-checksum, SingleChecker) is the only phase that
-// pins connections rather than borrowing them: every transaction in its pool
-// holds one for the whole phase whether or not a worker has it checked out. So anything that has to keep running
-// alongside it needs its share carved out of the pool up front — the checksum's
-// own off-pool queries (checksumOffPoolConns), the control-plane queries, and
-// the drain. The copier and applier are not in the reserve because they have
+// while the checksum's readers run at their ceiling: the checksum's own
+// off-pool queries (checksumOffPoolConns), the control-plane queries, and the
+// drain. The copier and applier are not in the reserve because they have
 // finished by the time the checksum starts.
 //
-// Lockless verification, the default, pins nothing — it borrows a connection
-// per read and gives it straight back — so the reserve is strictly
-// conservative for it and is deliberately not narrowed: an over-reserved pool
-// costs read concurrency while an under-reserved one costs a stalled
-// migration.
+// The checker borrows a connection per read and gives it straight back, so the
+// reserve is conservative, and it is deliberately not narrowed: an
+// over-reserved pool costs read concurrency while an under-reserved one costs
+// a stalled migration.
 func (r *Runner) checksumPhaseReserve() int {
 	return checksumOffPoolConns + r.controlPlaneConns() + drainReserveConns
 }
@@ -953,36 +943,27 @@ func (r *Runner) setupCopierCheckerAndReplClient(ctx context.Context, resumePosi
 		}
 	}
 
-	// Choosing the checker is the whole of what the flag does. Everything
-	// downstream — the repair policy, the resume watermark, pacing, the pool
-	// reserve, the status block, cutover — is written once against the Checker
-	// contract and does not ask which one it got.
-	if r.migration.LegacyChecksum {
-		r.logger.Info("legacy checksum enabled; verification uses checksum table locks and REPEATABLE READ snapshots")
-	}
-	// Repair policy is not configured: both checkers repair in Run (the initial
-	// checksum) and report in RunContinuous (the sentinel wait).
+	// Repair policy is not configured: the checker repairs in Run (the initial
+	// checksum) and reports in RunContinuous (the sentinel wait).
 	r.checker, err = checksum.NewChecker([]*sql.DB{r.db}, r.checksumChunker, []change.Source{r.replClient}, &checksum.CheckerConfig{
-		Lockless:     !r.migration.LegacyChecksum,
-		Watermark:    checksumWatermark,
-		Concurrency:  r.migration.Threads,
-		DBConfig:     r.dbConfig,
-		Logger:       r.logger,
-		YieldTimeout: r.migration.LegacyChecksumYieldTimeout,
-		MetricsSink:  r.metricsSink,
-		MaxPasses:    r.migration.testChecksumMaxPasses,
+		Watermark:   checksumWatermark,
+		Concurrency: r.migration.Threads,
+		DBConfig:    r.dbConfig,
+		Logger:      r.logger,
+		MetricsSink: r.metricsSink,
+		MaxPasses:   r.migration.testChecksumMaxPasses,
 		// Repairing a mismatched chunk writes through the same applier the copy
 		// and binlog-apply phases use, so a repair inherits the configured write
 		// concurrency instead of standing up a second write path. The copier has
 		// stopped it by the time the checksum runs; the checker starts and stops
 		// it around each repair.
 		Applier: appl,
-		// The checksum reads with its own pool, so it shares the read side's
-		// bounds: it starts at Threads and grows to maxRead, which is already in
-		// the pool sizing above. The copier's readers have finished by the time the
-		// checksum runs, so the checksum reuses that headroom rather than adding to
-		// it. The only checksum-specific term is checksumOffPoolConns, for the
-		// queries that run off-pool.
+		// The checksum shares the read side's bounds: it starts at Threads and
+		// grows to maxRead, which is already in the pool sizing above. The
+		// copier's readers have finished by the time the checksum runs, so the
+		// checksum reuses that headroom rather than adding to it. The only
+		// checksum-specific term is checksumOffPoolConns, for the queries that
+		// run off-pool.
 		Autoscale: checksumAutoscale,
 	})
 
@@ -1156,10 +1137,10 @@ func (r *Runner) flushUnderLoad() bool {
 //
 // Both phases get the same composite, but they do not react to the same parts of
 // it: the copier writes and so honours every signal in it, while the checksum
-// narrows it to the load signals (see checksum's loadOnlyThrottler — a read-only
-// snapshot pass cannot cause replica lag, so pausing it on lag would only hold
-// the snapshot open for longer). Progress().Throttle mirrors that split — see
-// runtime.Snapshot.ThrottleStatus.
+// narrows it to the load signals (see checksum's loadOnlyThrottler — a checksum
+// only reads, so it cannot cause replica lag, and pausing it on lag would only
+// extend the pass that a cutover waits on). Progress().Throttle mirrors that
+// split — see runtime.Snapshot.ThrottleStatus.
 func (r *Runner) setThrottlerOnPhases() {
 	t := r.throttler.Get()
 	r.copier.SetThrottler(t)
