@@ -45,9 +45,7 @@ const maxBinaryWidth = 255
 // utf8mb3, whatever the connection's charset: x'c3a9' (é) is reported as a
 // string, and x'f09f9880' (a 4-byte character) and x'80' as hex. The value is
 // recorded in whichever form MySQL reports, as a [DefaultKindString] or a
-// [DefaultKindHexLiteral], so the two sides compare equal. MySQL before 8.0.33
-// reports those bytes as '?' instead (Bug #104840), so a column with one
-// cannot converge there.
+// [DefaultKindHexLiteral], so the two sides compare equal.
 //
 // The rule reads the column's type through [storedColumnType], so it covers a
 // char or varchar column that binaryCharsetCanonicalizer rewrites to binary or

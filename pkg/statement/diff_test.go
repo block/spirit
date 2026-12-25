@@ -1645,9 +1645,9 @@ func TestDiff(t *testing.T) {
 			expected: "",
 		},
 		{
-			// MySQL 8.0.28 spells utf8mb3 as utf8 on the column and as
-			// utf8mb3 on the table.
-			name:     "ExplicitCharsetDefaultCollation_8028Utf8Spelling",
+			// A column that spells utf8mb3 with its utf8 alias, as user-written
+			// DDL can.
+			name:     "ExplicitCharsetDefaultCollation_Utf8AliasSpelling",
 			source:   "CREATE TABLE t1 (id INT PRIMARY KEY, a varchar(3) CHARACTER SET utf8 COLLATE utf8_general_ci DEFAULT NULL, b varchar(3) DEFAULT NULL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
 			target:   "CREATE TABLE t1 (id INT PRIMARY KEY, a varchar(3) CHARACTER SET utf8mb3, b varchar(3)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
 			expected: "",

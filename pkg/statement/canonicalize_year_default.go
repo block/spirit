@@ -15,7 +15,7 @@ func init() { registerCanonicalizer(yearDefaultCanonicalizer{}) }
 // comes back as `a year DEFAULT '1999'`. Without the rule the declared literal
 // diffs against the live column and emits a MODIFY COLUMN that MySQL stores as
 // '1999' again, so the next diff emits it again. Verified against MySQL
-// 8.0.28, 8.0.45, 8.4 and 9.7, which agree on every reading:
+// 8.0.45, 8.4 and 9.7, which agree on every reading:
 //
 //	year DEFAULT 1 / '1' / '01'     -> '2001'
 //	year DEFAULT 69                 -> '2069'

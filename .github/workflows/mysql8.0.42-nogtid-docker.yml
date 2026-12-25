@@ -1,4 +1,4 @@
-name: MySQL 8.0.28 (Aurora version, no GTID) /w docker-compose
+name: MySQL 8.0.42 (Aurora 3.10 LTS version, no GTID) /w docker-compose
 on:
   push:
     branches: [ main ]
@@ -7,10 +7,9 @@ on:
 permissions:
   contents: read
 
-# MySQL 8.0.28 is the oldest version Spirit tests against. It is the base of
-# Aurora MySQL 3.04 (LTS), whose standard support ends on 2026-10-31. After the
-# v0.18.0 release this runner moves to the next supported Aurora LTS (Aurora
-# MySQL 3.10, MySQL 8.0.42), and the minimum tested version rises with it.
+# MySQL 8.0.42 (Aurora MySQL 3.10 LTS) is the oldest version Spirit tests
+# against. mysql8.0.42-docker.yml runs the same version with replication and
+# GTIDs on; this job runs it standalone with GTIDs off.
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -37,7 +36,7 @@ jobs:
       # It also matches real Aurora MySQL, where GTIDs default to off.
       - name: Test
         if: steps.filter.outputs.code == 'true'
-        run: docker compose -f compose.yml -f 8.0.28.yml -f nogtid.yml up mysql test --abort-on-container-exit
+        run: docker compose -f compose.yml -f 8.0.42.yml -f nogtid.yml up mysql test --abort-on-container-exit
         working-directory: compose
 
       - name: Skip — documentation-only change

@@ -10,7 +10,7 @@ import (
 
 // TestEnumSetMemberSpaces checks the members each enum or set column is stored
 // with. Each expectation is the SHOW CREATE TABLE reading of the declared
-// column on MySQL 8.0.28, 8.4 and 9.7, which agree. The rules that write a
+// column on MySQL 8.4 and 9.7, which agree. The rules that write a
 // column's charset and collation must not change the answer, so each case is
 // parsed with the registry in its normal order and reversed.
 func TestEnumSetMemberSpaces(t *testing.T) {
@@ -223,8 +223,8 @@ func TestAlterKeepsEnumSetMembers(t *testing.T) {
 
 // storedMembersCases are ALTERs that redeclare the enum column c, with the
 // members MySQL stores for it. Each is executed by
-// TestStoredEnumSetMembersMatchesMySQL, so want is MySQL's answer (8.0.28, 8.4
-// and 9.7 agree) rather than a restatement of the rules under test.
+// TestStoredEnumSetMembersMatchesMySQL, so want is MySQL's answer (8.4 and 9.7
+// agree) rather than a restatement of the rules under test.
 var storedMembersCases = []struct {
 	name   string
 	create string // %s is the table name

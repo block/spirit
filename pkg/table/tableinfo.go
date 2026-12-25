@@ -1004,8 +1004,9 @@ func (t *TableInfo) GetColumnCharset(col string) (charset string, ok bool) {
 }
 
 // canonicalCollationName spells a collation the way GetColumnCollation reports
-// it. MySQL releases before 8.0.30 name the 3-byte UTF-8 collations utf8_*;
-// later ones name the same collations utf8mb3_*.
+// it. A column definition passed to NewTableInfoFromMeta can name a 3-byte
+// UTF-8 collation utf8_*, the alias MySQL still accepts; information_schema
+// names the same collations utf8mb3_*.
 func canonicalCollationName(collation string) string {
 	collation = strings.ToLower(collation)
 	if rest, ok := strings.CutPrefix(collation, "utf8_"); ok {
@@ -1014,8 +1015,8 @@ func canonicalCollationName(collation string) string {
 	return collation
 }
 
-// canonicalCharsetName is canonicalCollationName for the charset: MySQL
-// releases before 8.0.30 name the 3-byte UTF-8 charset utf8.
+// canonicalCharsetName is canonicalCollationName for the charset: a column
+// definition can name the 3-byte UTF-8 charset utf8.
 func canonicalCharsetName(charset string) string {
 	charset = strings.ToLower(charset)
 	if charset == "utf8" {

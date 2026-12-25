@@ -40,7 +40,6 @@ func TestRequiresCopyOnServerReadsTheServer(t *testing.T) {
 	defer utils.CloseAndLog(db)
 	var version string
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT VERSION()").Scan(&version))
-	testutils.SkipBeforeMySQLVersion(t, "8.0.29", "the instant row versions limit applies from 8.0.29")
 	if utils.CompareMySQLVersions(version, "9.0.0") >= 0 && utils.CompareMySQLVersions(version, "9.1.0") < 0 {
 		t.Skipf("the instant row versions limit of MySQL %s is not judged", version)
 	}

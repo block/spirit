@@ -334,7 +334,7 @@ func TestCheckConstraintAddNewCheckConstraint(t *testing.T) {
 //	ALTER CHECK ... ENFORCED                ALGORITHM=COPY only
 //	ADD CONSTRAINT ... CHECK                ALGORITHM=COPY only
 //
-// (Verified on MySQL 8.0.28, 8.0.45 and 9.7.) The two COPY-only ones are the
+// (Verified on MySQL 8.0.45 and 9.7.) The two COPY-only ones are the
 // ones that have to look at the rows already in the table, and they are the
 // ones that reach Spirit's copy algorithm - where the constraint names have to
 // be rewritten for the _new table.

@@ -1,0 +1,7 @@
+# MySQL 8.0.42 is the base of Aurora MySQL 3.10 (LTS), the oldest version
+# Spirit tests against. The GTID-off full-suite job uses this overlay with
+# nogtid.yml.
+services:
+  mysql:
+    image: mysql:8.0.42
+    ports: [ '8042:3306' ]

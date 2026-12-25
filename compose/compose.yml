@@ -22,7 +22,7 @@ services:
     # are ON, binlog file+offset otherwise. Booting GTID-on makes this the
     # GTID-path configuration; runners that should exercise the file+offset
     # path add the nogtid.yml overlay, which overrides this command. Version
-    # overlays (8.0.28.yml, 8.0.46.yml, 9.7.yml, 26.7.yml) only override
+    # overlays (8.0.42.yml, 8.0.46.yml, 9.7.yml, 26.7.yml) only override
     # image/ports so they inherit this command automatically.
     command: --gtid-mode=on --enforce-gtid-consistency=on
 
