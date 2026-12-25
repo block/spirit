@@ -322,8 +322,17 @@ type LocklessChecker struct {
 	// confirmedRows classifies each confirmed divergence row by row.
 	confirmedRows confirmedRowCounters
 	// divergence is the first divergence this run confirmed without repairing
-	// it. Only a continuous run reads it; see divergenceLatch.
-	divergence      divergenceLatch
+	// it. Only a continuous run reads it. The verdict is reached before work
+	// that a cancellation can interrupt (the row diagnostics, the hand-off
+	// from a worker, a sibling worker's error winning the race to be
+	// reported), so a continuous run reports it ahead of any cancellation: a
+	// sentinel drop that races the report must not turn a known divergence
+	// into a clean stop and a cutover.
+	divergence errorLatch
+	// repairFailure is the first repair this run attempted that failed for a
+	// reason other than cancellation. Only a run that repairs reads it: a
+	// cancellation that lands while a repair fails must not hide that failure.
+	repairFailure   errorLatch
 	retryQueueDepth atomic.Int64
 	hotChunkCount   atomic.Int64
 	inFlight        atomic.Int64
@@ -649,8 +658,12 @@ func (c *LocklessChecker) Run(ctx context.Context) error {
 	for attempt := 1; attempt <= c.cfg.MaxRetries; attempt++ {
 		// A context that is already cancelled makes every remaining attempt
 		// fail identically at the first ctx-aware call. Report the real reason
-		// rather than the exhausted-attempts wrapper.
+		// rather than the exhausted-attempts wrapper, keeping a failed repair
+		// the previous attempt joined to it.
 		if err := ctx.Err(); err != nil {
+			if cancelledWithFailure(lastErr) {
+				return lastErr
+			}
 			return err
 		}
 		if attempt > 1 {
@@ -669,10 +682,23 @@ func (c *LocklessChecker) Run(ctx context.Context) error {
 	// A cancellation that lands inside the final attempt leaves the loop here
 	// rather than at the pre-attempt check above. Report it the way that check
 	// does, so a caller can tell a clean shutdown from a verification failure.
-	if ctx.Err() != nil && checksumCanceled(lastErr) {
-		return ctx.Err()
+	if ctx.Err() != nil {
+		if checksumCanceled(lastErr) {
+			return ctx.Err()
+		}
+		if cancelledWithFailure(lastErr) {
+			return lastErr
+		}
 	}
 	return fmt.Errorf("%w (%d/%d); last error: %w", ErrAttemptsExhausted, c.cfg.MaxRetries, c.cfg.MaxRetries, lastErr)
+}
+
+// cancelledWithFailure reports whether err is a cancellation joined to a
+// failure that is not one, such as a repair that failed while the run was
+// being cancelled (see run). It is reported as it is: not as a benign
+// shutdown, and not as exhausted attempts, because the run was cancelled.
+func cancelledWithFailure(err error) bool {
+	return errors.Is(err, context.Canceled) && !checksumCanceled(err)
 }
 
 // locklessRetryable reports whether a failed attempt is worth repeating inside
@@ -746,6 +772,7 @@ func (c *LocklessChecker) run(ctx context.Context, untilClean bool) error {
 	}
 	c.resetRunCounters()
 	c.divergence.reset()
+	c.repairFailure.reset()
 	c.statsMu.Lock()
 	c.started = time.Now()
 	c.finished = false
@@ -789,6 +816,16 @@ func (c *LocklessChecker) run(ctx context.Context, untilClean bool) error {
 	}
 
 	err := c.runPasses(ctx, untilClean, minPassInterval)
+	if untilClean && ctx.Err() != nil && checksumCanceled(err) {
+		// The worker that hit a failed repair dropped its result when the run
+		// was cancelled. Join the failure to the cancellation: errors.Is still
+		// finds context.Canceled, so a caller that checks for a shutdown sees
+		// one, but checksumCanceled no longer accepts it as a benign one, and
+		// the repair error stays in the chain for the operator.
+		if failure := c.repairFailure.get(); failure != nil {
+			return errors.Join(failure, err)
+		}
+	}
 	if continuous {
 		// A confirmed divergence outranks whatever error won the race to be
 		// returned: a worker drops its result on cancellation.
@@ -910,6 +947,14 @@ func (c *LocklessChecker) passInterval(continuous bool) time.Duration {
 // that failed. The first-clean-pass signal is deliberately not reset: it
 // records something that happened to this table, not to one run, and a caller
 // may already be waiting on the channel.
+// recordRepairFailure latches a failed repair, unless the repair failed only
+// because the run was cancelled.
+func (c *LocklessChecker) recordRepairFailure(err error) {
+	if !checksumCanceled(err) {
+		c.repairFailure.set(err)
+	}
+}
+
 func (c *LocklessChecker) resetRunCounters() {
 	c.passesCompleted.Store(0)
 	c.currentPass.Store(0)
@@ -1638,6 +1683,7 @@ func (c *LocklessChecker) resolveSettledDivergence(ctx context.Context, res *wor
 	c.logRowDifferences(ctx, chunk, nil, "recopying diverged hot chunk")
 	if err := recopier.Recopy(ctx, chunk); err != nil {
 		res.err = fmt.Errorf("recopy hot chunk %s: %w", chunk.String(), err)
+		c.recordRepairFailure(res.err)
 		return
 	}
 	res.passed = true
@@ -1768,6 +1814,7 @@ func (c *LocklessChecker) executeWork(ctx context.Context, item *workItem) *work
 		c.logRowDifferences(ctx, item.chunk, &newSrc, "recopying diverged chunk")
 		if err := recopier.Recopy(ctx, item.chunk); err != nil {
 			res.err = fmt.Errorf("recopy chunk %s: %w", item.chunk.String(), err)
+			c.recordRepairFailure(res.err)
 			return res
 		}
 		// The Recopier already logs the user-facing "chunk recopied" line

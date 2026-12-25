@@ -3,6 +3,7 @@ package checksum
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -156,20 +157,27 @@ func (c *cancellingApplier) Apply(ctx context.Context, chunk *table.Chunk, rows 
 // attempt must report the cancellation itself rather than wrap it in something
 // the caller cannot tell from a genuine failure, such as ErrAttemptsExhausted.
 //
-// Not covered: a repair that fails on its own terms while the run is being
-// cancelled. A worker drops its result once the context is done, so that
-// failure is reported as the cancellation.
+// Cancellation does not excuse a failure the run would have had anyway,
+// though. A repair that failed on its own terms says something a cancellation
+// does not, so it stays in the error, and a caller filtering benign shutdowns
+// must not accept it as one.
+//
+// Each case runs with one attempt, where the cancellation lands in the last
+// one and Run leaves its loop at the end, and with the default budget, where
+// Run leaves at the check before the next attempt.
 func TestChecksumCancelledMidAttempt(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		applier *cancellingApplier
-		assert  func(t *testing.T, err error)
+	repairFailed := errors.New("repair rejected by the target")
+	for i, tc := range []struct {
+		name string
+		// failWith is what the repair returns; nil lets it succeed.
+		failWith error
+		assert   func(t *testing.T, err error)
 	}{
 		{
 			name: "the repair fails on the cancellation",
 			// The shape any ctx-aware call downstream of the repair returns
 			// once the run is cancelled.
-			applier: &cancellingApplier{failWith: fmt.Errorf("apply chunk: %w", context.Canceled)},
+			failWith: fmt.Errorf("apply chunk: %w", context.Canceled),
 			assert: func(t *testing.T, err error) {
 				require.ErrorIs(t, err, context.Canceled)
 				require.True(t, checksumCanceled(err),
@@ -178,11 +186,22 @@ func TestChecksumCancelledMidAttempt(t *testing.T) {
 			},
 		},
 		{
+			name:     "the repair fails on its own terms",
+			failWith: repairFailed,
+			assert: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, repairFailed, "the error that failed the repair stays triagable")
+				require.False(t, checksumCanceled(err),
+					"a caller filtering benign shutdowns must not accept this as one")
+				require.ErrorIs(t, err, context.Canceled,
+					"a caller that checks for a shutdown still sees the cancellation")
+				require.NotErrorIs(t, err, ErrAttemptsExhausted, "the run was cancelled, not out of attempts")
+			},
+		},
+		{
 			// The repair lands, but the cancellation stops the pass that would
 			// have confirmed it, so nothing was verified: the run reports the
 			// cancellation, never success.
-			name:    "the repair succeeds and the run is cancelled before a clean pass",
-			applier: &cancellingApplier{},
+			name: "the repair succeeds and the run is cancelled before a clean pass",
 			assert: func(t *testing.T, err error) {
 				require.ErrorIs(t, err, context.Canceled)
 				require.True(t, checksumCanceled(err))
@@ -190,30 +209,38 @@ func TestChecksumCancelledMidAttempt(t *testing.T) {
 			},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tbl := fmt.Sprintf("cancelmid_%d", len(tc.name))
-			testutils.RunSQL(t, fmt.Sprintf("DROP TABLE IF EXISTS %s, _%s_new", tbl, tbl))
-			testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE %s (a INT NOT NULL, b INT, c INT, PRIMARY KEY (a))", tbl))
-			testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE _%s_new (a INT NOT NULL, b INT, c INT, PRIMARY KEY (a))", tbl))
-			testutils.RunSQL(t, fmt.Sprintf("INSERT INTO %s VALUES (1, 2, 3)", tbl))
-			testutils.RunSQL(t, fmt.Sprintf("INSERT INTO _%s_new VALUES (1, 2, 4)", tbl)) // diverged, so the chunk is repaired
-			f := newSQLFixture(t, tbl, "_"+tbl+"_new")
-
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			config := newTestCheckerConfig(t, f.db)
-			// One attempt, so the cancellation is necessarily in the last one:
-			// the pre-attempt check cannot absorb it and the loop runs to its end.
-			config.MaxRetries = 1
-			tc.applier.Applier = applier.NewSingleTargetForTest(t, f.db)
-			tc.applier.cancel = cancel
-			config.Applier = tc.applier
-			checker, err := NewChecker([]*sql.DB{f.db}, f.chunker, []change.Source{f.feed}, config)
-			require.NoError(t, err)
-
-			tc.assert(t, checker.Run(ctx))
-		})
+		for _, maxRetries := range []int{1, NewCheckerDefaultConfig().MaxRetries} {
+			t.Run(fmt.Sprintf("%s/max_retries_%d", tc.name, maxRetries), func(t *testing.T) {
+				runCancelledMidAttempt(t, fmt.Sprintf("cancelmid_%d_%d", i, maxRetries), maxRetries, tc.failWith, tc.assert)
+			})
+		}
 	}
+}
+
+// runCancelledMidAttempt runs one case of TestChecksumCancelledMidAttempt on a
+// fresh table whose only row diverged, so the first chunk is repaired.
+func runCancelledMidAttempt(t *testing.T, tbl string, maxRetries int, failWith error, assert func(t *testing.T, err error)) {
+	t.Helper()
+	testutils.RunSQL(t, fmt.Sprintf("DROP TABLE IF EXISTS %s, _%s_new", tbl, tbl))
+	testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE %s (a INT NOT NULL, b INT, c INT, PRIMARY KEY (a))", tbl))
+	testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE _%s_new (a INT NOT NULL, b INT, c INT, PRIMARY KEY (a))", tbl))
+	testutils.RunSQL(t, fmt.Sprintf("INSERT INTO %s VALUES (1, 2, 3)", tbl))
+	testutils.RunSQL(t, fmt.Sprintf("INSERT INTO _%s_new VALUES (1, 2, 4)", tbl)) // diverged, so the chunk is repaired
+	f := newSQLFixture(t, tbl, "_"+tbl+"_new")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	config := newTestCheckerConfig(t, f.db)
+	config.MaxRetries = maxRetries
+	config.Applier = &cancellingApplier{
+		Applier:  applier.NewSingleTargetForTest(t, f.db),
+		cancel:   cancel,
+		failWith: failWith,
+	}
+	checker, err := NewChecker([]*sql.DB{f.db}, f.chunker, []change.Source{f.feed}, config)
+	require.NoError(t, err)
+
+	assert(t, checker.Run(ctx))
 }
 
 func TestCorruptChecksum(t *testing.T) {
