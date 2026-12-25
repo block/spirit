@@ -1,0 +1,573 @@
+// Copyright 2026 Block, Inc.
+
+package privs
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type testCase struct {
+	description string
+	expected    []string
+	observed    []string
+	diffs       []Change
+	err         bool
+}
+
+func TestDiff(t *testing.T) {
+	var tests = []testCase{
+		{
+			description: "Read only user with no changes",
+			expected:    []string{"GRANT SELECT,SHOW VIEW ON `shop`.* TO `shop_ro`"},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `shop_ro`@`%`",
+				"GRANT SELECT, SHOW VIEW ON `shop`.* TO `shop_ro`@`%`",
+			},
+			diffs: nil,
+			err:   false,
+		},
+		{
+			description: "Read only user with a hypothetical new privilege",
+			expected:    []string{"GRANT SELECT,SHOW VIEW,CREATE ON `shop`.* TO `shop_ro`"},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `shop_ro`@`%`",
+				"GRANT SELECT, SHOW VIEW ON `shop`.* TO `shop_ro`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Create on `shop`.*",
+					Stmt:        "GRANT Create ON `shop`.* TO `shop_ro`@`%`",
+				}, // in tidb parser it is lower case.
+			},
+			err: false,
+		},
+		{
+			description: "Read write user as observed",
+			expected: []string{
+				"GRANT PROCESS,RELOAD,REPLICATION CLIENT,REPLICATION SLAVE,SHOW DATABASES ON *.* TO `app_rw`",
+				"GRANT CREATE TEMPORARY TABLES,DELETE,EXECUTE,INSERT,SELECT,SHOW VIEW,TRIGGER,UPDATE ON `appdb`.* TO `app_rw`",
+			},
+			observed: []string{
+				"GRANT RELOAD, PROCESS, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `app_rw`@`%`",
+				"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE TEMPORARY TABLES, EXECUTE, SHOW VIEW, TRIGGER ON `appdb`.* TO `app_rw`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "service user as observed",
+			expected: []string{
+				"GRANT PROCESS,RELOAD,REPLICATION CLIENT,REPLICATION SLAVE,SHOW DATABASES ON *.* TO `app_svc`",
+				"GRANT CREATE TEMPORARY TABLES,DELETE,DROP,EXECUTE,INSERT,LOCK TABLES,SELECT,SHOW VIEW,TRIGGER,UPDATE ON `appdb`.* TO `app_svc`",
+			},
+			observed: []string{
+				"GRANT RELOAD, PROCESS, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `app_svc`@`%` ",
+				"GRANT SELECT, INSERT, UPDATE, DELETE, DROP, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, SHOW VIEW, TRIGGER ON `appdb`.* TO `app_svc`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "CDC meta user as observed",
+			expected: []string{
+				"GRANT LOCK TABLES,RELOAD,SELECT,SHOW DATABASES ON *.* TO `cdc_meta`",
+				"GRANT SELECT ON `appdb`.* TO `cdc_meta`",
+			},
+			observed: []string{
+				"GRANT SELECT, RELOAD, SHOW DATABASES, LOCK TABLES ON *.* TO `cdc_meta`@`%`",
+				"GRANT SELECT ON `appdb`.* TO `cdc_meta`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "CDC repl user as observed",
+			expected: []string{
+				"GRANT REPLICATION CLIENT,REPLICATION SLAVE,LOCK TABLES,RELOAD,SELECT,SHOW DATABASES ON *.* TO `cdc_repl`",
+				"GRANT SELECT ON `appdb`.* TO `cdc_repl`",
+			},
+			observed: []string{
+				"GRANT SELECT, RELOAD, SHOW DATABASES, LOCK TABLES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `cdc_repl`@`%`",
+				"GRANT SELECT ON `appdb`.* TO `cdc_repl`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "Admin user as observed",
+			expected: []string{
+				"GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,DROP,RELOAD,PROCESS,REFERENCES,INDEX,ALTER,SHOW DATABASES,CREATE TEMPORARY TABLES,LOCK TABLES, EXECUTE,REPLICATION SLAVE,REPLICATION CLIENT,CREATE VIEW,SHOW VIEW,CREATE ROUTINE,ALTER ROUTINE,CREATE USER,EVENT,TRIGGER ON *.* TO `app_adm`",
+				"GRANT AWS_SELECT_S3_ACCESS,AWS_LOAD_S3_ACCESS TO `app_adm`",
+			},
+			observed: []string{
+				"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER ON *.* TO `app_adm`@`%`",
+				"GRANT `AWS_LOAD_S3_ACCESS`@`%`,`AWS_SELECT_S3_ACCESS`@`%` TO `app_adm`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "DDL user with RELOAD and archive schema privileges pending",
+			expected: []string{
+				"GRANT REPLICATION CLIENT,REPLICATION SLAVE,RELOAD ON *.* TO `app_ddl`",
+				"GRANT ALTER,CREATE,DELETE,DROP,INDEX,INSERT,LOCK TABLES,SELECT,TRIGGER,UPDATE ON `appdb`.* TO `app_ddl`",
+				"GRANT ALTER,CREATE,DELETE,DROP,INDEX,INSERT,LOCK TABLES,SELECT,TRIGGER,UPDATE ON `_skeema_tmp`.* TO `app_ddl`",
+				"GRANT ALTER,CREATE,DELETE,DROP,INDEX,INSERT,LOCK TABLES,SELECT,TRIGGER,UPDATE ON `archive`.* TO `app_ddl`",
+				"GRANT AWS_SELECT_S3_ACCESS,AWS_LOAD_S3_ACCESS TO `app_ddl`",
+				"GRANT SELECT ON `performance_schema`.`replication_applier_status_by_worker` TO `app_ddl`",
+				"GRANT SELECT ON `performance_schema`.`replication_connection_status` TO `app_ddl`",
+			},
+			observed: []string{
+				"GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `app_ddl`@`%`                                                        ",
+				"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, LOCK TABLES, TRIGGER ON `_skeema_tmp`.* TO `app_ddl`@`%` ",
+				"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, LOCK TABLES, TRIGGER ON `appdb`.* TO `app_ddl`@`%`    ",
+				"GRANT SELECT ON `performance_schema`.`replication_applier_status_by_worker` TO `app_ddl`@`%`                               ",
+				"GRANT SELECT ON `performance_schema`.`replication_connection_status` TO `app_ddl`@`%`                                      ",
+			},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: RELOAD on *.*",
+					Stmt:        "GRANT RELOAD ON *.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Alter on `archive`.*",
+					Stmt:        "GRANT Alter ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Create on `archive`.*",
+					Stmt:        "GRANT Create ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Delete on `archive`.*",
+					Stmt:        "GRANT Delete ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Drop on `archive`.*",
+					Stmt:        "GRANT Drop ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Index on `archive`.*",
+					Stmt:        "GRANT Index ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Insert on `archive`.*",
+					Stmt:        "GRANT Insert ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: LOCK TABLES on `archive`.*",
+					Stmt:        "GRANT LOCK TABLES ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Select on `archive`.*",
+					Stmt:        "GRANT Select ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Trigger on `archive`.*",
+					Stmt:        "GRANT Trigger ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing privilege: Update on `archive`.*",
+					Stmt:        "GRANT Update ON `archive`.* TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing role: `AWS_LOAD_S3_ACCESS`@`%`",
+					Stmt:        "GRANT `AWS_LOAD_S3_ACCESS`@`%` TO `app_ddl`@`%`",
+				},
+				{
+					Description: "Missing role: `AWS_SELECT_S3_ACCESS`@`%`",
+					Stmt:        "GRANT `AWS_SELECT_S3_ACCESS`@`%` TO `app_ddl`@`%`",
+				},
+			},
+			err: false,
+		},
+		{
+			description: "metrics user as observed",
+			expected: []string{
+				"GRANT PROCESS,REPLICATION CLIENT,SELECT ON *.* TO `app_metrics`",
+			},
+			observed: []string{
+				"GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO `app_metrics`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "rep user as observed",
+			expected: []string{
+				"GRANT REPLICATION CLIENT,REPLICATION SLAVE ON *.* TO `app_rep`",
+				"GRANT SELECT ON `appdb`.* TO `app_rep`",
+			},
+			observed: []string{
+				"GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `app_rep`@`%`",
+				"GRANT SELECT ON `appdb`.* TO `app_rep`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "evt user as observed",
+			expected: []string{
+				"GRANT CREATE,SELECT,DELETE ON `appdb`.`cdc_events` TO `app_evt`",
+				"GRANT CREATE,SELECT,UPDATE,DELETE ON `appdb`.`cdc_event_markers` TO `app_evt`",
+			},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `app_evt`@`%`",
+				"GRANT SELECT, UPDATE, DELETE, CREATE ON `appdb`.`cdc_event_markers` TO `app_evt`@`%`",
+				"GRANT SELECT, DELETE, CREATE ON `appdb`.`cdc_events` TO `app_evt`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "failover user as observed",
+			expected: []string{
+				"GRANT SHOW DATABASES,SELECT,RELOAD,EXECUTE,EVENT,PROCESS,REFERENCES,REPLICATION CLIENT ON *.* TO `failover`",
+			},
+			observed: []string{
+				"GRANT SELECT, RELOAD, PROCESS, REFERENCES, SHOW DATABASES, EXECUTE, REPLICATION CLIENT, EVENT ON *.* TO `failover`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "monitoring user as observed",
+			expected: []string{
+				"GRANT ALTER,CREATE,DELETE,DROP,INDEX,INSERT,LOCK TABLES,SELECT,TRIGGER,UPDATE ON `_skeema_tmp`.* TO `monitor`",
+				"GRANT INDEX ON `appdb`.* TO `monitor`",
+				"GRANT SELECT ON `mysql`.`innodb_table_stats` TO `monitor`",
+				"GRANT SELECT ON `sys`.* TO `monitor`",
+				"GRANT SELECT ON `performance_schema`.* TO `monitor`",
+			},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `monitor`@`%`",
+				"GRANT SELECT ON `sys`.* TO `monitor`@`%`",
+				"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, LOCK TABLES, TRIGGER ON `_skeema_tmp`.* TO `monitor`@`%`",
+				"GRANT INDEX ON `appdb`.* TO `monitor`@`%`",
+				"GRANT SELECT ON `performance_schema`.* TO `monitor`@`%`",
+				"GRANT SELECT ON `mysql`.`innodb_table_stats` TO `monitor`@`%`",
+			},
+			diffs: nil, // no diffs
+			err:   false,
+		},
+		{
+			description: "service user hypothetically not wanting PROCESS",
+			expected: []string{
+				"GRANT RELOAD,REPLICATION CLIENT,REPLICATION SLAVE,SHOW DATABASES ON *.* TO `app_svc`",
+				"GRANT CREATE TEMPORARY TABLES,DELETE,DROP,EXECUTE,INSERT,LOCK TABLES,SELECT,SHOW VIEW,TRIGGER,UPDATE ON `appdb`.* TO `app_svc`",
+			},
+			observed: []string{
+				"GRANT RELOAD, PROCESS, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO `app_svc`@`%` ",
+				"GRANT SELECT, INSERT, UPDATE, DELETE, DROP, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, SHOW VIEW, TRIGGER ON `appdb`.* TO `app_svc`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Process on *.*",
+					Stmt:        "REVOKE Process ON *.* FROM `app_svc`@`%`",
+				},
+			},
+			err: false,
+		},
+		{
+			description: "observed scenario with metrics user and empty privilege name",
+			expected: []string{
+				"GRANT PROCESS,REPLICATION CLIENT,SELECT ON *.* TO `metrics_reader`",
+			},
+			observed: []string{
+				"GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO `metrics_reader`@`%`",
+				"GRANT SHOW_ROUTINE ON *.* TO `metrics_reader`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: SHOW_ROUTINE on *.*",
+					Stmt:        "REVOKE SHOW_ROUTINE ON *.* FROM `metrics_reader`@`%`",
+				},
+			},
+			err: false,
+		},
+		{
+			description: "hypothetical case, individual privileges not in observed",
+			expected: []string{
+				"GRANT PROCESS,REPLICATION CLIENT,SELECT ON *.* TO `metrics_reader`",
+				"GRANT INSERT ON `fakedb`.* TO `metrics_reader`",
+			},
+			observed: []string{
+				"GRANT PROCESS,REPLICATION CLIENT,SELECT ON *.* TO `metrics_reader`",
+			},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Insert on `fakedb`.*",
+					Stmt:        "GRANT Insert ON `fakedb`.* TO `metrics_reader`@`%`",
+				},
+			},
+			err: false,
+		},
+		{
+			description: "hypothetical case, individual privileges not in expected",
+			expected: []string{
+				"GRANT PROCESS,REPLICATION CLIENT,SELECT ON *.* TO `metrics_reader`",
+			},
+			observed: []string{
+				"GRANT PROCESS,REPLICATION CLIENT,SELECT ON *.* TO `metrics_reader`",
+				"GRANT INSERT ON `fakedb`.test TO `metrics_reader`",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Insert on `fakedb`.`test`",
+					Stmt:        "REVOKE Insert ON `fakedb`.`test` FROM `metrics_reader`@`%`",
+				},
+			},
+			err: false,
+		},
+		{
+			description: "handle EXECUTE ON PROCEDURE diff",
+			expected: []string{
+				"GRANT EXECUTE ON PROCEDURE `sys`.`create_synonym_db` TO `metrics_reader`",
+			},
+			observed: []string{
+				"GRANT EXECUTE ON `sys`.* TO `metrics_reader`",
+			},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Execute on PROCEDURE `sys`.`create_synonym_db`",
+					Stmt:        "GRANT Execute ON PROCEDURE `sys`.`create_synonym_db` TO `metrics_reader`@`%`",
+				},
+				{
+					Description: "Has extra privilege: Execute on `sys`.*",
+					Stmt:        "REVOKE Execute ON `sys`.* FROM `metrics_reader`@`%`",
+				},
+			},
+		},
+		{
+			description: "account with no privileges yet",
+			expected:    []string{"GRANT SELECT ON `shop`.* TO `shop_ro`"},
+			observed:    []string{"GRANT USAGE ON *.* TO `shop_ro`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Select on `shop`.*",
+					Stmt:        "GRANT Select ON `shop`.* TO `shop_ro`@`%`",
+				},
+			},
+		},
+		{
+			description: "remove every privilege",
+			expected:    []string{"GRANT USAGE ON *.* TO `shop_ro`"},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `shop_ro`@`%`",
+				"GRANT SELECT ON `shop`.* TO `shop_ro`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Select on `shop`.*",
+					Stmt:        "REVOKE Select ON `shop`.* FROM `shop_ro`@`%`",
+				},
+			},
+		},
+		{
+			description: "a leading USAGE grant for another user is still rejected as multiple users",
+			expected:    []string{"GRANT SELECT ON `shop`.* TO `b`"},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `a`@`%`",
+				"GRANT SELECT ON `shop`.* TO `b`@`%`",
+			},
+			err: true,
+		},
+		{
+			description: "column-level grant matches regardless of column order and case",
+			expected:    []string{"GRANT SELECT (b, A) ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT SELECT (`a`, `b`) ON `db`.`t` TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "ALL PRIVILEGES is rejected rather than diffed as one privilege",
+			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.`t` TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "ALL PRIVILEGES on the observed side is rejected too",
+			expected:    []string{"GRANT SELECT ON `db`.* TO `u`"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "dynamic privileges match regardless of case",
+			expected:    []string{"GRANT show_routine ON *.* TO `u`"},
+			observed:    []string{"GRANT SHOW_ROUTINE ON *.* TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "routine names match regardless of case",
+			expected:    []string{"GRANT EXECUTE ON PROCEDURE `db`.`P` TO `u`"},
+			observed:    []string{"GRANT EXECUTE ON PROCEDURE `db`.`p` TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "backticks inside role names are escaped",
+			expected:    []string{"GRANT `r``x`@`%` TO `u`"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing role: `r``x`@`%`",
+					Stmt:        "GRANT `r``x`@`%` TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "a table-level revoke is followed by grants for the column privileges it removes",
+			expected:    []string{"GRANT SELECT (a) ON `db`.`t` TO `u`"},
+			observed: []string{
+				"GRANT SELECT ON `db`.`t` TO `u`@`%`",
+				"GRANT SELECT (`a`) ON `db`.`t` TO `u`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Select on `db`.`t`",
+					Stmt:        "REVOKE Select ON `db`.`t` FROM `u`@`%`",
+				},
+				{
+					Description: "Privilege removed by the table-level revoke: Select (`a`) on `db`.`t`",
+					Stmt:        "GRANT Select (`a`) ON `db`.`t` TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "a privilege granted twice is not reported as extra",
+			expected:    []string{"GRANT SELECT ON `db`.* TO `u`"},
+			observed: []string{
+				"GRANT SELECT ON `db`.* TO `u`@`%`",
+				"GRANT SELECT ON `db`.* TO `u`@`%`",
+			},
+			diffs: nil,
+		},
+		{
+			description: "backticks inside identifiers are escaped in generated statements",
+			expected:    []string{"GRANT SELECT ON `d``b`.`t``1` TO `u``x`"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u``x`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Select on `d``b`.`t``1`",
+					Stmt:        "GRANT Select ON `d``b`.`t``1` TO `u``x`@`%`",
+				},
+			},
+		},
+		{
+			description: "column-level grants are diffed per column",
+			expected:    []string{"GRANT SELECT (a, b) ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT SELECT (a, c) ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Select (`b`) on `db`.`t`",
+					Stmt:        "GRANT Select (`b`) ON `db`.`t` TO `u`@`%`",
+				},
+				{
+					Description: "Has extra privilege: Select (`c`) on `db`.`t`",
+					Stmt:        "REVOKE Select (`c`) ON `db`.`t` FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "ON TABLE is the same grant as a plain table grant",
+			expected:    []string{"GRANT SELECT ON TABLE `db`.`t` TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.`t` TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "table-wide grant is not mistaken for a column-level grant",
+			expected:    []string{"GRANT SELECT (public_col) ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Select on `db`.`t`",
+					Stmt:        "REVOKE Select ON `db`.`t` FROM `u`@`%`",
+				},
+				{
+					Description: "Missing privilege: Select (`public_col`) on `db`.`t`",
+					Stmt:        "GRANT Select (`public_col`) ON `db`.`t` TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "column revokes covered by a table-level revoke of the same privilege are skipped",
+			expected:    []string{"GRANT INSERT ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT SELECT, SELECT (a, b), INSERT ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Select on `db`.`t`",
+					Stmt:        "REVOKE Select ON `db`.`t` FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "USAGE listed with other privileges is ignored",
+			expected:    []string{"GRANT USAGE, SELECT ON `db`.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "WITH GRANT OPTION is rejected",
+			expected:    []string{"GRANT SELECT ON `db`.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%` WITH GRANT OPTION"},
+			err:         true,
+		},
+		{
+			description: "GRANT OPTION as a privilege is rejected",
+			expected:    []string{"GRANT SELECT, GRANT OPTION ON `db`.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "WITH ADMIN OPTION is rejected",
+			expected:    []string{"GRANT `reader`@`%` TO `u`"},
+			observed:    []string{"GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION"},
+			err:         true,
+		},
+		{
+			description: "a database-level grant without a database name is rejected",
+			expected:    []string{"GRANT SELECT ON * TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "a table-level grant without a database name is rejected",
+			expected:    []string{"GRANT SELECT ON `t` TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.`t` TO `u`@`%`"},
+			err:         true,
+		},
+		{
+			description: "changes across several objects come out in key order",
+			expected:    []string{"GRANT SELECT ON `b`.* TO `u`", "GRANT SELECT ON `a`.* TO `u`", "GRANT SELECT ON `c`.* TO `u`"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Select on `a`.*",
+					Stmt:        "GRANT Select ON `a`.* TO `u`@`%`",
+				},
+				{
+					Description: "Missing privilege: Select on `b`.*",
+					Stmt:        "GRANT Select ON `b`.* TO `u`@`%`",
+				},
+				{
+					Description: "Missing privilege: Select on `c`.*",
+					Stmt:        "GRANT Select ON `c`.* TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "a routine grant without a database name is rejected",
+			expected:    []string{"GRANT EXECUTE ON PROCEDURE `p` TO `u`"},
+			observed:    []string{"GRANT EXECUTE ON PROCEDURE `db`.`p` TO `u`@`%`"},
+			err:         true,
+		},
+	}
+	for _, test := range tests {
+		diffs, err := Diff(test.expected, test.observed)
+		if test.err {
+			require.Error(t, err, test.description)
+		} else {
+			require.NoError(t, err, test.description)
+			require.Equal(t, test.diffs, diffs, test.description)
+		}
+	}
+}
