@@ -6,7 +6,7 @@ import (
 
 // A literal default on a year column is the four-digit year MySQL stores. Each
 // live side is the SHOW CREATE TABLE reading of the declared side, taken from
-// MySQL 8.0.28, 8.0.45, 8.4 and 9.7.
+// MySQL 8.0.45, 8.4 and 9.7.
 func TestYearDefaultConverge(t *testing.T) {
 	requireDefaultsConverge(t, []defaultPair{
 		{"one digit", "(a year DEFAULT 1)", "(a year DEFAULT '2001')"},
@@ -92,7 +92,7 @@ func TestYearDefaultStillDiffsRealChanges(t *testing.T) {
 // The four-digit range is 1901-2155. A bare four-digit number reads back as
 // itself on either side of the bounds, so the bounds are only observable
 // through a form that is not already four digits: a string with a leading
-// zero, or a hex literal. Readings from MySQL 8.0.28, 8.0.45, 8.4 and 9.7.
+// zero, or a hex literal. Readings from MySQL 8.0.45, 8.4 and 9.7.
 func TestYearDefaultRangeBounds(t *testing.T) {
 	requireDefaultsConverge(t, []defaultPair{
 		{"the lowest year as a padded string", "(a year DEFAULT '01901')", "(a year DEFAULT '1901')"},

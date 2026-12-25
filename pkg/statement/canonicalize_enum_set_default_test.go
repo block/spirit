@@ -14,7 +14,7 @@ const enumSetTable = " DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
 // A string default on an enum or set column is stored as the member(s) it
 // names, so the declared and live forms must reach Diff already resolved to
 // the member text. Each live side is the SHOW CREATE TABLE reading of the
-// declared side, taken from MySQL 8.0.43 (8.0.28, 8.4 and 9.7 agree). The
+// declared side, taken from MySQL 8.0.43 (8.4 and 9.7 agree). The
 // pairs run in both registration orders because defaultCollationCanonicalizer,
 // binaryCharsetCanonicalizer and binaryAttributeCanonicalizer rewrite the charset and
 // collation this rule reads, and canonicalizers must not depend on registration

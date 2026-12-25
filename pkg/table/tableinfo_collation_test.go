@@ -75,7 +75,7 @@ func TestNewTableInfoFromMetaCollations(t *testing.T) {
 	assert.Empty(t, collation)
 	collation, ok = ti.GetColumnCollation("legacy")
 	require.True(t, ok)
-	assert.Equal(t, "utf8mb3_general_ci", collation, "MySQL releases before 8.0.30 spell utf8mb3 collations utf8_")
+	assert.Equal(t, "utf8mb3_general_ci", collation, "a definition that spells a utf8mb3 collation utf8_ is reported as utf8mb3_")
 	_, ok = ti.GetColumnCollation("note")
 	assert.False(t, ok, "a collation the definition does not determine is not reported as no collation")
 	_, ok = ti.GetColumnCollation("memo")

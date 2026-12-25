@@ -38,9 +38,6 @@ func init() { registerCanonicalizer(charUTF8MB4DefaultCanonicalizer{}) }
 //	enum('😀','a') DEFAULT '😀'              -> enum('?','a') DEFAULT 0xF09F9880
 //	char(4) DEFAULT ('😀')                   -> (_utf8mb4'????')
 //
-// MySQL before 8.0.33 reports each such character as '?' instead (Bug
-// #104840), so a column with such a default cannot converge there.
-//
 // The value is recorded as a hex literal with a _utf8mb4 introducer,
 // `_utf8mb4 x'f09f9880'`, and a live hex literal on such a column gets the
 // introducer too, so the two compare equal. The introducer is what the

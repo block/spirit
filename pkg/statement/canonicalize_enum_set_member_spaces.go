@@ -15,7 +15,7 @@ func init() { registerCanonicalizer(enumSetMemberSpacesCanonicalizer{}) }
 // that decides it can come from a COLLATE clause or the table default, which
 // the grammar rule for the type does not see.
 //
-// Verified against MySQL 8.0.28, 8.4 and 9.7, which agree:
+// Verified against MySQL 8.4 and 9.7, which agree:
 //
 //	enum('a','b ')                                  -> enum('a','b')
 //	enum('a','b ') BINARY                           -> enum('a','b') ... COLLATE utf8mb4_bin
