@@ -52,8 +52,8 @@ If `MYSQL_DSN` is not set, it defaults to `spirit:spirit@tcp(127.0.0.1:3306)/tes
 
 ```bash
 cd compose/
-docker compose down --volumes && docker compose up -f compose.yml -f 8.0.42.yml
-docker compose up mysql test --abort-on-container-exit
+docker compose -f compose.yml -f 8.0.42.yml down --volumes
+docker compose -f compose.yml -f 8.0.42.yml up mysql test --abort-on-container-exit
 ```
 
 ### Test utilities
