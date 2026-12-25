@@ -8,6 +8,7 @@ package privs
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -18,24 +19,23 @@ import (
 	"github.com/block/spirit/pkg/parser/mysql"
 )
 
-// PrivilegeSet is a simplification of mysql privilege because
+// privilegeSet is a simplification of mysql privilege because
 // it doesn't handle GRANT OPTION which is per-privilege on dynamic privs,
 // and global on non-dynamic. Diff returns an error for grants that use it.
-type PrivilegeSet struct {
+type privilegeSet struct {
 	User            string
 	GlobalPrivs     []string // sorted string
 	Roles           []string
 	IndividualPrivs map[string][]string // use DB.TABLE to map, sorted string.
 }
 
-func (ps *PrivilegeSet) sort() {
+func (ps *privilegeSet) sort() {
 	sort.Strings(ps.GlobalPrivs)
 	sort.Strings(ps.Roles)
 }
 
-// Change is a list of changes in string representation.
-// In future we will include a statement to apply this change,
-// but first we will need to be careful in cases where privileges are removed.
+// Change is one difference between the expected and actual privileges, with the
+// GRANT or REVOKE statement that removes it.
 type Change struct {
 	Description string
 	Stmt        string // SQL statement to apply this change
@@ -77,7 +77,7 @@ func Diff(expectedStr, actualStr []string) ([]Change, error) {
 	}
 
 	// Compare individual privileges
-	keys := uniqueKeysFromMap(expected.IndividualPrivs, actual.IndividualPrivs)
+	keys := sortedKeys(expected.IndividualPrivs, actual.IndividualPrivs)
 	for _, key := range keys {
 		diffs = getDiffs(expected.IndividualPrivs[key], actual.IndividualPrivs[key])
 		slices.Sort(diffs)
@@ -123,9 +123,9 @@ func Diff(expectedStr, actualStr []string) ([]Change, error) {
 	return changes, nil
 }
 
-func extractPrivs(privs []string) (*PrivilegeSet, error) {
+func extractPrivs(privs []string) (*privilegeSet, error) {
 	p := parser.New()
-	ps := &PrivilegeSet{}
+	ps := &privilegeSet{}
 	ps.IndividualPrivs = make(map[string][]string)
 	stmtNodes, _, err := p.Parse(strings.Join(privs, ";"), "", "")
 	if err != nil {
@@ -306,18 +306,16 @@ func extractPrivsFromElem(privs []*ast.PrivElem) []string {
 	return privStrs
 }
 
-// uniqueKeysFromMap returns a slice of unique keys from two maps
-// This can be simplified in golang 1.23+ because there is a func to get the keys of a map.
-func uniqueKeysFromMap(m1 map[string][]string, m2 map[string][]string) []string {
-	keys := make([]string, 0, len(m1))
-	for k := range m1 {
-		keys = append(keys, k)
-	}
+// sortedKeys returns the keys that are in either map, sorted, so that Diff returns
+// its changes in the same order on every call.
+func sortedKeys(m1, m2 map[string][]string) []string {
+	keys := slices.Collect(maps.Keys(m1))
 	for k := range m2 {
-		if !slices.Contains(keys, k) {
+		if _, ok := m1[k]; !ok {
 			keys = append(keys, k)
 		}
 	}
+	slices.Sort(keys)
 	return keys
 }
 

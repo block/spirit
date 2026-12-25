@@ -536,6 +536,25 @@ func TestDiff(t *testing.T) {
 			err:         true,
 		},
 		{
+			description: "changes across several objects come out in key order",
+			expected:    []string{"GRANT SELECT ON `b`.* TO `u`", "GRANT SELECT ON `a`.* TO `u`", "GRANT SELECT ON `c`.* TO `u`"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Select on `a`.*",
+					Stmt:        "GRANT Select ON `a`.* TO `u`@`%`",
+				},
+				{
+					Description: "Missing privilege: Select on `b`.*",
+					Stmt:        "GRANT Select ON `b`.* TO `u`@`%`",
+				},
+				{
+					Description: "Missing privilege: Select on `c`.*",
+					Stmt:        "GRANT Select ON `c`.* TO `u`@`%`",
+				},
+			},
+		},
+		{
 			description: "a routine grant without a database name is rejected",
 			expected:    []string{"GRANT EXECUTE ON PROCEDURE `p` TO `u`"},
 			observed:    []string{"GRANT EXECUTE ON PROCEDURE `db`.`p` TO `u`@`%`"},
