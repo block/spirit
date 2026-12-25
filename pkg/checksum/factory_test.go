@@ -35,7 +35,7 @@ func TestFactoryVerificationResume(t *testing.T) {
 	require.NoError(t, err)
 	// Saved evidence is honoured: a watermark means the prefix below it was
 	// observed equal. What keeps the watermark honest is that a repaired chunk
-	// is never fed back at all. See TestLocklessRepairParksResumeWatermark.
+	// is never fed back at all. See TestLocklessRepairIsNotResumeEvidence.
 	require.Equal(t, "saved-prefix", chunker.opened)
 	require.Equal(t, "verified-prefix", wm)
 }

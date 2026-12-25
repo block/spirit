@@ -67,12 +67,13 @@ const connectTimeout = 30 * time.Second
 // lost its network while holding LOCK TABLES could keep the tables locked that
 // long. With 10 minutes MySQL closes the idle session, and releases its locks,
 // much sooner. Pooled connections are recycled after maxConnLifetime, and the
-// advisory lock is refreshed every minute. A TableLock session is not refreshed: it is idle from LOCK TABLES
-// until the next statement sent on it. A move's cutover sends nothing on its
-// source lock sessions while it flushes the change feeds and runs the caller's
-// traffic switch, and the reverse cutover does the same with its target locks.
-// If that takes longer than 10 minutes, MySQL closes the session and releases
-// the locks. This limit is documented on move's cutover callbacks.
+// advisory lock is refreshed every minute. A TableLock session is not
+// refreshed: it is idle from LOCK TABLES until the next statement sent on it. A
+// move's cutover sends nothing on its source lock sessions while it flushes the
+// change feeds and runs the caller's traffic switch, and the reverse cutover
+// does the same with its target locks. If that takes longer than 10 minutes,
+// MySQL closes the session and releases the locks. This limit is documented on
+// move's cutover callbacks.
 const sessionWaitTimeout = 600
 
 // SetPoolSize sets a pool's connection limit, keeping the idle limit equal to

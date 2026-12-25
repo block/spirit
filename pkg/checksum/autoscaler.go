@@ -170,7 +170,7 @@ func newChecksumScaler(t throttler.Throttler, limiter *autoscale.Limiter, backlo
 }
 
 // run drives the control loop until ctx is cancelled. Callers start it per
-// pass, so a yield/resume cycle gets a fresh controller at start.
+// pass, so each pass gets a fresh controller.
 func (s *checksumScaler) run(ctx context.Context) {
 	autoscale.RunTicker(ctx, csTick, s.tick)
 }

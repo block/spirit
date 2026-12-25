@@ -958,11 +958,12 @@ func (r *Runner) setupCopierCheckerAndReplClient(ctx context.Context, resumePosi
 		// stopped it by the time the checksum runs; the checker starts and stops
 		// it around each repair.
 		Applier: appl,
-		// The checksum shares the read side's bounds: it starts at Threads and grows to maxRead, which is already in
-		// the pool sizing above. The copier's readers have finished by the time the
-		// checksum runs, so the checksum reuses that headroom rather than adding to
-		// it. The only checksum-specific term is checksumOffPoolConns, for the
-		// queries that run off-pool.
+		// The checksum shares the read side's bounds: it starts at Threads and
+		// grows to maxRead, which is already in the pool sizing above. The
+		// copier's readers have finished by the time the checksum runs, so the
+		// checksum reuses that headroom rather than adding to it. The only
+		// checksum-specific term is checksumOffPoolConns, for the queries that
+		// run off-pool.
 		Autoscale: checksumAutoscale,
 	})
 
@@ -1136,10 +1137,10 @@ func (r *Runner) flushUnderLoad() bool {
 //
 // Both phases get the same composite, but they do not react to the same parts of
 // it: the copier writes and so honours every signal in it, while the checksum
-// narrows it to the load signals (see checksum's loadOnlyThrottler — a read-only
-// snapshot pass cannot cause replica lag, so pausing it on lag would only hold
-// the snapshot open for longer). Progress().Throttle mirrors that split — see
-// runtime.Snapshot.ThrottleStatus.
+// narrows it to the load signals (see checksum's loadOnlyThrottler — a checksum
+// only reads, so it cannot cause replica lag, and pausing it on lag would only
+// extend the pass that a cutover waits on). Progress().Throttle mirrors that
+// split — see runtime.Snapshot.ThrottleStatus.
 func (r *Runner) setThrottlerOnPhases() {
 	t := r.throttler.Get()
 	r.copier.SetThrottler(t)

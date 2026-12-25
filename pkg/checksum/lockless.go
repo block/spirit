@@ -190,10 +190,10 @@ const (
 // them; production never overrides them. Keeping them here makes the pacing
 // identical across every caller (migrate, sync).
 var (
-	// LocklessMinPassInterval is RunContinuous's pacing: the minimum time between passes, so a small table whose
-	// pass finishes in seconds doesn't re-scan back-to-back during a possibly
-	// days-long sentinel wait. It is not configurable: every caller runs
-	// continuous verification at the same pace.
+	// LocklessMinPassInterval is RunContinuous's pacing: the minimum time
+	// between passes, so a small table whose pass finishes in seconds doesn't
+	// re-scan back-to-back during a possibly days-long sentinel wait. It is not
+	// configurable: every caller runs continuous verification at the same pace.
 	LocklessMinPassInterval = 1 * time.Hour
 	// DefaultLocklessRetryDelay is the constructor default for RetryDelay: the
 	// wait before re-reading a mismatched chunk. It is short because it is not
@@ -638,12 +638,12 @@ func (c *LocklessChecker) SetThrottler(t throttler.Throttler) {
 //
 // A failed attempt is retried up to MaxRetries times when a fresh attempt could
 // plausibly survive the failure. A checksum is the last thing standing between
-// a migration and a cut-over, and a pool of connections killed mid-pass (or any other transient
-// infrastructure failure) should not fail the migration outright. The verdicts
-// that are *about the data* (IsReproducible) are not retried, because repeating
-// the read would reach the same conclusion, and neither is
-// ErrVerificationUnresolved, whose attempt already spent the pass budget (see
-// locklessRetryable).
+// a migration and a cut-over, and a pool of connections killed mid-pass (or any
+// other transient infrastructure failure) should not fail the migration
+// outright. The verdicts that are *about the data* (IsReproducible) are not
+// retried, because repeating the read would reach the same conclusion, and
+// neither is ErrVerificationUnresolved, whose attempt already spent the pass
+// budget (see locklessRetryable).
 func (c *LocklessChecker) Run(ctx context.Context) error {
 	var lastErr error
 	for attempt := 1; attempt <= c.cfg.MaxRetries; attempt++ {
@@ -2323,9 +2323,11 @@ func (c *LocklessChecker) Stats() LocklessCheckerStats {
 // their initial (fresh-walk) read — i.e. Stats().MismatchesDetected. It exists
 // so a LocklessChecker can be consumed through the same minimal "has this
 // checker observed any divergence?" view the migration runner uses to gate
-// checkpoint-watermark persistence (DumpCheckpoint / invalidateChecksumWatermark).
-// A transient mismatch that later reconciles on retry still counts here, so the gate stays conservative: any hint of divergence blanks the
-// persisted watermark and forces re-verification on resume.
+// checkpoint-watermark persistence (DumpCheckpoint /
+// invalidateChecksumWatermark). A transient mismatch that later reconciles on
+// retry still counts here, so the gate stays conservative: any hint of
+// divergence blanks the persisted watermark and forces re-verification on
+// resume.
 func (c *LocklessChecker) DifferencesFound() uint64 {
 	return c.mismatchesDetected.Load()
 }

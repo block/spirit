@@ -16,11 +16,12 @@ import (
 
 // chunkRepairer rewrites a diverged chunk on the targets from the sources. The
 // checker is handed one as its Recopier for its Run (RunContinuous never
-// repairs), whether one server holds both copies (a migration) or N sources
-// are routed onto M targets (a move). Every repair goes through the caller's
-// ColumnMapping, so it is correct for an ALTER that renames or drops columns. (mysqlRecopier, the cross-server
-// implementation used by `spirit sync`, reads NonGeneratedColumns instead:
-// there is no mapping between two copies of the same logical table.)
+// repairs), whether one server holds both copies (a migration) or N sources are
+// routed onto M targets (a move). Every repair goes through the caller's
+// ColumnMapping, so it is correct for an ALTER that renames or drops columns.
+// (mysqlRecopier, the cross-server implementation used by `spirit sync`, reads
+// NonGeneratedColumns instead: there is no mapping between two copies of the
+// same logical table.)
 //
 // The operation is:
 //

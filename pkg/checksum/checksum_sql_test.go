@@ -3,6 +3,8 @@ package checksum
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -125,6 +127,93 @@ func TestFixCorrupt(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, checker.ChecksumStatus().Optimistic.ChunksPassedThisPass, "the second checker verified chunks")
 	require.Zero(t, checker.DifferencesFound(), "the repaired table verifies clean")
+}
+
+// cancellingApplier cancels the run the first time the checksum repairs a
+// chunk, so the cancellation lands inside an attempt, after chunks are in
+// flight, rather than between two, where Run's own pre-attempt check would
+// absorb it. What it does next decides how that attempt ends.
+type cancellingApplier struct {
+	applier.Applier
+	cancel context.CancelFunc
+	once   sync.Once
+	// failWith fails the repair. Nil lets it succeed.
+	failWith error
+}
+
+func (c *cancellingApplier) Apply(ctx context.Context, chunk *table.Chunk, rows [][]any, callback applier.ApplyCallback) error {
+	c.once.Do(c.cancel)
+	if c.failWith != nil {
+		return c.failWith
+	}
+	return c.Applier.Apply(ctx, chunk, rows, callback)
+}
+
+// A continuous verification pass is cancelled when the operator drops the
+// sentinel and the deferred cutover proceeds. sentinel.Wait requires its
+// callback to render that shutdown as a benign cancellation, because any other
+// error aborts the run. So a run interrupted part-way through its final
+// attempt must report the cancellation itself rather than wrap it in something
+// the caller cannot tell from a genuine failure, such as ErrAttemptsExhausted.
+//
+// Not covered: a repair that fails on its own terms while the run is being
+// cancelled. A worker drops its result once the context is done, so that
+// failure is reported as the cancellation.
+func TestChecksumCancelledMidAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		applier *cancellingApplier
+		assert  func(t *testing.T, err error)
+	}{
+		{
+			name: "the repair fails on the cancellation",
+			// The shape any ctx-aware call downstream of the repair returns
+			// once the run is cancelled.
+			applier: &cancellingApplier{failWith: fmt.Errorf("apply chunk: %w", context.Canceled)},
+			assert: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, checksumCanceled(err),
+					"a cancelled run must be filterable as a benign shutdown")
+				require.NotErrorIs(t, err, ErrAttemptsExhausted)
+			},
+		},
+		{
+			// The repair lands, but the cancellation stops the pass that would
+			// have confirmed it, so nothing was verified: the run reports the
+			// cancellation, never success.
+			name:    "the repair succeeds and the run is cancelled before a clean pass",
+			applier: &cancellingApplier{},
+			assert: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, checksumCanceled(err))
+				require.NotErrorIs(t, err, ErrAttemptsExhausted)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := fmt.Sprintf("cancelmid_%d", len(tc.name))
+			testutils.RunSQL(t, fmt.Sprintf("DROP TABLE IF EXISTS %s, _%s_new", tbl, tbl))
+			testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE %s (a INT NOT NULL, b INT, c INT, PRIMARY KEY (a))", tbl))
+			testutils.RunSQL(t, fmt.Sprintf("CREATE TABLE _%s_new (a INT NOT NULL, b INT, c INT, PRIMARY KEY (a))", tbl))
+			testutils.RunSQL(t, fmt.Sprintf("INSERT INTO %s VALUES (1, 2, 3)", tbl))
+			testutils.RunSQL(t, fmt.Sprintf("INSERT INTO _%s_new VALUES (1, 2, 4)", tbl)) // diverged, so the chunk is repaired
+			f := newSQLFixture(t, tbl, "_"+tbl+"_new")
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			config := newTestCheckerConfig(t, f.db)
+			// One attempt, so the cancellation is necessarily in the last one:
+			// the pre-attempt check cannot absorb it and the loop runs to its end.
+			config.MaxRetries = 1
+			tc.applier.Applier = applier.NewSingleTargetForTest(t, f.db)
+			tc.applier.cancel = cancel
+			config.Applier = tc.applier
+			checker, err := NewChecker([]*sql.DB{f.db}, f.chunker, []change.Source{f.feed}, config)
+			require.NoError(t, err)
+
+			tc.assert(t, checker.Run(ctx))
+		})
+	}
 }
 
 func TestCorruptChecksum(t *testing.T) {

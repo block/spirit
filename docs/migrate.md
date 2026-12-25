@@ -124,7 +124,7 @@ If you start a migration and realize you forgot to set `defer-cutover`, cancel i
 Spirit uses the same configured checker in two phases:
 
 1. The **initial checksum** runs after copy-rows completes. Cutover requires a successful, clean verification.
-2. **Continuous verification** runs while Spirit waits for the sentinel to be dropped. Dropping the sentinel interrupts background verification; it does not require another complete pass. Verification errors and cancellation during a snapshot pass that observed mismatches abort cutover.
+2. **Continuous verification** runs while Spirit waits for the sentinel to be dropped. Dropping the sentinel interrupts background verification; it does not require another complete pass. A verification error, or a confirmed divergence, aborts cutover, including one found by a pass that the sentinel drop interrupts.
 
 ```
 copy rows → initial checksum → wait on sentinel (continuous verification) → cutover
@@ -136,7 +136,7 @@ The first background pass starts one hour after continuous verification begins; 
 
 Once continuous verification starts, checksum resume progress is discarded. After an interruption, Spirit keeps its copy checkpoint but repeats the full initial checksum, even if background verification found no differences. Background walker positions are never treated as proof of completed verification.
 
-Before continuous verification starts, an interrupted *initial* checksum does resume from where it got to, under either algorithm. The persisted watermark covers only the prefix that was read on both sides and observed equal: a range that had to be repaired, or that was still unresolved, parks the watermark below itself so the resumed run re-verifies it.
+Before continuous verification starts, an interrupted *initial* checksum does resume from where it got to. The persisted watermark covers only the prefix that was read on both sides and observed equal: a range that had to be repaired, or that was still unresolved, parks the watermark below itself so the resumed run re-verifies it.
 
 #### Lockless checksum
 
