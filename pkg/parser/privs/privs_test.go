@@ -506,12 +506,6 @@ func TestDiff(t *testing.T) {
 			diffs:       nil,
 		},
 		{
-			description: "WITH GRANT OPTION is rejected",
-			expected:    []string{"GRANT SELECT ON `db`.* TO `u`"},
-			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%` WITH GRANT OPTION"},
-			err:         true,
-		},
-		{
 			description: "GRANT OPTION as a privilege is rejected",
 			expected:    []string{"GRANT SELECT, GRANT OPTION ON `db`.* TO `u`"},
 			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
@@ -561,6 +555,156 @@ func TestDiff(t *testing.T) {
 			err:         true,
 		},
 	}
+	runDiffCases(t, tests)
+}
+
+// TestDiffGrantOption covers WITH GRANT OPTION, which MySQL keeps once per level for
+// static privileges and once per dynamic privilege.
+func TestDiffGrantOption(t *testing.T) {
+	var tests = []testCase{
+		{
+			description: "static and dynamic privileges WITH GRANT OPTION match SHOW GRANTS",
+			expected:    []string{"GRANT SELECT, PROCESS, CONNECTION_ADMIN, XA_RECOVER_ADMIN ON *.* TO `u` WITH GRANT OPTION"},
+			observed: []string{
+				"GRANT SELECT, PROCESS ON *.* TO `u`@`%` WITH GRANT OPTION",
+				"GRANT CONNECTION_ADMIN,XA_RECOVER_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION",
+			},
+			diffs: nil,
+		},
+		{
+			description: "a dynamic privilege WITH GRANT OPTION does not give the static privileges GRANT OPTION",
+			expected: []string{
+				"GRANT SELECT ON *.* TO `u`",
+				"GRANT CONNECTION_ADMIN ON *.* TO `u` WITH GRANT OPTION",
+			},
+			observed: []string{
+				"GRANT SELECT ON *.* TO `u`@`%`",
+				"GRANT CONNECTION_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION",
+			},
+			diffs: nil,
+		},
+		{
+			description: "missing global grant option is granted without changing dynamic privileges",
+			expected:    []string{"GRANT SELECT ON *.* TO `u` WITH GRANT OPTION", "GRANT CONNECTION_ADMIN ON *.* TO `u`"},
+			observed: []string{
+				"GRANT SELECT ON *.* TO `u`@`%`",
+				"GRANT CONNECTION_ADMIN ON *.* TO `u`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Missing grant option on *.*",
+					Stmt:        "GRANT USAGE ON *.* TO `u`@`%` WITH GRANT OPTION",
+				},
+			},
+		},
+		{
+			description: "extra database grant option is revoked",
+			expected:    []string{"GRANT SELECT ON `db`.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{
+				{
+					Description: "Has extra grant option on `db`.*",
+					Stmt:        "REVOKE GRANT OPTION ON `db`.* FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "grant option left on a level with no privileges is revoked",
+			expected:    []string{"GRANT USAGE ON *.* TO `u`"},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `u`@`%`",
+				"GRANT USAGE ON `db`.* TO `u`@`%` WITH GRANT OPTION",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra grant option on `db`.*",
+					Stmt:        "REVOKE GRANT OPTION ON `db`.* FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "grant option on a table covers its column privileges",
+			expected:    []string{"GRANT SELECT (a), INSERT ON `db`.`t` TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT SELECT (`a`) ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Insert on `db`.`t`",
+					Stmt:        "GRANT Insert ON `db`.`t` TO `u`@`%`",
+				},
+				{
+					Description: "Missing grant option on `db`.`t`",
+					Stmt:        "GRANT USAGE ON `db`.`t` TO `u`@`%` WITH GRANT OPTION",
+				},
+			},
+		},
+		{
+			description: "missing routine grant option is granted",
+			expected:    []string{"GRANT EXECUTE ON PROCEDURE `db`.`p` TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT EXECUTE ON PROCEDURE `db`.`p` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing grant option on PROCEDURE `db`.`p`",
+					Stmt:        "GRANT USAGE ON PROCEDURE `db`.`p` TO `u`@`%` WITH GRANT OPTION",
+				},
+			},
+		},
+		{
+			description: "a missing dynamic privilege is granted with its grant option",
+			expected:    []string{"GRANT SELECT, CONNECTION_ADMIN ON *.* TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT SELECT ON *.* TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: CONNECTION_ADMIN on *.*",
+					Stmt:        "GRANT CONNECTION_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION",
+				},
+			},
+		},
+		{
+			description: "missing grant option on a held dynamic privilege is granted",
+			expected:    []string{"GRANT CONNECTION_ADMIN ON *.* TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u`@`%`", "GRANT CONNECTION_ADMIN ON *.* TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing grant option: CONNECTION_ADMIN on *.*",
+					Stmt:        "GRANT CONNECTION_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION",
+				},
+			},
+		},
+		{
+			description: "extra grant option on a dynamic privilege is cleared by revoking and granting it again",
+			expected:    []string{"GRANT SELECT ON *.* TO `u` WITH GRANT OPTION", "GRANT CONNECTION_ADMIN ON *.* TO `u`"},
+			observed: []string{
+				"GRANT SELECT ON *.* TO `u`@`%` WITH GRANT OPTION",
+				"GRANT CONNECTION_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra grant option: CONNECTION_ADMIN on *.*",
+					Stmt:        "REVOKE CONNECTION_ADMIN ON *.* FROM `u`@`%`",
+				},
+				{
+					Description: "Privilege removed to clear its grant option: CONNECTION_ADMIN on *.*",
+					Stmt:        "GRANT CONNECTION_ADMIN ON *.* TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "an extra dynamic privilege WITH GRANT OPTION is revoked once",
+			expected:    []string{"GRANT SELECT ON *.* TO `u`"},
+			observed:    []string{"GRANT SELECT ON *.* TO `u`@`%`", "GRANT CONNECTION_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: CONNECTION_ADMIN on *.*",
+					Stmt:        "REVOKE CONNECTION_ADMIN ON *.* FROM `u`@`%`",
+				},
+			},
+		},
+	}
+	runDiffCases(t, tests)
+}
+
+func runDiffCases(t *testing.T, tests []testCase) {
+	t.Helper()
 	for _, test := range tests {
 		diffs, err := Diff(test.expected, test.observed)
 		if test.err {

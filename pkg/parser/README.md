@@ -145,12 +145,22 @@ returns the `GRANT` and `REVOKE` statements that turn the second into the
 first. It allows for the ways MySQL rewrites grants when it reads them
 back: the `USAGE` pseudo-privilege, the order of privileges and columns,
 the case of column, routine and dynamic privilege names, and the column
-privileges that a table-level `REVOKE` also removes. It returns an error
-for grants it cannot diff as a list of privileges: `ALL PRIVILEGES`
-(what `ALL` covers depends on the grant level and the MySQL version, so
-list the privileges instead), `GRANT OPTION` and `WITH GRANT OPTION`,
-`WITH ADMIN OPTION`, and grants that do not name the database, such as
-`ON *` or `ON t`.
+privileges that a table-level `REVOKE` also removes.
+
+`WITH GRANT OPTION` is diffed the way MySQL stores it: once per level for
+static privileges, and once per dynamic privilege. A missing level flag is
+added with `GRANT USAGE ... WITH GRANT OPTION`, and an extra one is removed
+with `REVOKE GRANT OPTION`; neither changes the dynamic privileges. MySQL
+cannot remove `GRANT OPTION` from one dynamic privilege, so that privilege
+is revoked and granted again without it. Apply the returned statements
+together and in order: between the `REVOKE` and the `GRANT`, the account
+does not have that privilege.
+
+It returns an error for grants it cannot diff as a list of privileges:
+`ALL PRIVILEGES` (what `ALL` covers depends on the grant level and the
+MySQL version, so list the privileges instead), `GRANT OPTION` in the
+privilege list (use `WITH GRANT OPTION`), `WITH ADMIN OPTION`, and grants
+that do not name the database, such as `ON *` or `ON t`.
 
 ```go
 changes, err := privs.Diff(

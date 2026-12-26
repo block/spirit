@@ -19,23 +19,35 @@ import (
 	"github.com/block/spirit/pkg/parser/mysql"
 )
 
-// privilegeSet is a simplification of mysql privilege because
-// it doesn't handle GRANT OPTION which is per-privilege on dynamic privs,
-// and global on non-dynamic. Diff returns an error for grants that use it.
+// globalKey is the level of global privileges, as GrantOption keys it.
+const globalKey = "*.*"
+
+// privilegeSet is the privileges of one account, with names normalized so that two
+// sets can be compared.
 type privilegeSet struct {
 	User            string
 	GlobalPrivs     []string // sorted string
 	Roles           []string
 	IndividualPrivs map[string][]string // use DB.TABLE to map, sorted string.
+	// GrantOption holds the levels where the account can grant its static privileges,
+	// keyed like IndividualPrivs, with globalKey for *.*. MySQL keeps GRANT OPTION for
+	// static privileges once per level, not per privilege.
+	GrantOption map[string]bool
+	// GrantableDynamic holds the dynamic privileges that the account has WITH GRANT
+	// OPTION. MySQL keeps GRANT OPTION for each dynamic privilege separately.
+	GrantableDynamic []string
 }
 
 func (ps *privilegeSet) sort() {
 	sort.Strings(ps.GlobalPrivs)
 	sort.Strings(ps.Roles)
+	sort.Strings(ps.GrantableDynamic)
 }
 
-// Change is one difference between the expected and actual privileges, with the
-// GRANT or REVOKE statement that removes it.
+// Change is one GRANT or REVOKE statement that moves the actual privileges toward the
+// expected ones. Apply all the changes Diff returns, in order: to clear GRANT OPTION
+// from a dynamic privilege, Diff revokes the privilege and then grants it again, and
+// the account lacks the privilege until the second statement runs.
 type Change struct {
 	Description string
 	Stmt        string // SQL statement to apply this change
@@ -46,7 +58,6 @@ type Change struct {
 // MySQL will normalize it. It might add other pseudo privileges like "USAGE".
 // We expect diff to understand these features.
 func Diff(expectedStr, actualStr []string) ([]Change, error) {
-	var changes []Change
 	expected, err := extractPrivs(expectedStr)
 	if err != nil {
 		return nil, err
@@ -58,8 +69,16 @@ func Diff(expectedStr, actualStr []string) ([]Change, error) {
 	if expected.User != actual.User {
 		return nil, errors.New("different users, can't diff")
 	}
+	changes := diffGlobal(expected, actual)
+	for _, key := range sortedKeys(expected.IndividualPrivs, actual.IndividualPrivs) {
+		changes = append(changes, diffLevel(key, expected, actual)...)
+	}
+	return append(changes, diffRoles(expected, actual)...), nil
+}
 
-	// Compare global privileges
+// diffGlobal returns the changes to the global privileges and their GRANT OPTION.
+func diffGlobal(expected, actual *privilegeSet) []Change {
+	var changes []Change
 	diffs := getDiffs(expected.GlobalPrivs, actual.GlobalPrivs)
 	slices.Sort(diffs)
 	for _, diff := range diffs {
@@ -68,44 +87,107 @@ func Diff(expectedStr, actualStr []string) ([]Change, error) {
 				Description: fmt.Sprintf("Has extra privilege: %s on *.*", diff),
 				Stmt:        "REVOKE " + diff + " ON *.* FROM " + expected.User,
 			})
+			continue
+		}
+		stmt := "GRANT " + diff + " ON *.* TO " + expected.User
+		if slices.Contains(expected.GrantableDynamic, diff) {
+			stmt += " WITH GRANT OPTION"
+		}
+		changes = append(changes, Change{
+			Description: fmt.Sprintf("Missing privilege: %s on *.*", diff),
+			Stmt:        stmt,
+		})
+	}
+	changes = append(changes, diffDynamicGrantOption(expected, actual)...)
+	return append(changes, diffGrantOption(globalKey, expected, actual)...)
+}
+
+// diffLevel returns the changes to the privileges on one database, table or routine,
+// and to its GRANT OPTION.
+func diffLevel(key string, expected, actual *privilegeSet) []Change {
+	var changes []Change
+	diffs := getDiffs(expected.IndividualPrivs[key], actual.IndividualPrivs[key])
+	slices.Sort(diffs)
+	var revoked []string
+	for _, diff := range diffs {
+		if slices.Contains(actual.IndividualPrivs[key], diff) {
+			// A table-level REVOKE already clears column privileges of the same type.
+			// Diffs are sorted, so "Select" is handled before "Select (`a`)".
+			if base, _, isColumn := strings.Cut(diff, " ("); isColumn && slices.Contains(revoked, base) {
+				continue
+			}
+			revoked = append(revoked, diff)
+			changes = append(changes, Change{
+				Description: fmt.Sprintf("Has extra privilege: %s on %s", diff, key),
+				Stmt:        fmt.Sprintf("REVOKE %s ON %s FROM %s", diff, key, expected.User),
+			})
 		} else {
 			changes = append(changes, Change{
-				Description: fmt.Sprintf("Missing privilege: %s on *.*", diff),
-				Stmt:        "GRANT " + diff + " ON *.* TO " + expected.User,
+				Description: fmt.Sprintf("Missing privilege: %s on %s", diff, key),
+				Stmt:        fmt.Sprintf("GRANT %s ON %s TO %s", diff, key, expected.User),
 			})
 		}
 	}
+	changes = append(changes, regrantColumns(key, revoked, expected.IndividualPrivs[key], actual.IndividualPrivs[key], expected.User)...)
+	return append(changes, diffGrantOption(key, expected, actual)...)
+}
 
-	// Compare individual privileges
-	keys := sortedKeys(expected.IndividualPrivs, actual.IndividualPrivs)
-	for _, key := range keys {
-		diffs = getDiffs(expected.IndividualPrivs[key], actual.IndividualPrivs[key])
-		slices.Sort(diffs)
-		var revoked []string
-		for _, diff := range diffs {
-			if slices.Contains(actual.IndividualPrivs[key], diff) {
-				// A table-level REVOKE already clears column privileges of the same type.
-				// Diffs are sorted, so "Select" is handled before "Select (`a`)".
-				if base, _, isColumn := strings.Cut(diff, " ("); isColumn && slices.Contains(revoked, base) {
-					continue
-				}
-				revoked = append(revoked, diff)
-				changes = append(changes, Change{
-					Description: fmt.Sprintf("Has extra privilege: %s on %s", diff, key),
-					Stmt:        fmt.Sprintf("REVOKE %s ON %s FROM %s", diff, key, expected.User),
-				})
-			} else {
-				changes = append(changes, Change{
-					Description: fmt.Sprintf("Missing privilege: %s on %s", diff, key),
-					Stmt:        fmt.Sprintf("GRANT %s ON %s TO %s", diff, key, expected.User),
-				})
-			}
-		}
-		changes = append(changes, regrantColumns(key, revoked, expected.IndividualPrivs[key], actual.IndividualPrivs[key], expected.User)...)
+// diffGrantOption returns the change to GRANT OPTION for the static privileges at one
+// level. GRANT USAGE ... WITH GRANT OPTION and REVOKE GRANT OPTION change only that
+// flag: they leave the privileges and the dynamic privileges' GRANT OPTION as they are.
+func diffGrantOption(key string, expected, actual *privilegeSet) []Change {
+	want, has := expected.GrantOption[key], actual.GrantOption[key]
+	switch {
+	case want && !has:
+		return []Change{{
+			Description: "Missing grant option on " + key,
+			Stmt:        fmt.Sprintf("GRANT USAGE ON %s TO %s WITH GRANT OPTION", key, expected.User),
+		}}
+	case has && !want:
+		return []Change{{
+			Description: "Has extra grant option on " + key,
+			Stmt:        fmt.Sprintf("REVOKE GRANT OPTION ON %s FROM %s", key, expected.User),
+		}}
+	default:
+		return nil
 	}
+}
 
-	// Compare roles
-	diffs = getDiffs(expected.Roles, actual.Roles)
+// diffDynamicGrantOption returns the changes to GRANT OPTION for dynamic privileges that
+// both sets hold. Privileges that only one set holds are granted or revoked whole by
+// diffGlobal. MySQL cannot revoke GRANT OPTION from one dynamic privilege, and REVOKE
+// GRANT OPTION ON *.* leaves it on all of them, so the privilege is revoked and granted
+// again without it.
+func diffDynamicGrantOption(expected, actual *privilegeSet) []Change {
+	var changes []Change
+	diffs := getDiffs(expected.GrantableDynamic, actual.GrantableDynamic)
+	slices.Sort(diffs)
+	for _, diff := range diffs {
+		if !slices.Contains(expected.GlobalPrivs, diff) || !slices.Contains(actual.GlobalPrivs, diff) {
+			continue
+		}
+		if slices.Contains(expected.GrantableDynamic, diff) {
+			changes = append(changes, Change{
+				Description: fmt.Sprintf("Missing grant option: %s on *.*", diff),
+				Stmt:        "GRANT " + diff + " ON *.* TO " + expected.User + " WITH GRANT OPTION",
+			})
+			continue
+		}
+		changes = append(changes, Change{
+			Description: fmt.Sprintf("Has extra grant option: %s on *.*", diff),
+			Stmt:        "REVOKE " + diff + " ON *.* FROM " + expected.User,
+		}, Change{
+			Description: fmt.Sprintf("Privilege removed to clear its grant option: %s on *.*", diff),
+			Stmt:        "GRANT " + diff + " ON *.* TO " + expected.User,
+		})
+	}
+	return changes
+}
+
+// diffRoles returns the role grants and revokes.
+func diffRoles(expected, actual *privilegeSet) []Change {
+	var changes []Change
+	diffs := getDiffs(expected.Roles, actual.Roles)
 	slices.Sort(diffs)
 	for _, diff := range diffs {
 		if slices.Contains(actual.Roles, diff) {
@@ -120,13 +202,15 @@ func Diff(expectedStr, actualStr []string) ([]Change, error) {
 			})
 		}
 	}
-	return changes, nil
+	return changes
 }
 
 func extractPrivs(privs []string) (*privilegeSet, error) {
 	p := parser.New()
-	ps := &privilegeSet{}
-	ps.IndividualPrivs = make(map[string][]string)
+	ps := &privilegeSet{
+		IndividualPrivs: make(map[string][]string),
+		GrantOption:     make(map[string]bool),
+	}
 	stmtNodes, _, err := p.Parse(strings.Join(privs, ";"), "", "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse privileges: %w", err)
@@ -147,38 +231,18 @@ func extractPrivs(privs []string) (*privilegeSet, error) {
 			if err := validateGrant(grantStmt); err != nil {
 				return nil, fmt.Errorf("%w: %s", err, ps.User)
 			}
+			key, err := levelKey(grantStmt)
+			if err != nil {
+				return nil, err
+			}
+			ps.recordGrantOption(key, grantStmt)
 			if !slices.ContainsFunc(grantStmt.Privs, isNotUsage) {
 				continue // ignore USAGE
 			}
-			// Add the privileges to the ps struct
-
-			// ON TABLE db.t is the same grant as ON db.t, so only functions and procedures
-			// get their own key.
-			if grantStmt.ObjectType != ast.ObjectTypeNone && grantStmt.ObjectType != ast.ObjectTypeTable {
-				// These are of the form GRANT EXECUTE ON PROCEDURE `db`.`proc` TO `user`@`host`
-				// See "The object_type clause", https://dev.mysql.com/doc/refman/8.0/en/grant.html#grant-routine-privileges
-				// The parser uses Level.TableName for these even though they're not necessarily tables
-				// Routine names are case-insensitive in MySQL; database names are not always.
-				routine := strings.ToLower(grantStmt.Level.TableName)
-				key := fmt.Sprintf("%s %s.%s", objectTypeToString(grantStmt.ObjectType), quoteIdent(grantStmt.Level.DBName), quoteIdent(routine))
-				ps.IndividualPrivs[key] = append(ps.IndividualPrivs[key], extractPrivsFromElem(grantStmt.Privs)...)
-				// Because the grant is on a specific object, we don't have to worry about the grant "level", so we're done with this grant
-				continue
-			}
-
-			switch grantStmt.Level.Level {
-			case ast.GrantLevelGlobal:
+			if key == globalKey {
 				ps.GlobalPrivs = append(ps.GlobalPrivs, extractPrivsFromElem(grantStmt.Privs)...)
-			case ast.GrantLevelDB:
-				key := quoteIdent(grantStmt.Level.DBName) + ".*"
+			} else {
 				ps.IndividualPrivs[key] = append(ps.IndividualPrivs[key], extractPrivsFromElem(grantStmt.Privs)...)
-			case ast.GrantLevelTable:
-				key := quoteIdent(grantStmt.Level.DBName) + "." + quoteIdent(grantStmt.Level.TableName)
-				ps.IndividualPrivs[key] = append(ps.IndividualPrivs[key], extractPrivsFromElem(grantStmt.Privs)...)
-			case ast.GrantLevelNone:
-				fallthrough
-			default:
-				return nil, fmt.Errorf("unknown grant level: %v", grantStmt.Level.Level)
 			}
 		case *ast.GrantRoleStmt:
 			// Check for multiple users
@@ -205,12 +269,71 @@ func extractPrivs(privs []string) (*privilegeSet, error) {
 	return ps, nil
 }
 
+// levelKey returns the key that a grant's privileges and GRANT OPTION are recorded
+// under: globalKey, `db`.*, `db`.`t`, or the routine type and name.
+func levelKey(grantStmt *ast.GrantStmt) (string, error) {
+	// ON TABLE db.t is the same grant as ON db.t, so only functions and procedures
+	// get their own key.
+	if grantStmt.ObjectType != ast.ObjectTypeNone && grantStmt.ObjectType != ast.ObjectTypeTable {
+		// These are of the form GRANT EXECUTE ON PROCEDURE `db`.`proc` TO `user`@`host`
+		// See "The object_type clause", https://dev.mysql.com/doc/refman/8.0/en/grant.html#grant-routine-privileges
+		// The parser uses Level.TableName for these even though they're not necessarily tables
+		// Routine names are case-insensitive in MySQL; database names are not always.
+		routine := strings.ToLower(grantStmt.Level.TableName)
+		return fmt.Sprintf("%s %s.%s", objectTypeToString(grantStmt.ObjectType), quoteIdent(grantStmt.Level.DBName), quoteIdent(routine)), nil
+	}
+	switch grantStmt.Level.Level {
+	case ast.GrantLevelGlobal:
+		return globalKey, nil
+	case ast.GrantLevelDB:
+		return quoteIdent(grantStmt.Level.DBName) + ".*", nil
+	case ast.GrantLevelTable:
+		return quoteIdent(grantStmt.Level.DBName) + "." + quoteIdent(grantStmt.Level.TableName), nil
+	case ast.GrantLevelNone:
+		fallthrough
+	default:
+		return "", fmt.Errorf("unknown grant level: %v", grantStmt.Level.Level)
+	}
+}
+
+// recordGrantOption records what WITH GRANT OPTION gives the account. MySQL applies it
+// to all static privileges at the level when the grant lists any static privilege, USAGE
+// included, and to each dynamic privilege that the grant lists. Dynamic privileges that
+// the account already holds keep their own setting.
+func (ps *privilegeSet) recordGrantOption(key string, grantStmt *ast.GrantStmt) {
+	if !grantStmt.WithGrant {
+		return
+	}
+	if slices.ContainsFunc(grantStmt.Privs, isStatic) {
+		ps.GrantOption[key] = true
+		if _, ok := ps.IndividualPrivs[key]; !ok && key != globalKey {
+			ps.IndividualPrivs[key] = nil // so that Diff visits a level that has only GRANT OPTION
+		}
+	}
+	// Dynamic privileges exist only at the global level.
+	if key == globalKey {
+		ps.GrantableDynamic = append(ps.GrantableDynamic, dynamicPrivNames(grantStmt.Privs)...)
+	}
+}
+
+// dynamicPrivNames returns the names of the dynamic privileges in a grant.
+func dynamicPrivNames(privs []*ast.PrivElem) []string {
+	var names []string
+	for _, p := range privs {
+		if !isStatic(p) {
+			names = append(names, privName(p))
+		}
+	}
+	return names
+}
+
 // validateGrant rejects grants that Diff cannot represent as a set of privilege names.
 func validateGrant(grantStmt *ast.GrantStmt) error {
-	// GRANT OPTION applies to every privilege the account holds at that level, so it
-	// cannot be granted or revoked as one more privilege in the list.
-	if grantStmt.WithGrant || slices.ContainsFunc(grantStmt.Privs, func(p *ast.PrivElem) bool { return p.Priv == mysql.GrantPriv }) {
-		return errors.New("GRANT OPTION is not supported")
+	// GRANT GRANT OPTION ON *.* also gives GRANT OPTION on every dynamic privilege the
+	// account holds when it runs, so its result depends on the order of the grants.
+	// WITH GRANT OPTION says which privileges it applies to.
+	if slices.ContainsFunc(grantStmt.Privs, func(p *ast.PrivElem) bool { return p.Priv == mysql.GrantPriv }) {
+		return errors.New("GRANT OPTION in the privilege list is not supported, use WITH GRANT OPTION")
 	}
 	// ALL stands for a set of privileges that depends on the grant level and the
 	// MySQL version. Diffing it as one privilege would produce GRANT ALL followed by
@@ -227,6 +350,22 @@ func validateGrant(grantStmt *ast.GrantStmt) error {
 
 func isNotUsage(p *ast.PrivElem) bool {
 	return p.Priv != mysql.UsagePriv
+}
+
+// isStatic reports whether a privilege is one of MySQL's static privileges. The parser
+// keeps the dynamic privileges, such as CONNECTION_ADMIN, as ExtendedPriv.
+func isStatic(p *ast.PrivElem) bool {
+	return p.Priv != mysql.ExtendedPriv
+}
+
+// privName returns a privilege's name as Diff compares it. Dynamic privileges have no
+// enum value, so the parser keeps their name as written. MySQL reports them
+// upper-cased, so they are compared that way.
+func privName(p *ast.PrivElem) string {
+	if !isStatic(p) {
+		return strings.ToUpper(p.Name)
+	}
+	return p.Priv.String()
 }
 
 // regrantColumns returns the grants that restore column privileges which a
@@ -285,14 +424,9 @@ func extractPrivsFromElem(privs []*ast.PrivElem) []string {
 		if !isNotUsage(priv) {
 			continue // USAGE means "no privileges", so it is never granted or revoked
 		}
-		privName := priv.Priv.String()
-		if privName == "" {
-			// Dynamic privileges such as SHOW_ROUTINE have no enum value; the parser keeps
-			// their name as written. MySQL reports them upper-cased, so compare them that way.
-			privName = strings.ToUpper(priv.Name)
-		}
+		name := privName(priv)
 		if len(priv.Cols) == 0 {
-			privStrs = append(privStrs, privName)
+			privStrs = append(privStrs, name)
 			continue
 		}
 		// A column-level privilege becomes one entry per column, such as "Select (`a`)",
@@ -300,7 +434,7 @@ func extractPrivsFromElem(privs []*ast.PrivElem) []string {
 		// would turn (a, b) -> (a, c) into a grant of (a, b) and a revoke of (a, c), which
 		// removes a. Names are lower-cased because MySQL column names are case-insensitive.
 		for _, col := range priv.Cols {
-			privStrs = append(privStrs, privName+" ("+quoteIdent(col.Name.L)+")")
+			privStrs = append(privStrs, name+" ("+quoteIdent(col.Name.L)+")")
 		}
 	}
 	return privStrs
