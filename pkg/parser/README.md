@@ -152,7 +152,9 @@ static privileges, and once per dynamic privilege. A missing level flag is
 added with `GRANT USAGE ... WITH GRANT OPTION`, and an extra one is removed
 with `REVOKE GRANT OPTION`; neither changes the dynamic privileges. MySQL
 cannot remove `GRANT OPTION` from one dynamic privilege, so that privilege
-is revoked and granted again without it.
+is revoked and granted again without it. Apply the returned statements
+together and in order: between the `REVOKE` and the `GRANT`, the account
+does not have that privilege.
 
 It returns an error for grants it cannot diff as a list of privileges:
 `ALL PRIVILEGES` (what `ALL` covers depends on the grant level and the

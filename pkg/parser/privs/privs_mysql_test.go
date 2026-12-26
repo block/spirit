@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/require"
@@ -17,15 +16,9 @@ import (
 // a second Diff against SHOW GRANTS finds nothing. It covers how MySQL stores GRANT
 // OPTION: once per level for static privileges and once per dynamic privilege.
 func TestDiffConvergesOnMySQL(t *testing.T) {
-	db := openRoot(t)
-	execAll(t.Context(), t, db,
-		"DROP DATABASE IF EXISTS privs_diff_test",
-		"CREATE DATABASE privs_diff_test",
-		"CREATE TABLE privs_diff_test.t (a INT, b INT)",
-		"CREATE PROCEDURE privs_diff_test.p() SELECT 1",
-	)
-	// Cleanup runs after t.Context() is canceled.
-	t.Cleanup(func() { execAll(context.Background(), t, db, "DROP DATABASE IF EXISTS privs_diff_test") })
+	// Root can grant dynamic privileges WITH GRANT OPTION.
+	db := testutils.OpenAsRoot(t)
+	createDiffTestDatabase(t, db)
 
 	tests := []struct {
 		name     string
@@ -40,6 +33,22 @@ func TestDiffConvergesOnMySQL(t *testing.T) {
 			name:     "grant option is added to held static and dynamic privileges",
 			start:    []string{"GRANT SELECT, CONNECTION_ADMIN ON *.* TO privs_diff_user"},
 			expected: []string{"GRANT SELECT, CONNECTION_ADMIN ON *.* TO `privs_diff_user` WITH GRANT OPTION"},
+		},
+		{
+			name:  "a global grant option does not flag a held dynamic privilege",
+			start: []string{"GRANT SELECT, CONNECTION_ADMIN ON *.* TO privs_diff_user"},
+			expected: []string{
+				"GRANT SELECT ON *.* TO `privs_diff_user` WITH GRANT OPTION",
+				"GRANT CONNECTION_ADMIN ON *.* TO `privs_diff_user`",
+			},
+		},
+		{
+			name:  "a dynamic privilege's grant option does not flag the static privileges",
+			start: []string{"GRANT SELECT, CONNECTION_ADMIN ON *.* TO privs_diff_user"},
+			expected: []string{
+				"GRANT SELECT ON *.* TO `privs_diff_user`",
+				"GRANT CONNECTION_ADMIN ON *.* TO `privs_diff_user` WITH GRANT OPTION",
+			},
 		},
 		{
 			name:  "grant option is removed from a dynamic privilege only",
@@ -68,6 +77,11 @@ func TestDiffConvergesOnMySQL(t *testing.T) {
 			expected: []string{"GRANT SELECT (a), INSERT ON `privs_diff_test`.`t` TO `privs_diff_user` WITH GRANT OPTION"},
 		},
 		{
+			name:     "a procedure gains its grant option",
+			start:    []string{"GRANT EXECUTE ON PROCEDURE privs_diff_test.p TO privs_diff_user"},
+			expected: []string{"GRANT EXECUTE ON PROCEDURE `privs_diff_test`.`p` TO `privs_diff_user` WITH GRANT OPTION"},
+		},
+		{
 			name:     "a procedure loses its grant option",
 			start:    []string{"GRANT EXECUTE ON PROCEDURE privs_diff_test.p TO privs_diff_user WITH GRANT OPTION"},
 			expected: []string{"GRANT EXECUTE ON PROCEDURE `privs_diff_test`.`p` TO `privs_diff_user`"},
@@ -78,33 +92,40 @@ func TestDiffConvergesOnMySQL(t *testing.T) {
 			execAll(t.Context(), t, db, "DROP USER IF EXISTS privs_diff_user", "CREATE USER privs_diff_user")
 			t.Cleanup(func() { execAll(context.Background(), t, db, "DROP USER IF EXISTS privs_diff_user") })
 			execAll(t.Context(), t, db, tt.start...)
-
-			changes, err := Diff(tt.expected, showGrants(t, db))
-			require.NoError(t, err)
-			require.NotEmpty(t, changes)
-			for _, c := range changes {
-				_, err := db.ExecContext(t.Context(), c.Stmt)
-				require.NoError(t, err, c.Stmt)
-			}
-
-			changes, err = Diff(tt.expected, showGrants(t, db))
-			require.NoError(t, err)
-			require.Empty(t, changes)
+			requireConverges(t, db, tt.expected)
 		})
 	}
 }
 
-// openRoot connects as root, which can grant dynamic privileges WITH GRANT OPTION.
-// CI gives root the same password as the test user.
-func openRoot(t *testing.T) *sql.DB {
+// createDiffTestDatabase creates a database with a table and a procedure to grant on.
+func createDiffTestDatabase(t *testing.T, db *sql.DB) {
 	t.Helper()
-	cfg, err := mysql.ParseDSN(testutils.DSN())
+	execAll(t.Context(), t, db,
+		"DROP DATABASE IF EXISTS privs_diff_test",
+		"CREATE DATABASE privs_diff_test",
+		"CREATE TABLE privs_diff_test.t (a INT, b INT)",
+		"CREATE PROCEDURE privs_diff_test.p() SELECT 1",
+	)
+	// Cleanup runs after t.Context() is canceled.
+	t.Cleanup(func() { execAll(context.Background(), t, db, "DROP DATABASE IF EXISTS privs_diff_test") })
+}
+
+// requireConverges applies the changes Diff returns, in order, and checks that a second
+// Diff finds nothing. It fails if the first Diff finds nothing, so every case exercises
+// at least one statement.
+func requireConverges(t *testing.T, db *sql.DB, expected []string) {
+	t.Helper()
+	changes, err := Diff(expected, showGrants(t, db))
 	require.NoError(t, err)
-	cfg.User = "root"
-	db, err := sql.Open("block-mysql", cfg.FormatDSN())
+	require.NotEmpty(t, changes)
+	for _, c := range changes {
+		_, err := db.ExecContext(t.Context(), c.Stmt)
+		require.NoError(t, err, c.Stmt)
+	}
+
+	changes, err = Diff(expected, showGrants(t, db))
 	require.NoError(t, err)
-	t.Cleanup(func() { utils.CloseAndLog(db) })
-	return db
+	require.Empty(t, changes)
 }
 
 func execAll(ctx context.Context, t *testing.T, db *sql.DB, stmts ...string) {

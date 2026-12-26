@@ -44,8 +44,10 @@ func (ps *privilegeSet) sort() {
 	sort.Strings(ps.GrantableDynamic)
 }
 
-// Change is one difference between the expected and actual privileges, with the
-// GRANT or REVOKE statement that removes it.
+// Change is one GRANT or REVOKE statement that moves the actual privileges toward the
+// expected ones. Apply all the changes Diff returns, in order: to clear GRANT OPTION
+// from a dynamic privilege, Diff revokes the privilege and then grants it again, and
+// the account lacks the privilege until the second statement runs.
 type Change struct {
 	Description string
 	Stmt        string // SQL statement to apply this change

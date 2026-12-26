@@ -287,11 +287,7 @@ func RunSQLInDatabase(t *testing.T, dbName, stmt string) {
 // CREATE VIEW or CREATE ROUTINE (compose/bootstrap.sql lists its grants).
 func RunSQLInDatabaseAsRoot(t *testing.T, dbName, stmt string) {
 	t.Helper()
-	cfg, err := mysql.ParseDSN(DSN())
-	require.NoError(t, err)
-	cfg.User = "root"
-	cfg.DBName = dbName
-	rootDSN := cfg.FormatDSN()
+	rootDSN := rootDSNForDatabase(t, dbName)
 	db, err := openBounded(rootDSN)
 	require.NoError(t, err)
 	defer func() {
@@ -299,6 +295,31 @@ func RunSQLInDatabaseAsRoot(t *testing.T, dbName, stmt string) {
 	}()
 	// Might be run in cleanup, use Background context
 	require.NoError(t, execBounded(context.Background(), db, rootDSN, stmt))
+}
+
+// OpenAsRoot opens a connection as the root user, with the password from
+// MYSQL_DSN. Use it for statements the test user is not granted, such as
+// granting dynamic privileges WITH GRANT OPTION. The connection is closed
+// when the test finishes.
+func OpenAsRoot(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := openBounded(rootDSNForDatabase(t, ""))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	return db
+}
+
+// rootDSNForDatabase returns MYSQL_DSN with the user set to root. CI gives
+// root and the test user the same password.
+func rootDSNForDatabase(t *testing.T, dbName string) string {
+	t.Helper()
+	cfg, err := mysql.ParseDSN(DSN())
+	require.NoError(t, err)
+	cfg.User = "root"
+	cfg.DBName = dbName
+	return cfg.FormatDSN()
 }
 
 func RunSQL(t *testing.T, stmt string) {
