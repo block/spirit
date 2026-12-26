@@ -942,11 +942,6 @@ func (c *LocklessChecker) passInterval(continuous bool) time.Duration {
 	return c.cfg.RetryDelay
 }
 
-// resetRunCounters clears the counters a run owns. Sequential runs each start
-// from nothing, so a retried attempt does not inherit the counts of the attempt
-// that failed. The first-clean-pass signal is deliberately not reset: it
-// records something that happened to this table, not to one run, and a caller
-// may already be waiting on the channel.
 // recordRepairFailure latches a failed repair, unless the repair failed only
 // because the run was cancelled.
 func (c *LocklessChecker) recordRepairFailure(err error) {
@@ -955,6 +950,11 @@ func (c *LocklessChecker) recordRepairFailure(err error) {
 	}
 }
 
+// resetRunCounters clears the counters a run owns. Sequential runs each start
+// from nothing, so a retried attempt does not inherit the counts of the attempt
+// that failed. The first-clean-pass signal is deliberately not reset: it
+// records something that happened to this table, not to one run, and a caller
+// may already be waiting on the channel.
 func (c *LocklessChecker) resetRunCounters() {
 	c.passesCompleted.Store(0)
 	c.currentPass.Store(0)
