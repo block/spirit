@@ -465,9 +465,13 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 		// On new hosts, remove secondary indexes from CREATE TABLE
 		// We don't have to track what these indexes were: we'll just recreate them later
 		// from the source table.
+		var referenced [][]string
 		if r.newHosts {
 			var err error
-			createStmt, err = statement.RemoveSecondaryIndexes(createStmt)
+			if referenced, err = r.referencedColumns(ctx, t.TableName); err != nil {
+				return fmt.Errorf("failed to read the foreign keys that reference table %s: %w", t.TableName, err)
+			}
+			createStmt, err = statement.RemoveSecondaryIndexes(createStmt, referenced...)
 			if err != nil {
 				return fmt.Errorf("failed to remove secondary indexes from CREATE TABLE for %s: %w", t.TableName, err)
 			}
@@ -488,7 +492,7 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 					"target", i,
 					"database", target.Config.DBName)
 				if r.newHosts {
-					if err := r.deferExistingIndexes(ctx, i, t.TableName); err != nil {
+					if err := r.deferExistingIndexes(ctx, i, t.TableName, referenced); err != nil {
 						return err
 					}
 				}
@@ -513,6 +517,43 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 	return nil
 }
 
+// referencedColumns returns the columns of tableName that each foreign key on
+// the source or a target references. The table must keep an index on them.
+func (r *Runner) referencedColumns(ctx context.Context, tableName string) ([][]string, error) {
+	var referenced [][]string
+	read := func(db *sql.DB, schema string) error {
+		rows, err := db.QueryContext(ctx, `SELECT REFERENCED_COLUMN_NAME, ORDINAL_POSITION
+			FROM information_schema.KEY_COLUMN_USAGE
+			WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ?
+			ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`, schema, tableName)
+		if err != nil {
+			return err
+		}
+		defer utils.CloseAndLog(rows)
+		for rows.Next() {
+			var column string
+			var position int
+			if err := rows.Scan(&column, &position); err != nil {
+				return err
+			}
+			if position == 1 {
+				referenced = append(referenced, nil)
+			}
+			referenced[len(referenced)-1] = append(referenced[len(referenced)-1], column)
+		}
+		return rows.Err()
+	}
+	if err := read(r.sources[0].db, r.sources[0].config.DBName); err != nil {
+		return nil, err
+	}
+	for _, target := range r.targets {
+		if err := read(target.DB, target.Config.DBName); err != nil {
+			return nil, err
+		}
+	}
+	return referenced, nil
+}
+
 // deferExistingIndexes drops the deferrable secondary indexes from a target
 // table that already exists when a fresh move starts
 // (statement.DropDeferrableSecondaryIndexes), such as one pre-created by a
@@ -520,13 +561,13 @@ func (r *Runner) createTargetTables(ctx context.Context) error {
 // the source before the checksum, and the target_state check accepts the
 // table without them if the move stops before its first checkpoint. A resume
 // never calls it (see resumeFromCheckpoint).
-func (r *Runner) deferExistingIndexes(ctx context.Context, targetIndex int, tableName string) error {
+func (r *Runner) deferExistingIndexes(ctx context.Context, targetIndex int, tableName string, referenced [][]string) error {
 	target := r.targets[targetIndex]
 	var name, createStmt string
 	if err := target.DB.QueryRowContext(ctx, "SHOW CREATE TABLE "+sqlescape.EscapeIdentifier(tableName)).Scan(&name, &createStmt); err != nil {
 		return fmt.Errorf("failed to read table %s on target %d: %w", tableName, targetIndex, err)
 	}
-	alter, err := statement.DropDeferrableSecondaryIndexes(createStmt, tableName)
+	alter, err := statement.DropDeferrableSecondaryIndexes(createStmt, tableName, referenced...)
 	if err != nil {
 		return fmt.Errorf("failed to defer the secondary indexes of table %s on target %d: %w", tableName, targetIndex, err)
 	}

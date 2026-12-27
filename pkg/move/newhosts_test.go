@@ -292,3 +292,108 @@ func TestMoveResumeRestoresDeferredIndexes(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM resume_restore_dst.items").Scan(&count))
 	require.Equal(t, 3, count)
 }
+
+// foreignKeyDSN returns the DSN of schema. MySQL 8.4 and later refuse a foreign
+// key that references a non-unique key unless restrict_fk_on_non_standard_key
+// is off, so the DSN turns it off where it exists.
+func foreignKeyDSN(t *testing.T, schema string) string {
+	t.Helper()
+	cfg, err := mysql.ParseDSN(testutils.DSN())
+	require.NoError(t, err)
+	cfg.DBName = schema
+	db, err := sql.Open("block-mysql", testutils.DSN())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	var restrictable int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT COUNT(*) FROM performance_schema.session_variables WHERE VARIABLE_NAME = 'restrict_fk_on_non_standard_key'").Scan(&restrictable))
+	if restrictable > 0 {
+		if cfg.Params == nil {
+			cfg.Params = map[string]string{}
+		}
+		cfg.Params["restrict_fk_on_non_standard_key"] = "OFF"
+	}
+	return cfg.FormatDSN()
+}
+
+// foreignKeySchemas creates an empty source and target schema and runs the
+// given statements in each. It returns the source and target DSNs.
+func foreignKeySchemas(t *testing.T, srcName, dstName string, source, target []string) (string, string) {
+	t.Helper()
+	dsns := map[string]string{}
+	for name, stmts := range map[string][]string{srcName: source, dstName: target} {
+		testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+name)
+		testutils.RunSQL(t, "CREATE DATABASE "+name)
+		t.Cleanup(func() { testutils.RunSQL(t, "DROP DATABASE IF EXISTS "+name) })
+		dsns[name] = foreignKeyDSN(t, name)
+		db, err := sql.Open("block-mysql", dsns[name])
+		require.NoError(t, err)
+		for _, stmt := range stmts {
+			_, err := db.ExecContext(t.Context(), stmt)
+			require.NoError(t, err)
+		}
+		require.NoError(t, db.Close())
+	}
+	return dsns[srcName], dsns[dstName]
+}
+
+// setupForeignKeyMove runs a move to new hosts up to the start of its copy,
+// which creates the target tables or defers the indexes of existing ones.
+func setupForeignKeyMove(t *testing.T, sourceDSN, targetDSN string, tables ...string) error {
+	t.Helper()
+	r, ctx := buildTestRunner(t, &Move{
+		SourceDSN:     sourceDSN,
+		TargetDSN:     targetDSN,
+		SourceTables:  tables,
+		Common:        flags.Common{Threads: 1, WriteThreads: 1},
+		userDataBytes: fixedServerData(true),
+	})
+	defer closeTestRunner(t, r)
+	require.NoError(t, r.setupDiscovery(ctx))
+	return r.setupUnderLocks(ctx)
+}
+
+const (
+	fkParentDDL = "CREATE TABLE items (id INT NOT NULL PRIMARY KEY, code INT NOT NULL, a INT, KEY code_idx (code), KEY a_idx (a))"
+	fkChildDDL  = "CREATE TABLE orders (id INT NOT NULL PRIMARY KEY, code INT, KEY code_fk (code), CONSTRAINT orders_items FOREIGN KEY (code) REFERENCES items (code))"
+)
+
+// On new hosts a parent table keeps the index a foreign key references,
+// whether the move creates the tables or finds them on the target, and whether
+// or not the child table is part of the move.
+func TestMoveKeepsIndexesForeignKeysReference(t *testing.T) {
+	t.Parallel()
+	both := []string{fkParentDDL, fkChildDDL}
+	for _, tc := range []struct {
+		name           string
+		source, target []string
+		tables         []string
+	}{
+		{"fresh", both, nil, nil},
+		{"precreated", both, both, nil},
+		{"child_only_on_target", []string{fkParentDDL}, both, []string{"items"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := "fk_parent_" + tc.name + "_dst"
+			sourceDSN, targetDSN := foreignKeySchemas(t, "fk_parent_"+tc.name+"_src", dst, tc.source, tc.target)
+			require.NoError(t, setupForeignKeyMove(t, sourceDSN, targetDSN, tc.tables...))
+			require.Equal(t, []string{"PRIMARY", "code_idx"}, targetIndexes(t, dst),
+				"the referenced index stays; the other regular index is deferred")
+		})
+	}
+}
+
+// The move creates tables in name order with foreign_key_checks on, so on a
+// fresh target a child that sorts before its parent fails to create, loudly and
+// before any row is copied. This does not depend on index deferral.
+func TestMoveChildSortsBeforeParent(t *testing.T) {
+	t.Parallel()
+	sourceDSN, targetDSN := foreignKeySchemas(t, "fk_order_src", "fk_order_dst", []string{
+		fkParentDDL,
+		"CREATE TABLE children (id INT NOT NULL PRIMARY KEY, item_id INT, CONSTRAINT children_items FOREIGN KEY (item_id) REFERENCES items (id))",
+	}, nil)
+	err := setupForeignKeyMove(t, sourceDSN, targetDSN)
+	var mysqlErr *mysql.MySQLError
+	require.ErrorAs(t, err, &mysqlErr)
+	require.Equal(t, uint16(1824), mysqlErr.Number, "failed to open the referenced table")
+}

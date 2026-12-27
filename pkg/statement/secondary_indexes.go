@@ -2,6 +2,7 @@ package statement
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
@@ -16,8 +17,10 @@ import (
 // RemoveSecondaryIndexes takes a CREATE TABLE statement and returns a modified version
 // without secondary indexes (regular INDEX only). PRIMARY KEY, UNIQUE, and FULLTEXT
 // indexes are preserved, as is an index needed to support AUTO_INCREMENT.
-func RemoveSecondaryIndexes(createStmt string) (string, error) {
-	return removeSecondaryIndexes(createStmt, true)
+// referenced holds the column lists that other tables' foreign keys reference
+// on this table; an index that supports one of them is preserved too.
+func RemoveSecondaryIndexes(createStmt string, referenced ...[]string) (string, error) {
+	return removeSecondaryIndexes(createStmt, true, referenced...)
 }
 
 // RemoveSecondaryIndexesForComparison removes every regular index, including
@@ -32,13 +35,13 @@ func RemoveSecondaryIndexesForComparison(createStmt string) (string, error) {
 // exists, such as one pre-created by a declarative schema workflow, the same
 // way RemoveSecondaryIndexes defers them for a table about to be created.
 // createStmt should come from SHOW CREATE TABLE, which names every index.
-func DropDeferrableSecondaryIndexes(createStmt, tableName string) (string, error) {
+func DropDeferrableSecondaryIndexes(createStmt, tableName string, referenced ...[]string) (string, error) {
 	ct, err := ParseCreateTable(createStmt)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse CREATE TABLE: %w", err)
 	}
 	var clauses []string
-	for _, constraint := range deferrableIndexes(ct, true) {
+	for _, constraint := range deferrableIndexes(ct, true, referenced...) {
 		if constraint.Name == "" {
 			return "", fmt.Errorf("cannot drop an unnamed index from %s", tableName)
 		}
@@ -99,13 +102,13 @@ func RemoveDeferredIndexes(sourceCreate, targetCreate string) (string, error) {
 	return sb.String(), nil
 }
 
-func removeSecondaryIndexes(createStmt string, preserveAutoIncrement bool) (string, error) {
+func removeSecondaryIndexes(createStmt string, preserveAutoIncrement bool, referenced ...[]string) (string, error) {
 	ct, err := ParseCreateTable(createStmt)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse CREATE TABLE: %w", err)
 	}
 	deferred := make(map[*ast.Constraint]bool)
-	for _, constraint := range deferrableIndexes(ct, preserveAutoIncrement) {
+	for _, constraint := range deferrableIndexes(ct, preserveAutoIncrement, referenced...) {
 		deferred[constraint] = true
 	}
 	filteredConstraints := make([]*ast.Constraint, 0)
@@ -131,8 +134,9 @@ func removeSecondaryIndexes(createStmt string, preserveAutoIncrement bool) (stri
 // deferrableIndexes returns ct's regular (non-UNIQUE, non-FULLTEXT,
 // non-SPATIAL) indexes in declaration order, less the one kept to support an
 // AUTO_INCREMENT column when preserveAutoIncrement is set, and less every one
-// that can support a foreign key.
-func deferrableIndexes(ct *CreateTable, preserveAutoIncrement bool) []*ast.Constraint {
+// that can support a foreign key, whether ct's own or one that references the
+// referenced columns of ct.
+func deferrableIndexes(ct *CreateTable, preserveAutoIncrement bool, referenced ...[]string) []*ast.Constraint {
 	// InnoDB requires AUTO_INCREMENT to lead an index. Retained primary
 	// and unique keys can satisfy it; otherwise keep one supporting regular
 	// index. ParseCreateTable canonicalizes inline PRIMARY KEY and UNIQUE clauses.
@@ -170,7 +174,7 @@ func deferrableIndexes(ct *CreateTable, preserveAutoIncrement bool) []*ast.Const
 		if len(constraint.Keys) > 0 && constraint.Keys[0].Column != nil && support[strings.ToLower(constraint.Keys[0].Column.Name.O)] == constraint {
 			continue
 		}
-		if supportsForeignKey(ct, constraint) {
+		if supportsForeignKey(ct, constraint) || supportsReference(ct, constraint, referenced) {
 			continue
 		}
 		deferrable = append(deferrable, constraint)
@@ -202,6 +206,34 @@ func supportsForeignKey(ct *CreateTable, index *ast.Constraint) bool {
 		}
 	}
 	return false
+}
+
+// supportsReference reports whether index's leading columns are one of the
+// referenced column lists, in order. InnoDB requires such an index on the
+// parent table of a foreign key (errors 1822 and 1553). There it also counts
+// the primary key columns it appends to every secondary index.
+func supportsReference(ct *CreateTable, index *ast.Constraint, referenced [][]string) bool {
+	var columns []string
+	for _, key := range index.Keys {
+		name := "" // an expression matches no column
+		if key.Column != nil {
+			name = key.Column.Name.L
+		}
+		columns = append(columns, name)
+	}
+	for _, primary := range ct.GetIndexes() {
+		if primary.Type != "PRIMARY KEY" {
+			continue
+		}
+		for _, column := range primary.ColumnList {
+			if name := strings.ToLower(column.Name); !slices.Contains(columns, name) {
+				columns = append(columns, name)
+			}
+		}
+	}
+	return slices.ContainsFunc(referenced, func(ref []string) bool {
+		return len(ref) <= len(columns) && slices.EqualFunc(ref, columns[:len(ref)], strings.EqualFold)
+	})
 }
 
 // GetMissingSecondaryIndexes compares two CREATE TABLE statements (source and target)

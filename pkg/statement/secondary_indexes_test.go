@@ -1120,3 +1120,25 @@ func TestGetMissingSecondaryIndexesCastCharsetSpelling(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, out, "LATIN1")
 }
+
+// TestDeferrableIndexesReferenced: an index that supports a foreign key of
+// another table is not deferred.
+func TestDeferrableIndexesReferenced(t *testing.T) {
+	const parent = "CREATE TABLE p (id INT NOT NULL PRIMARY KEY, a INT, b INT, KEY a_idx (a), KEY ab_idx (a, b), KEY b_idx (b))"
+	for _, tc := range []struct {
+		name       string
+		referenced []string
+		drop       string
+	}{
+		{"one column", []string{"A"}, "ALTER TABLE `p` DROP INDEX `b_idx`"},
+		{"two columns", []string{"a", "b"}, "ALTER TABLE `p` DROP INDEX `a_idx`, DROP INDEX `b_idx`"},
+		{"appended primary key column", []string{"b", "id"}, "ALTER TABLE `p` DROP INDEX `a_idx`, DROP INDEX `ab_idx`"},
+		{"primary key", []string{"id"}, "ALTER TABLE `p` DROP INDEX `a_idx`, DROP INDEX `ab_idx`, DROP INDEX `b_idx`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drop, err := DropDeferrableSecondaryIndexes(parent, "p", tc.referenced)
+			require.NoError(t, err)
+			require.Equal(t, tc.drop, drop)
+		})
+	}
+}
