@@ -169,9 +169,11 @@ func TestIsReadWithoutReply(t *testing.T) {
 	require.False(t, isReadWithoutReply(context.Canceled))
 }
 
-func TestFormatStatementSession(t *testing.T) {
-	got := formatStatementSession(42, "test", "Query", 12, "User sleep", "SELECT SLEEP(6)\n")
-	assert.Equal(t, `  id=42 db=test command=Query time=12s state="User sleep" info="SELECT SLEEP(6) "`, got)
+func TestMissingStatementSessionDiagnosticIsInconclusive(t *testing.T) {
+	got := missingStatementSessionDiagnostic(7)
+	assert.Contains(t, got, "session 7")
+	assert.Contains(t, got, "inconclusive")
+	assert.Contains(t, got, "performance_schema")
 }
 
 func TestWithStatementDiagnosticsLeavesOtherErrors(t *testing.T) {

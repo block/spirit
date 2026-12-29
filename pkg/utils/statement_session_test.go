@@ -1,0 +1,12 @@
+package utils
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestFormatStatementSession(t *testing.T) {
+	got := FormatStatementSession(42, "test", "Query", 12, "User sleep", "SELECT SLEEP(6)\n")
+	assert.Equal(t, `  id=42 db=test command=Query time=12s state="User sleep" info="SELECT SLEEP(6) "`, got)
+}

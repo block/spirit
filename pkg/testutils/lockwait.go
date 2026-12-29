@@ -182,9 +182,9 @@ WHERE ID = ?`
 // describeStatementSession is best effort: a failure to read performance_schema
 // is reported in the text rather than hiding the original error. A session
 // still in the processlist was still known to the server, so its state names
-// what the server was doing with the statement; a missing session means the
-// server had finished or closed it, so the reply was lost or the connection
-// was desynced.
+// what the server was doing with the statement. A missing session cannot be
+// treated as proof that the server finished it: performance_schema may be
+// disabled or not track the session, so the diagnostic says it is inconclusive.
 func describeStatementSession(ctx context.Context, dsn string, sessionID int64) string {
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
@@ -195,17 +195,14 @@ func describeStatementSession(ctx context.Context, dsn string, sessionID int64) 
 	var dbName, command, state, info string
 	err = db.QueryRowContext(ctx, statementSessionQuery, sessionID).Scan(&id, &dbName, &command, &ptime, &state, &info)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Sprintf("  (session %d is not present: the server has finished or closed it, so the reply was lost or the connection was desynced)", sessionID)
+		return missingStatementSessionDiagnostic(sessionID)
 	}
 	if err != nil {
 		return fmt.Sprintf("  (could not read performance_schema.processlist: %v)", err)
 	}
-	return formatStatementSession(id, dbName, command, ptime, state, info)
+	return utils.FormatStatementSession(id, dbName, command, ptime, state, info)
 }
 
-// formatStatementSession renders one processlist row for the failure text on
-// one line. The server truncates info at 1024 bytes.
-func formatStatementSession(id int64, dbName, command string, ptime int64, state, info string) string {
-	info = strings.ReplaceAll(strings.ReplaceAll(info, "\r", " "), "\n", " ")
-	return fmt.Sprintf("  id=%d db=%s command=%s time=%ds state=%q info=%q", id, dbName, command, ptime, state, info)
+func missingStatementSessionDiagnostic(sessionID int64) string {
+	return fmt.Sprintf("  (session %d is not present in performance_schema.processlist; this is inconclusive: the server may have finished or closed it, the reply may have been lost or the connection desynced, or performance_schema may be disabled or not track this session)", sessionID)
 }
