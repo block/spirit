@@ -47,6 +47,8 @@ func ParseQuery(query string) (*ast.SelectStmt, error) {
 // clause alone, so it would move rows these clauses leave out.
 func limitingClause(stmt *ast.SelectStmt) string {
 	switch {
+	case stmt.With != nil:
+		return "WITH"
 	case stmt.Limit != nil:
 		return "LIMIT"
 	case stmt.GroupBy != nil:
