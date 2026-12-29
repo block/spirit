@@ -195,14 +195,10 @@ func describeStatementSession(ctx context.Context, dsn string, sessionID int64) 
 	var dbName, command, state, info string
 	err = db.QueryRowContext(ctx, statementSessionQuery, sessionID).Scan(&id, &dbName, &command, &ptime, &state, &info)
 	if errors.Is(err, sql.ErrNoRows) {
-		return missingStatementSessionDiagnostic(sessionID)
+		return utils.MissingStatementSessionDiagnostic(sessionID)
 	}
 	if err != nil {
 		return fmt.Sprintf("  (could not read performance_schema.processlist: %v)", err)
 	}
 	return utils.FormatStatementSession(id, dbName, command, ptime, state, info)
-}
-
-func missingStatementSessionDiagnostic(sessionID int64) string {
-	return fmt.Sprintf("  (session %d is not present in performance_schema.processlist; this is inconclusive: the server may have finished or closed it, the reply may have been lost or the connection desynced, or performance_schema may be disabled or not track this session)", sessionID)
 }

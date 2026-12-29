@@ -169,13 +169,6 @@ func TestIsReadWithoutReply(t *testing.T) {
 	require.False(t, isReadWithoutReply(context.Canceled))
 }
 
-func TestMissingStatementSessionDiagnosticIsInconclusive(t *testing.T) {
-	got := missingStatementSessionDiagnostic(7)
-	assert.Contains(t, got, "session 7")
-	assert.Contains(t, got, "inconclusive")
-	assert.Contains(t, got, "performance_schema")
-}
-
 func TestWithStatementDiagnosticsLeavesOtherErrors(t *testing.T) {
 	err := errors.New("boom")
 	assert.Equal(t, err, withStatementDiagnostics("u:p@tcp(127.0.0.1:1)/test", "DROP TABLE x", 1, err))
