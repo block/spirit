@@ -27,6 +27,7 @@ func TestParseQuery(t *testing.T) {
 		{query: "SELECT * FROM t1 WHERE id < 10 LIMIT 5", wantErr: "LIMIT clause"},
 		{query: "SELECT id FROM t1 WHERE id < 10 GROUP BY id", wantErr: "GROUP BY clause"},
 		{query: "SELECT * FROM t1 WHERE id < 10 HAVING id > 5", wantErr: "HAVING clause"},
+		{query: "WITH t1 AS (SELECT * FROM t1 WHERE tenant = 5) SELECT * FROM t1 WHERE id < 10", wantErr: "WITH clause"},
 		{query: "SELECT * FROM t1 PARTITION (p0) WHERE id < 10", wantErr: "named partitions"},
 		{query: "SELECT * FROM t1 WHERE id IN (SELECT id FROM t2)", wantErr: "subquery in its WHERE clause"},
 		{query: "SELECT * FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)", wantErr: "subquery in its WHERE clause"},
