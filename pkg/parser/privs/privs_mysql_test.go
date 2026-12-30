@@ -5,8 +5,10 @@ package privs
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 
+	"github.com/block/spirit/pkg/parser/mysql"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/require"
@@ -86,18 +88,165 @@ func TestDiffConvergesOnMySQL(t *testing.T) {
 			start:    []string{"GRANT EXECUTE ON PROCEDURE privs_diff_test.p TO privs_diff_user WITH GRANT OPTION"},
 			expected: []string{"GRANT EXECUTE ON PROCEDURE `privs_diff_test`.`p` TO `privs_diff_user`"},
 		},
+		{
+			name:     "a new account gets ALL at every level below global",
+			expected: allBelowGlobal("WITH GRANT OPTION"),
+		},
+		{
+			name:     "ALL at every level below global is reduced to one privilege",
+			start:    allBelowGlobal("WITH GRANT OPTION"),
+			expected: []string{"GRANT SELECT ON `privs_diff_test`.* TO `privs_diff_user`"},
+		},
+		{
+			name: "one privilege per level is completed to ALL",
+			start: []string{
+				"GRANT SELECT ON privs_diff_test.* TO privs_diff_user",
+				"GRANT SELECT (a), INSERT ON privs_diff_test.t TO privs_diff_user",
+				"GRANT EXECUTE ON PROCEDURE privs_diff_test.p TO privs_diff_user",
+				"GRANT ALTER ROUTINE ON FUNCTION privs_diff_test.f TO privs_diff_user",
+			},
+			expected: allBelowGlobal(""),
+		},
+		{
+			name: "revoking ALL on a table keeps an expected column privilege",
+			start: []string{
+				"GRANT ALL ON privs_diff_test.t TO privs_diff_user",
+				"GRANT SELECT (a), INSERT (b) ON privs_diff_test.t TO privs_diff_user",
+			},
+			expected: []string{"GRANT SELECT (a), DELETE ON `privs_diff_test`.`t` TO `privs_diff_user`"},
+		},
+		{
+			name:  "ALL on a table together with a column privilege",
+			start: []string{"GRANT SELECT ON privs_diff_test.t TO privs_diff_user"},
+			expected: []string{
+				"GRANT ALL PRIVILEGES ON `privs_diff_test`.`t` TO `privs_diff_user`",
+				"GRANT SELECT (a) ON `privs_diff_test`.`t` TO `privs_diff_user`",
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			execAll(t.Context(), t, db, "DROP USER IF EXISTS privs_diff_user", "CREATE USER privs_diff_user")
-			t.Cleanup(func() { execAll(context.Background(), t, db, "DROP USER IF EXISTS privs_diff_user") })
+			createDiffTestUser(t, db)
 			execAll(t.Context(), t, db, tt.start...)
 			requireConverges(t, db, tt.expected)
 		})
 	}
 }
 
-// createDiffTestDatabase creates a database with a table and a procedure to grant on.
+// TestAllPrivilegesListsMatchMySQL checks that the lists ALL PRIVILEGES is expanded to
+// are what the server under test means by ALL. A list that is too long fails to grant,
+// and one that is too short does not read back as ALL PRIVILEGES.
+func TestAllPrivilegesListsMatchMySQL(t *testing.T) {
+	db := testutils.OpenAsRoot(t)
+	createDiffTestDatabase(t, db)
+	tests := []struct {
+		name     string
+		list     mysql.Privileges
+		on       string
+		readBack string // what SHOW GRANTS lists for ALL at this level
+	}{
+		{name: "database", list: mysql.AllDBPrivs, on: "`privs_diff_test`.*", readBack: "ALL PRIVILEGES"},
+		{name: "table", list: mysql.AllTablePrivs, on: "`privs_diff_test`.`t`", readBack: "ALL PRIVILEGES"},
+		// SHOW GRANTS never abbreviates routine privileges to ALL PRIVILEGES.
+		{name: "procedure", list: mysql.AllRoutinePrivs, on: "PROCEDURE `privs_diff_test`.`p`", readBack: "EXECUTE, ALTER ROUTINE"},
+		{name: "function", list: mysql.AllRoutinePrivs, on: "FUNCTION `privs_diff_test`.`f`", readBack: "EXECUTE, ALTER ROUTINE"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, privs := range []string{"ALL PRIVILEGES", joinPrivs(tt.list)} {
+				createDiffTestUser(t, db)
+				execAll(t.Context(), t, db, "GRANT "+privs+" ON "+tt.on+" TO privs_diff_user")
+				require.Equal(t, []string{
+					"GRANT USAGE ON *.* TO `privs_diff_user`@`%`",
+					"GRANT " + tt.readBack + " ON " + tt.on + " TO `privs_diff_user`@`%`",
+				}, showGrants(t, db), privs)
+			}
+		})
+	}
+}
+
+// TestAllPrivilegesOnLibraryMatchesMySQL is TestAllPrivilegesListsMatchMySQL for
+// libraries, which older servers do not have.
+func TestAllPrivilegesOnLibraryMatchesMySQL(t *testing.T) {
+	testutils.SkipBeforeMySQLVersion(t, "9.2.0", "CREATE LIBRARY was added in MySQL 9.2")
+	db := testutils.OpenAsRoot(t)
+	createDiffTestDatabase(t, db)
+	execAll(t.Context(), t, db, "CREATE LIBRARY privs_diff_test.l LANGUAGE JAVASCRIPT AS 'export function f() { return 1 }'")
+	for _, privs := range []string{"ALL PRIVILEGES", joinPrivs(mysql.AllRoutinePrivs)} {
+		createDiffTestUser(t, db)
+		execAll(t.Context(), t, db, "GRANT "+privs+" ON LIBRARY privs_diff_test.l TO privs_diff_user")
+		require.Equal(t, []string{
+			"GRANT USAGE ON *.* TO `privs_diff_user`@`%`",
+			"GRANT EXECUTE, ALTER ROUTINE ON LIBRARY `privs_diff_test`.`l` TO `privs_diff_user`@`%`",
+		}, showGrants(t, db), privs)
+		// DROP USER leaves library grants in the server's memory until FLUSH PRIVILEGES
+		// (seen on 9.7 and 26.7), and an account created later with the same name gets
+		// them, so revoke them before the user is replaced.
+		requireConverges(t, db, []string{"GRANT USAGE ON *.* TO `privs_diff_user`"})
+	}
+}
+
+// TestDiffFindsColumnsHiddenByAll covers the case that needs a second Diff: SHOW GRANTS
+// lists the column privilege only once the account no longer has ALL PRIVILEGES.
+func TestDiffFindsColumnsHiddenByAll(t *testing.T) {
+	db := testutils.OpenAsRoot(t)
+	createDiffTestDatabase(t, db)
+	createDiffTestUser(t, db)
+	execAll(t.Context(), t, db,
+		"GRANT ALL ON privs_diff_test.t TO privs_diff_user",
+		"GRANT SELECT (a) ON privs_diff_test.t TO privs_diff_user",
+	)
+	expected := []string{"GRANT SELECT ON `privs_diff_test`.`t` TO `privs_diff_user`"}
+
+	changes, err := Diff(expected, showGrants(t, db))
+	require.NoError(t, err)
+	require.Len(t, changes, len(mysql.AllTablePrivs)-1)
+	applyChanges(t, db, changes)
+
+	changes, err = Diff(expected, showGrants(t, db))
+	require.NoError(t, err)
+	require.Equal(t, []Change{{
+		Description: "Has extra privilege: Select (`a`) on `privs_diff_test`.`t`",
+		Stmt:        "REVOKE Select (`a`) ON `privs_diff_test`.`t` FROM `privs_diff_user`@`%`",
+	}}, changes)
+	applyChanges(t, db, changes)
+
+	changes, err = Diff(expected, showGrants(t, db))
+	require.NoError(t, err)
+	require.Empty(t, changes)
+}
+
+// allBelowGlobal returns a grant of ALL PRIVILEGES on the test database and on each object that
+// createDiffTestDatabase creates in it, each ending in suffix.
+func allBelowGlobal(suffix string) []string {
+	var grants []string
+	for _, on := range []string{
+		"`privs_diff_test`.*",
+		"`privs_diff_test`.`t`",
+		"PROCEDURE `privs_diff_test`.`p`",
+		"FUNCTION `privs_diff_test`.`f`",
+	} {
+		grants = append(grants, "GRANT ALL PRIVILEGES ON "+on+" TO `privs_diff_user` "+suffix)
+	}
+	return grants
+}
+
+func joinPrivs(privs mysql.Privileges) string {
+	names := make([]string, 0, len(privs))
+	for _, p := range privs {
+		names = append(names, p.String())
+	}
+	return strings.Join(names, ", ")
+}
+
+// createDiffTestUser creates privs_diff_user without privileges, replacing any earlier one.
+func createDiffTestUser(t *testing.T, db *sql.DB) {
+	t.Helper()
+	execAll(t.Context(), t, db, "DROP USER IF EXISTS privs_diff_user", "CREATE USER privs_diff_user")
+	t.Cleanup(func() { execAll(context.Background(), t, db, "DROP USER IF EXISTS privs_diff_user") })
+}
+
+// createDiffTestDatabase creates a database with a table and routines to grant on.
 func createDiffTestDatabase(t *testing.T, db *sql.DB) {
 	t.Helper()
 	execAll(t.Context(), t, db,
@@ -105,6 +254,7 @@ func createDiffTestDatabase(t *testing.T, db *sql.DB) {
 		"CREATE DATABASE privs_diff_test",
 		"CREATE TABLE privs_diff_test.t (a INT, b INT)",
 		"CREATE PROCEDURE privs_diff_test.p() SELECT 1",
+		"CREATE FUNCTION privs_diff_test.f() RETURNS INT DETERMINISTIC RETURN 1",
 	)
 	// Cleanup runs after t.Context() is canceled.
 	t.Cleanup(func() { execAll(context.Background(), t, db, "DROP DATABASE IF EXISTS privs_diff_test") })
@@ -118,14 +268,18 @@ func requireConverges(t *testing.T, db *sql.DB, expected []string) {
 	changes, err := Diff(expected, showGrants(t, db))
 	require.NoError(t, err)
 	require.NotEmpty(t, changes)
-	for _, c := range changes {
-		_, err := db.ExecContext(t.Context(), c.Stmt)
-		require.NoError(t, err, c.Stmt)
-	}
+	applyChanges(t, db, changes)
 
 	changes, err = Diff(expected, showGrants(t, db))
 	require.NoError(t, err)
 	require.Empty(t, changes)
+}
+
+func applyChanges(t *testing.T, db *sql.DB, changes []Change) {
+	t.Helper()
+	for _, c := range changes {
+		execAll(t.Context(), t, db, c.Stmt)
+	}
 }
 
 func execAll(ctx context.Context, t *testing.T, db *sql.DB, stmts ...string) {

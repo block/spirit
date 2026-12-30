@@ -2,7 +2,7 @@
 
 // Package privs diffs two sets of MySQL GRANT statements and returns the GRANT and
 // REVOKE statements that turn one into the other. It understands how MySQL normalizes
-// grants when it reads them back, such as the USAGE pseudo-privilege.
+// grants when it reads them back, such as the USAGE pseudo-privilege and ALL PRIVILEGES.
 package privs
 
 import (
@@ -57,6 +57,12 @@ type Change struct {
 // This is more complicated than it sounds! When you create a privilege and read it back,
 // MySQL will normalize it. It might add other pseudo privileges like "USAGE".
 // We expect diff to understand these features.
+//
+// One pass may not be enough for a table whose actual privileges are ALL PRIVILEGES.
+// SHOW GRANTS does not list column privileges on such a table. If the account has some,
+// and the expected privileges keep the table-wide privilege of the same type, they only
+// become visible, and are only revoked by another Diff, once the account no longer has
+// ALL PRIVILEGES there.
 func Diff(expectedStr, actualStr []string) ([]Change, error) {
 	expected, err := extractPrivs(expectedStr)
 	if err != nil {
@@ -106,11 +112,13 @@ func diffGlobal(expected, actual *privilegeSet) []Change {
 // and to its GRANT OPTION.
 func diffLevel(key string, expected, actual *privilegeSet) []Change {
 	var changes []Change
-	diffs := getDiffs(expected.IndividualPrivs[key], actual.IndividualPrivs[key])
+	has := actual.IndividualPrivs[key]
+	want := withoutHiddenColumns(expected.IndividualPrivs[key], has)
+	diffs := getDiffs(want, has)
 	slices.Sort(diffs)
 	var revoked []string
 	for _, diff := range diffs {
-		if slices.Contains(actual.IndividualPrivs[key], diff) {
+		if slices.Contains(has, diff) {
 			// A table-level REVOKE already clears column privileges of the same type.
 			// Diffs are sorted, so "Select" is handled before "Select (`a`)".
 			if base, _, isColumn := strings.Cut(diff, " ("); isColumn && slices.Contains(revoked, base) {
@@ -128,8 +136,30 @@ func diffLevel(key string, expected, actual *privilegeSet) []Change {
 			})
 		}
 	}
-	changes = append(changes, regrantColumns(key, revoked, expected.IndividualPrivs[key], actual.IndividualPrivs[key], expected.User)...)
+	changes = append(changes, regrantColumns(key, revoked, want, has, expected.User)...)
 	return append(changes, diffGrantOption(key, expected, actual)...)
+}
+
+// withoutHiddenColumns returns the expected privileges on a table without the column
+// privileges that SHOW GRANTS cannot report. An account that holds every table privilege
+// reads back as ALL PRIVILEGES, with its column privileges left out. When every table
+// privilege is expected too, a missing column privilege is redundant, and granting it
+// would not change what SHOW GRANTS returns, so Diff would report it every time.
+func withoutHiddenColumns(expected, actual []string) []string {
+	if !holdsAllTablePrivs(expected) || !holdsAllTablePrivs(actual) {
+		return expected
+	}
+	return slices.DeleteFunc(slices.Clone(expected), func(priv string) bool {
+		return strings.Contains(priv, " (") && !slices.Contains(actual, priv)
+	})
+}
+
+// holdsAllTablePrivs reports whether privs has every privilege that ALL PRIVILEGES gives
+// on a table.
+func holdsAllTablePrivs(privs []string) bool {
+	return !slices.ContainsFunc(mysql.AllTablePrivs, func(p mysql.PrivilegeType) bool {
+		return !slices.Contains(privs, privName(&ast.PrivElem{Priv: p}))
+	})
 }
 
 // diffGrantOption returns the change to GRANT OPTION for the static privileges at one
@@ -235,6 +265,7 @@ func extractPrivs(privs []string) (*privilegeSet, error) {
 			if err != nil {
 				return nil, err
 			}
+			expandAll(grantStmt)
 			ps.recordGrantOption(key, grantStmt)
 			if !slices.ContainsFunc(grantStmt.Privs, isNotUsage) {
 				continue // ignore USAGE
@@ -335,17 +366,63 @@ func validateGrant(grantStmt *ast.GrantStmt) error {
 	if slices.ContainsFunc(grantStmt.Privs, func(p *ast.PrivElem) bool { return p.Priv == mysql.GrantPriv }) {
 		return errors.New("GRANT OPTION in the privilege list is not supported, use WITH GRANT OPTION")
 	}
-	// ALL stands for a set of privileges that depends on the grant level and the
-	// MySQL version. Diffing it as one privilege would produce GRANT ALL followed by
-	// REVOKEs of privileges that ALL includes, so require an explicit list instead.
-	if slices.ContainsFunc(grantStmt.Privs, func(p *ast.PrivElem) bool { return p.Priv == mysql.AllPriv }) {
-		return errors.New("ALL PRIVILEGES is not supported, list the privileges explicitly")
+	if err := validateAll(grantStmt); err != nil {
+		return err
 	}
 	// ON * and ON t refer to the session's current database, which the diff cannot know.
 	if grantStmt.Level.Level != ast.GrantLevelGlobal && grantStmt.Level.DBName == "" {
 		return errors.New("grants must name the database, such as ON db.* or ON db.t")
 	}
 	return nil
+}
+
+// validateAll rejects the forms of ALL PRIVILEGES that expandAll cannot expand.
+func validateAll(grantStmt *ast.GrantStmt) error {
+	if !slices.ContainsFunc(grantStmt.Privs, isAll) {
+		return nil
+	}
+	// At the global level ALL includes dynamic privileges, and which privileges exist
+	// depends on the MySQL version and the installed components.
+	if grantStmt.Level.Level == ast.GrantLevelGlobal {
+		return errors.New("ALL PRIVILEGES is not supported at the global level (*.*), list the privileges explicitly")
+	}
+	// The parser accepts ALL (a) and ALL, SELECT, but both are syntax errors in MySQL.
+	if len(grantStmt.Privs) > 1 || len(grantStmt.Privs[0].Cols) > 0 {
+		return errors.New("ALL PRIVILEGES cannot be combined with other privileges or a column list")
+	}
+	return nil
+}
+
+// expandAll replaces ALL PRIVILEGES with the privileges it stands for at the grant's
+// level, so that it can be diffed against an explicit list. ALL does not include GRANT
+// OPTION; WITH GRANT OPTION stays on the grant.
+func expandAll(grantStmt *ast.GrantStmt) {
+	if !slices.ContainsFunc(grantStmt.Privs, isAll) {
+		return
+	}
+	var elems []*ast.PrivElem
+	for _, priv := range allPrivsAt(grantStmt) {
+		elems = append(elems, &ast.PrivElem{Priv: priv})
+	}
+	grantStmt.Privs = elems
+}
+
+// allPrivsAt returns what ALL PRIVILEGES stands for at the grant's level, which must be
+// below the global level.
+func allPrivsAt(grantStmt *ast.GrantStmt) mysql.Privileges {
+	switch grantStmt.ObjectType {
+	case ast.ObjectTypeProcedure, ast.ObjectTypeFunction, ast.ObjectTypeLibrary:
+		return mysql.AllRoutinePrivs
+	case ast.ObjectTypeNone, ast.ObjectTypeTable:
+	}
+	if grantStmt.Level.Level == ast.GrantLevelDB {
+		return mysql.AllDBPrivs
+	}
+	return mysql.AllTablePrivs
+}
+
+func isAll(p *ast.PrivElem) bool {
+	return p.Priv == mysql.AllPriv
 }
 
 func isNotUsage(p *ast.PrivElem) bool {

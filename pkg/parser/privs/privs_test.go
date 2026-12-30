@@ -3,6 +3,7 @@
 package privs
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -380,18 +381,6 @@ func TestDiff(t *testing.T) {
 			diffs:       nil,
 		},
 		{
-			description: "ALL PRIVILEGES is rejected rather than diffed as one privilege",
-			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`"},
-			observed:    []string{"GRANT SELECT ON `db`.`t` TO `u`@`%`"},
-			err:         true,
-		},
-		{
-			description: "ALL PRIVILEGES on the observed side is rejected too",
-			expected:    []string{"GRANT SELECT ON `db`.* TO `u`"},
-			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u`@`%`"},
-			err:         true,
-		},
-		{
 			description: "dynamic privileges match regardless of case",
 			expected:    []string{"GRANT show_routine ON *.* TO `u`"},
 			observed:    []string{"GRANT SHOW_ROUTINE ON *.* TO `u`@`%`"},
@@ -556,6 +545,216 @@ func TestDiff(t *testing.T) {
 		},
 	}
 	runDiffCases(t, tests)
+}
+
+// TestDiffAllPrivileges covers ALL PRIVILEGES below the global level, which is expanded
+// into the privileges it stands for at the grant's level.
+func TestDiffAllPrivileges(t *testing.T) {
+	const (
+		// The lists are in the order SHOW GRANTS uses.
+		dbPrivs    = "SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, CREATE TEMPORARY TABLES, LOCK TABLES, EXECUTE, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER"
+		tablePrivs = "SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, CREATE VIEW, SHOW VIEW, TRIGGER"
+	)
+	var tests = []testCase{
+		{
+			description: "expected ALL on a database matches the full list",
+			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u`"},
+			observed:    []string{"GRANT " + dbPrivs + " ON `db`.* TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "observed ALL on a database matches the full list",
+			expected:    []string{"GRANT " + dbPrivs + " ON `db`.* TO `u`"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "expected ALL on a table matches the full list",
+			expected:    []string{"GRANT ALL ON TABLE `db`.`t` TO `u`"},
+			observed:    []string{"GRANT " + tablePrivs + " ON `db`.`t` TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "observed ALL on a table matches the full list",
+			expected:    []string{"GRANT " + tablePrivs + " ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`@`%`"},
+			diffs:       nil,
+		},
+		{
+			description: "expected ALL on a database grants only what is missing",
+			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u`"},
+			observed:    []string{"GRANT " + strings.Replace(dbPrivs, "EVENT, ", "", 1) + " ON `db`.* TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: EVENT on `db`.*",
+					Stmt:        "GRANT EVENT ON `db`.* TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "observed ALL on a database revokes only what is extra",
+			expected:    []string{"GRANT " + strings.Replace(dbPrivs, "EVENT, ", "", 1) + " ON `db`.* TO `u`"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: EVENT on `db`.*",
+					Stmt:        "REVOKE EVENT ON `db`.* FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "expected ALL on a table grants only what is missing",
+			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT " + strings.Replace(tablePrivs, "INDEX, ", "", 1) + " ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing privilege: Index on `db`.`t`",
+					Stmt:        "GRANT Index ON `db`.`t` TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "observed ALL on a table revokes only what is extra",
+			expected:    []string{"GRANT " + strings.Replace(tablePrivs, "INDEX, ", "", 1) + " ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Index on `db`.`t`",
+					Stmt:        "REVOKE Index ON `db`.`t` FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "ALL WITH GRANT OPTION matches the full list WITH GRANT OPTION",
+			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT " + dbPrivs + " ON `db`.* TO `u`@`%` WITH GRANT OPTION"},
+			diffs:       nil,
+		},
+		{
+			description: "ALL does not include GRANT OPTION, so a missing one is granted",
+			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.* TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Missing grant option on `db`.*",
+					Stmt:        "GRANT USAGE ON `db`.* TO `u`@`%` WITH GRANT OPTION",
+				},
+			},
+		},
+		{
+			description: "ALL does not include GRANT OPTION, so an extra one is revoked",
+			expected:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{
+				{
+					Description: "Has extra grant option on `db`.`t`",
+					Stmt:        "REVOKE GRANT OPTION ON `db`.`t` FROM `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "expected ALL on routines matches how SHOW GRANTS lists it",
+			expected: []string{
+				"GRANT ALL PRIVILEGES ON PROCEDURE `db`.`p` TO `u`",
+				"GRANT ALL PRIVILEGES ON FUNCTION `db`.`f` TO `u`",
+				"GRANT ALL PRIVILEGES ON LIBRARY `db`.`l` TO `u`",
+			},
+			observed: []string{
+				"GRANT EXECUTE, ALTER ROUTINE ON PROCEDURE `db`.`p` TO `u`@`%`",
+				"GRANT EXECUTE, ALTER ROUTINE ON FUNCTION `db`.`f` TO `u`@`%`",
+				"GRANT EXECUTE, ALTER ROUTINE ON LIBRARY `db`.`l` TO `u`@`%`",
+			},
+			diffs: nil,
+		},
+		{
+			description: "ALL on a procedure and a function returns only the differences",
+			expected: []string{
+				"GRANT ALL PRIVILEGES ON PROCEDURE `db`.`p` TO `u`",
+				"GRANT EXECUTE ON FUNCTION `db`.`f` TO `u`",
+			},
+			observed: []string{
+				"GRANT EXECUTE ON PROCEDURE `db`.`p` TO `u`@`%`",
+				"GRANT ALL PRIVILEGES ON FUNCTION `db`.`f` TO `u`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: ALTER ROUTINE on FUNCTION `db`.`f`",
+					Stmt:        "REVOKE ALTER ROUTINE ON FUNCTION `db`.`f` FROM `u`@`%`",
+				},
+				{
+					Description: "Missing privilege: ALTER ROUTINE on PROCEDURE `db`.`p`",
+					Stmt:        "GRANT ALTER ROUTINE ON PROCEDURE `db`.`p` TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "a column privilege is granted after ALL's table-level revoke of the same type",
+			expected:    []string{"GRANT SELECT (a), " + strings.Replace(tablePrivs, "SELECT, ", "", 1) + " ON `db`.`t` TO `u`"},
+			observed:    []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`@`%`"},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Select on `db`.`t`",
+					Stmt:        "REVOKE Select ON `db`.`t` FROM `u`@`%`",
+				},
+				{
+					Description: "Missing privilege: Select (`a`) on `db`.`t`",
+					Stmt:        "GRANT Select (`a`) ON `db`.`t` TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "a column privilege listed next to ALL is restored after the table-level revoke",
+			expected:    []string{"GRANT SELECT (a), " + strings.Replace(tablePrivs, "SELECT, ", "", 1) + " ON `db`.`t` TO `u`"},
+			observed: []string{
+				"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`@`%`",
+				"GRANT SELECT (`a`) ON `db`.`t` TO `u`@`%`",
+			},
+			diffs: []Change{
+				{
+					Description: "Has extra privilege: Select on `db`.`t`",
+					Stmt:        "REVOKE Select ON `db`.`t` FROM `u`@`%`",
+				},
+				{
+					Description: "Privilege removed by the table-level revoke: Select (`a`) on `db`.`t`",
+					Stmt:        "GRANT Select (`a`) ON `db`.`t` TO `u`@`%`",
+				},
+			},
+		},
+		{
+			description: "a column privilege that SHOW GRANTS hides behind ALL is not reported as missing",
+			expected: []string{
+				"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`",
+				"GRANT SELECT (a) ON `db`.`t` TO `u`",
+			},
+			observed: []string{"GRANT ALL PRIVILEGES ON `db`.`t` TO `u`@`%`"},
+			diffs:    nil,
+		},
+	}
+	runDiffCases(t, tests)
+}
+
+// TestDiffRejectsAllPrivileges covers the forms of ALL PRIVILEGES that Diff does not
+// expand, on both sides.
+func TestDiffRejectsAllPrivileges(t *testing.T) {
+	tests := []struct {
+		grant string
+		err   string
+	}{
+		{grant: "GRANT ALL PRIVILEGES ON *.* TO `u`", err: "not supported at the global level"},
+		{grant: "GRANT ALL PRIVILEGES ON *.* TO `u` WITH GRANT OPTION", err: "not supported at the global level"},
+		{grant: "GRANT ALL PRIVILEGES (a) ON `db`.`t` TO `u`", err: "cannot be combined"},
+		{grant: "GRANT ALL PRIVILEGES, SELECT ON `db`.`t` TO `u`", err: "cannot be combined"},
+		{grant: "GRANT ALL PRIVILEGES ON * TO `u`", err: "must name the database"},
+	}
+	other := []string{"GRANT USAGE ON *.* TO `u`"}
+	for _, tt := range tests {
+		t.Run(tt.grant, func(t *testing.T) {
+			_, err := Diff([]string{tt.grant}, other)
+			require.ErrorContains(t, err, tt.err)
+			_, err = Diff(other, []string{tt.grant})
+			require.ErrorContains(t, err, tt.err)
+		})
+	}
 }
 
 // TestDiffGrantOption covers WITH GRANT OPTION, which MySQL keeps once per level for

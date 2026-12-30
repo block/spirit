@@ -147,6 +147,18 @@ back: the `USAGE` pseudo-privilege, the order of privileges and columns,
 the case of column, routine and dynamic privilege names, and the column
 privileges that a table-level `REVOKE` also removes.
 
+`ALL PRIVILEGES` on a database, table, procedure, function or library is
+expanded into the privileges it stands for at that level, on both sides.
+Comparing `ALL` with a shorter list therefore returns only the privileges
+that differ. `ALL` does not include `GRANT OPTION`.
+
+When an account has every privilege on a table, `SHOW GRANTS` reports only
+`ALL PRIVILEGES` and leaves out the account's column privileges there. If
+every table privilege is expected too, `Diff` does not report an expected
+column privilege as missing. If the changes take away some of the table
+privileges, column privileges that were hidden can appear in `SHOW GRANTS`,
+so run `Diff` again after applying them.
+
 `WITH GRANT OPTION` is diffed the way MySQL stores it: once per level for
 static privileges, and once per dynamic privilege. A missing level flag is
 added with `GRANT USAGE ... WITH GRANT OPTION`, and an extra one is removed
@@ -157,10 +169,11 @@ together and in order: between the `REVOKE` and the `GRANT`, the account
 does not have that privilege.
 
 It returns an error for grants it cannot diff as a list of privileges:
-`ALL PRIVILEGES` (what `ALL` covers depends on the grant level and the
-MySQL version, so list the privileges instead), `GRANT OPTION` in the
-privilege list (use `WITH GRANT OPTION`), `WITH ADMIN OPTION`, and grants
-that do not name the database, such as `ON *` or `ON t`.
+`ALL PRIVILEGES` at the global level, `*.*` (there it includes dynamic
+privileges and depends on the MySQL version, so list the privileges
+instead), `GRANT OPTION` in the privilege list (use `WITH GRANT OPTION`),
+`WITH ADMIN OPTION`, and grants that do not name the database, such as
+`ON *` or `ON t`.
 
 ```go
 changes, err := privs.Diff(
