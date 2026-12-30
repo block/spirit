@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/block/mysql"
-	"github.com/block/spirit/pkg/dbconn"
 	parsermysql "github.com/block/spirit/pkg/parser/mysql"
 	"github.com/block/spirit/pkg/utils"
 )
@@ -173,15 +172,35 @@ func describeLockHolders(ctx context.Context, dsn string) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// describeStatementSession opens a diagnostic connection and reads the
-// session through dbconn, which owns the query. A failure to read
+// statementSessionQuery reads one session from performance_schema.processlist.
+// It needs SELECT on performance_schema. It lives here rather than in
+// pkg/dbconn because dbconn's own tests import testutils, so importing dbconn
+// from this package is an import cycle.
+const statementSessionQuery = `SELECT ID, COALESCE(DB, ''), COALESCE(COMMAND, ''), TIME, COALESCE(STATE, ''), COALESCE(INFO, '')
+FROM performance_schema.processlist
+WHERE ID = ?`
+
+// describeStatementSession is best effort: a failure to read
 // performance_schema is reported in the text rather than hiding the original
-// error.
+// error. A session still in the processlist was still known to the server, so
+// its state names what the server was doing with the statement. A missing
+// session cannot be treated as proof that the server finished it:
+// performance_schema may be disabled or not track the session, so the
+// diagnostic says it is inconclusive.
 func describeStatementSession(ctx context.Context, dsn string, sessionID int64) string {
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return fmt.Sprintf("  (could not open a diagnostic connection: %v)", err)
 	}
 	defer utils.CloseAndLog(db)
-	return dbconn.DescribeStatementSession(ctx, db, sessionID)
+	var id, ptime int64
+	var dbName, command, state, info string
+	err = db.QueryRowContext(ctx, statementSessionQuery, sessionID).Scan(&id, &dbName, &command, &ptime, &state, &info)
+	if errors.Is(err, sql.ErrNoRows) {
+		return utils.MissingStatementSessionDiagnostic(sessionID)
+	}
+	if err != nil {
+		return fmt.Sprintf("  (could not read performance_schema.processlist: %v)", err)
+	}
+	return utils.FormatStatementSession(id, dbName, command, ptime, state, info)
 }

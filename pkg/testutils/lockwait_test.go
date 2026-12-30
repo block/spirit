@@ -203,7 +203,7 @@ func TestHelperReadTimeoutIsBoundedAndDiagnosed(t *testing.T) {
 	err = execBounded(t.Context(), db, DSN(), "SELECT SLEEP(6)")
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 10*time.Second)
-	assert.ErrorIs(t, err, mysql.ErrInvalidConn)
+	require.ErrorIs(t, err, mysql.ErrInvalidConn)
 	assert.Contains(t, err.Error(), "helper session ")
 	assert.Contains(t, err.Error(), "performance_schema.processlist")
 	assert.Contains(t, err.Error(), "SELECT SLEEP(6)")
