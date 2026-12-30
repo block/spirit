@@ -7,13 +7,13 @@ toolchain go1.27.5
 require (
 	github.com/alecthomas/kong v1.17.0
 	github.com/block/mysql v1.11.1-block.1
-	github.com/go-ini/ini v1.67.0
 	github.com/go-mysql-org/go-mysql v1.17.1
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/goleak v1.3.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.45.0
+	gopkg.in/ini.v1 v1.68.0
 )
 
 require (
