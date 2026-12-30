@@ -162,18 +162,38 @@ so run `Diff` again after applying them.
 `WITH GRANT OPTION` is diffed the way MySQL stores it: once per level for
 static privileges, and once per dynamic privilege. A missing level flag is
 added with `GRANT USAGE ... WITH GRANT OPTION`, and an extra one is removed
-with `REVOKE GRANT OPTION`; neither changes the dynamic privileges. MySQL
-cannot remove `GRANT OPTION` from one dynamic privilege, so that privilege
+with `REVOKE GRANT OPTION`. On `*.*`, that also removes the option from
+every dynamic privilege, although `SHOW GRANTS` does not report it until
+`FLUSH PRIVILEGES` or a restart, so the expected ones are granted again
+after it. MySQL cannot remove `GRANT OPTION` from one dynamic privilege, so that privilege
 is revoked and granted again without it. Apply the returned statements
 together and in order: between the `REVOKE` and the `GRANT`, the account
 does not have that privilege.
 
-It returns an error for grants it cannot diff as a list of privileges:
+Roles are diffed with their `WITH ADMIN OPTION`, and `GRANT PROXY` with
+its `WITH GRANT OPTION`. In MySQL, `GRANT PROXY ... WITH GRANT OPTION` also
+gives the account `GRANT OPTION` on `*.*`. If that is not expected, the
+next statement `Diff` returns revokes it; between the two, the account has
+it.
+
+`Diff` returns an error when an expected role has an `ADMIN OPTION` that is
+not expected. Granting the role again without the option does not last:
+the option returns after `FLUSH PRIVILEGES` or a restart. Revoking the role
+and granting it again removes it from the account's default roles, which
+`SHOW GRANTS` does not report. Do that by hand and restore the default
+roles.
+
+It also returns an error for grants it cannot diff as a list of privileges:
 `ALL PRIVILEGES` at the global level, `*.*` (there it includes dynamic
 privileges and depends on the MySQL version, so list the privileges
 instead), `GRANT OPTION` in the privilege list (use `WITH GRANT OPTION`),
-`WITH ADMIN OPTION`, and grants that do not name the database, such as
-`ON *` or `ON t`.
+`GRANT ... AS`, the `REVOKE` statements that `SHOW GRANTS` reports for
+partial revokes, grants to or `PROXY` on `CURRENT_USER`, and grants that do
+not name the database, such as `ON *` or `ON t`.
+
+`Diff` reads statements in the default SQL mode. Under `ANSI_QUOTES`,
+`SHOW GRANTS` quotes names with double quotes, and `Diff` returns a parse
+error.
 
 ```go
 changes, err := privs.Diff(

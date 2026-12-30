@@ -28,6 +28,9 @@ grant references on *.* to tsandbox@'%'; -- used in tests
 grant system_variables_admin on *.* to tsandbox@'%'; -- replaces SUPER, available since MySQL 8.0
 set default role R_MIGRATOR, R_REPLICATION, R_FORCEKILL to tsandbox@'%';
 
+-- root@localhost has this from the server's own setup, but tests connect as root@'%'. GRANT PROXY needs it: no other privilege is enough.
+grant proxy on ''@'' to root@'%' with grant option;
+
 flush privileges;
 
 -- Allow non-SUPER users to create triggers/functions with binary logging enabled.

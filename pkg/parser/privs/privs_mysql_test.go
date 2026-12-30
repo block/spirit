@@ -133,6 +133,132 @@ func TestDiffConvergesOnMySQL(t *testing.T) {
 	}
 }
 
+// TestDiffConvergesOnMySQLForRoles is TestDiffConvergesOnMySQL for roles.
+func TestDiffConvergesOnMySQLForRoles(t *testing.T) {
+	db := testutils.OpenAsRoot(t)
+	createDiffTestAccounts(t, db, "ROLE", "privs_diff_a", "privs_diff_b")
+	tests := []struct {
+		name     string
+		start    []string
+		expected []string
+	}{
+		{
+			name: "a new account gets a role with and a role without the admin option",
+			expected: []string{
+				"GRANT privs_diff_a TO privs_diff_user WITH ADMIN OPTION",
+				"GRANT privs_diff_b TO privs_diff_user",
+			},
+		},
+		{
+			name:     "a held role gains the admin option",
+			start:    []string{"GRANT privs_diff_a TO privs_diff_user"},
+			expected: []string{"GRANT privs_diff_a TO privs_diff_user WITH ADMIN OPTION"},
+		},
+		{
+			name:     "a role with the admin option is revoked",
+			start:    []string{"GRANT privs_diff_a TO privs_diff_user WITH ADMIN OPTION"},
+			expected: []string{"GRANT USAGE ON *.* TO privs_diff_user"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			createDiffTestUser(t, db)
+			execAll(t.Context(), t, db, tt.start...)
+			requireConverges(t, db, tt.expected)
+		})
+	}
+}
+
+// TestRemovingAdminOptionIsUnsafeOnMySQL checks both reasons that diffRoles gives for
+// returning an error. If a server version makes either way safe, Diff can use it.
+func TestRemovingAdminOptionIsUnsafeOnMySQL(t *testing.T) {
+	db := testutils.OpenAsRoot(t)
+	createDiffTestAccounts(t, db, "ROLE", "privs_diff_a")
+	createDiffTestUser(t, db)
+	withOption := "GRANT `privs_diff_a`@`%` TO `privs_diff_user`@`%` WITH ADMIN OPTION"
+	execAll(t.Context(), t, db, withOption, "SET DEFAULT ROLE privs_diff_a TO privs_diff_user")
+
+	execAll(t.Context(), t, db, "GRANT privs_diff_a TO privs_diff_user", "FLUSH PRIVILEGES")
+	require.Contains(t, showGrants(t, db), withOption, "granting again should not remove the option for good")
+
+	defaultRoles := func() (n int) {
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			"SELECT COUNT(*) FROM mysql.default_roles WHERE USER = 'privs_diff_user'").Scan(&n))
+		return n
+	}
+	require.Equal(t, 1, defaultRoles())
+	execAll(t.Context(), t, db, "REVOKE privs_diff_a FROM privs_diff_user", "GRANT privs_diff_a TO privs_diff_user")
+	require.Equal(t, 0, defaultRoles(), "revoking and granting again should lose the default role")
+}
+
+// TestDiffConvergesOnMySQLForProxies is TestDiffConvergesOnMySQL for GRANT PROXY.
+func TestDiffConvergesOnMySQLForProxies(t *testing.T) {
+	// Needs PROXY on ''@'' WITH GRANT OPTION, which compose/bootstrap.sql grants.
+	db := testutils.OpenAsRoot(t)
+	createDiffTestAccounts(t, db, "USER", "privs_diff_a", "privs_diff_b@localhost")
+	tests := []struct {
+		name     string
+		start    []string
+		expected []string
+	}{
+		{
+			name: "a new account gets proxies without the grant option",
+			expected: []string{
+				"GRANT PROXY ON privs_diff_a TO privs_diff_user",
+				"GRANT PROXY ON privs_diff_b@LOCALHOST TO privs_diff_user",
+				"GRANT PROXY ON ''@'' TO privs_diff_user",
+			},
+		},
+		{
+			name: "a proxy WITH GRANT OPTION does not leave a global grant option",
+			expected: []string{
+				"GRANT SELECT, CONNECTION_ADMIN ON *.* TO privs_diff_user",
+				"GRANT PROXY ON privs_diff_a TO privs_diff_user WITH GRANT OPTION",
+			},
+		},
+		{
+			name: "a proxy WITH GRANT OPTION next to a grantable dynamic privilege",
+			expected: []string{
+				"GRANT CONNECTION_ADMIN ON *.* TO privs_diff_user WITH GRANT OPTION",
+				"GRANT PROXY ON privs_diff_a TO privs_diff_user WITH GRANT OPTION",
+			},
+		},
+		{
+			name: "a proxy WITH GRANT OPTION next to an expected global grant option",
+			expected: []string{
+				"GRANT SELECT ON *.* TO privs_diff_user WITH GRANT OPTION",
+				"GRANT PROXY ON privs_diff_a TO privs_diff_user WITH GRANT OPTION",
+			},
+		},
+		{
+			name:     "a held proxy gains the grant option",
+			start:    []string{"GRANT PROXY ON privs_diff_a TO privs_diff_user"},
+			expected: []string{"GRANT PROXY ON privs_diff_a TO privs_diff_user WITH GRANT OPTION"},
+		},
+		{
+			name:     "a held proxy loses the grant option",
+			start:    []string{"GRANT PROXY ON privs_diff_a TO privs_diff_user WITH GRANT OPTION"},
+			expected: []string{"GRANT PROXY ON privs_diff_a TO privs_diff_user"},
+		},
+		{
+			name: "extra proxies are revoked and the global grant option is kept",
+			start: []string{
+				"GRANT SELECT ON *.* TO privs_diff_user WITH GRANT OPTION",
+				"GRANT PROXY ON privs_diff_a TO privs_diff_user WITH GRANT OPTION",
+				"GRANT PROXY ON ''@'' TO privs_diff_user",
+			},
+			expected: []string{"GRANT SELECT ON *.* TO privs_diff_user WITH GRANT OPTION"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			createDiffTestUser(t, db)
+			execAll(t.Context(), t, db, tt.start...)
+			requireConverges(t, db, tt.expected)
+		})
+	}
+}
+
 // TestAllPrivilegesListsMatchMySQL checks that the lists ALL PRIVILEGES is expanded to
 // are what the server under test means by ALL. A list that is too long fails to grant,
 // and one that is too short does not read back as ALL PRIVILEGES.
@@ -246,6 +372,15 @@ func createDiffTestUser(t *testing.T, db *sql.DB) {
 	t.Cleanup(func() { execAll(context.Background(), t, db, "DROP USER IF EXISTS privs_diff_user") })
 }
 
+// createDiffTestAccounts creates roles or users, as kind says, for the tests to grant.
+func createDiffTestAccounts(t *testing.T, db *sql.DB, kind string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		execAll(t.Context(), t, db, "DROP USER IF EXISTS "+name, "CREATE "+kind+" "+name)
+		t.Cleanup(func() { execAll(context.Background(), t, db, "DROP USER IF EXISTS "+name) })
+	}
+}
+
 // createDiffTestDatabase creates a database with a table and routines to grant on.
 func createDiffTestDatabase(t *testing.T, db *sql.DB) {
 	t.Helper()
@@ -262,13 +397,15 @@ func createDiffTestDatabase(t *testing.T, db *sql.DB) {
 
 // requireConverges applies the changes Diff returns, in order, and checks that a second
 // Diff finds nothing. It fails if the first Diff finds nothing, so every case exercises
-// at least one statement.
+// at least one statement. The privileges are reloaded from the grant tables in between,
+// because SHOW GRANTS can report a change that MySQL made only in memory.
 func requireConverges(t *testing.T, db *sql.DB, expected []string) {
 	t.Helper()
 	changes, err := Diff(expected, showGrants(t, db))
 	require.NoError(t, err)
 	require.NotEmpty(t, changes)
 	applyChanges(t, db, changes)
+	execAll(t.Context(), t, db, "FLUSH PRIVILEGES")
 
 	changes, err = Diff(expected, showGrants(t, db))
 	require.NoError(t, err)
