@@ -26,9 +26,13 @@ const globalKey = "*.*"
 // sets can be compared.
 type privilegeSet struct {
 	User            string
-	GlobalPrivs     []string // sorted string
-	Roles           []string
+	GlobalPrivs     []string            // sorted string
 	IndividualPrivs map[string][]string // use DB.TABLE to map, sorted string.
+	// Roles maps each granted role to whether it is held WITH ADMIN OPTION.
+	Roles map[string]bool
+	// Proxies maps each account that this one can proxy as to whether it is held WITH
+	// GRANT OPTION.
+	Proxies map[string]bool
 	// GrantOption holds the levels where the account can grant its static privileges,
 	// keyed like IndividualPrivs, with globalKey for *.*. MySQL keeps GRANT OPTION for
 	// static privileges once per level, not per privilege.
@@ -40,7 +44,6 @@ type privilegeSet struct {
 
 func (ps *privilegeSet) sort() {
 	sort.Strings(ps.GlobalPrivs)
-	sort.Strings(ps.Roles)
 	sort.Strings(ps.GrantableDynamic)
 }
 
@@ -63,6 +66,9 @@ type Change struct {
 // and the expected privileges keep the table-wide privilege of the same type, they only
 // become visible, and are only revoked by another Diff, once the account no longer has
 // ALL PRIVILEGES there.
+//
+// Diff returns an error if an expected role is held WITH ADMIN OPTION and should not be,
+// because MySQL cannot remove the option without side effects. See diffRoles.
 func Diff(expectedStr, actualStr []string) ([]Change, error) {
 	expected, err := extractPrivs(expectedStr)
 	if err != nil {
@@ -75,14 +81,19 @@ func Diff(expectedStr, actualStr []string) ([]Change, error) {
 	if expected.User != actual.User {
 		return nil, errors.New("different users, can't diff")
 	}
+	roleChanges, err := diffRoles(expected, actual)
+	if err != nil {
+		return nil, err
+	}
 	changes := diffGlobal(expected, actual)
 	for _, key := range sortedKeys(expected.IndividualPrivs, actual.IndividualPrivs) {
 		changes = append(changes, diffLevel(key, expected, actual)...)
 	}
-	return append(changes, diffRoles(expected, actual)...), nil
+	return append(changes, roleChanges...), nil
 }
 
-// diffGlobal returns the changes to the global privileges and their GRANT OPTION.
+// diffGlobal returns the changes to the global privileges, the proxy grants and the
+// global GRANT OPTION, which a proxy grant can also set.
 func diffGlobal(expected, actual *privilegeSet) []Change {
 	var changes []Change
 	diffs := getDiffs(expected.GlobalPrivs, actual.GlobalPrivs)
@@ -105,6 +116,14 @@ func diffGlobal(expected, actual *privilegeSet) []Change {
 		})
 	}
 	changes = append(changes, diffDynamicGrantOption(expected, actual)...)
+	proxyChanges, setsGrantOption := diffProxies(expected, actual)
+	changes = append(changes, proxyChanges...)
+	// diffGrantOption revokes an unexpected GRANT OPTION that the account already has.
+	expectedOrHeld := expected.GrantOption[globalKey] || actual.GrantOption[globalKey]
+	if setsGrantOption && !expectedOrHeld {
+		changes = append(changes, revokeGrantOption(globalKey, expected,
+			"Grant option on *.* added by granting a proxy WITH GRANT OPTION")...)
+	}
 	return append(changes, diffGrantOption(globalKey, expected, actual)...)
 }
 
@@ -163,8 +182,9 @@ func holdsAllTablePrivs(privs []string) bool {
 }
 
 // diffGrantOption returns the change to GRANT OPTION for the static privileges at one
-// level. GRANT USAGE ... WITH GRANT OPTION and REVOKE GRANT OPTION change only that
-// flag: they leave the privileges and the dynamic privileges' GRANT OPTION as they are.
+// level. GRANT USAGE ... WITH GRANT OPTION and REVOKE GRANT OPTION leave the privileges
+// as they are. At the global level, the REVOKE also affects dynamic privileges, see
+// regrantDynamicGrantOption.
 func diffGrantOption(key string, expected, actual *privilegeSet) []Change {
 	want, has := expected.GrantOption[key], actual.GrantOption[key]
 	switch {
@@ -174,20 +194,45 @@ func diffGrantOption(key string, expected, actual *privilegeSet) []Change {
 			Stmt:        fmt.Sprintf("GRANT USAGE ON %s TO %s WITH GRANT OPTION", key, expected.User),
 		}}
 	case has && !want:
-		return []Change{{
-			Description: "Has extra grant option on " + key,
-			Stmt:        fmt.Sprintf("REVOKE GRANT OPTION ON %s FROM %s", key, expected.User),
-		}}
+		return revokeGrantOption(key, expected, "Has extra grant option on "+key)
 	default:
 		return nil
 	}
 }
 
+// revokeGrantOption returns the changes that remove GRANT OPTION from one level and keep
+// the GRANT OPTION that is expected on dynamic privileges.
+func revokeGrantOption(key string, expected *privilegeSet, description string) []Change {
+	changes := []Change{{
+		Description: description,
+		Stmt:        fmt.Sprintf("REVOKE GRANT OPTION ON %s FROM %s", key, expected.User),
+	}}
+	if key == globalKey {
+		changes = append(changes, regrantDynamicGrantOption(expected)...)
+	}
+	return changes
+}
+
+// regrantDynamicGrantOption returns the grants that must follow REVOKE GRANT OPTION ON *.*
+// to keep the expected GRANT OPTION of dynamic privileges. The REVOKE removes it from all
+// of them in mysql.global_grants but not in the server's memory. SHOW GRANTS still reports
+// it, until FLUSH PRIVILEGES or a restart loads the table.
+func regrantDynamicGrantOption(expected *privilegeSet) []Change {
+	var changes []Change
+	for _, priv := range slices.Compact(slices.Clone(expected.GrantableDynamic)) {
+		changes = append(changes, Change{
+			Description: fmt.Sprintf("Grant option removed by the revoke on *.*: %s on *.*", priv),
+			Stmt:        "GRANT " + priv + " ON *.* TO " + expected.User + " WITH GRANT OPTION",
+		})
+	}
+	return changes
+}
+
 // diffDynamicGrantOption returns the changes to GRANT OPTION for dynamic privileges that
 // both sets hold. Privileges that only one set holds are granted or revoked whole by
 // diffGlobal. MySQL cannot revoke GRANT OPTION from one dynamic privilege, and REVOKE
-// GRANT OPTION ON *.* leaves it on all of them, so the privilege is revoked and granted
-// again without it.
+// GRANT OPTION ON *.* leaves it on all of them until the grant tables are reloaded, so the
+// privilege is revoked and granted again without it.
 func diffDynamicGrantOption(expected, actual *privilegeSet) []Change {
 	var changes []Change
 	diffs := getDiffs(expected.GrantableDynamic, actual.GrantableDynamic)
@@ -214,31 +259,108 @@ func diffDynamicGrantOption(expected, actual *privilegeSet) []Change {
 	return changes
 }
 
-// diffRoles returns the role grants and revokes.
-func diffRoles(expected, actual *privilegeSet) []Change {
+// heldDiff is how an account's hold on a role or a proxied account differs from what is
+// expected. Both are held with or without an option: ADMIN OPTION or GRANT OPTION.
+type heldDiff int
+
+const (
+	heldSame heldDiff = iota
+	heldExtra
+	heldMissing
+	heldMissingOption
+	heldExtraOption
+)
+
+// compareHeld compares one key of two maps from what is held to whether it is held with
+// its option.
+func compareHeld(key string, expected, actual map[string]bool) heldDiff {
+	want, wanted := expected[key]
+	has, held := actual[key]
+	switch {
+	case !wanted:
+		return heldExtra
+	case !held:
+		return heldMissing
+	case want == has:
+		return heldSame
+	case want:
+		return heldMissingOption
+	default:
+		return heldExtraOption
+	}
+}
+
+// diffProxies returns the changes to the accounts that this one can proxy as, and whether
+// they also give it GRANT OPTION on *.*, which GRANT PROXY ... WITH GRANT OPTION does.
+// Revoking that leaves the proxy grant as it is.
+func diffProxies(expected, actual *privilegeSet) (changes []Change, setsGrantOption bool) {
+	// GRANT PROXY sets the grant option of a held proxy to what the statement says, so
+	// granting it again without WITH GRANT OPTION removes the option.
+	problems := map[heldDiff]string{
+		heldMissing:       "Missing proxy: ",
+		heldMissingOption: "Missing grant option on proxy: ",
+		heldExtraOption:   "Has extra grant option on proxy: ",
+	}
+	for _, proxied := range sortedKeys(expected.Proxies, actual.Proxies) {
+		diff := compareHeld(proxied, expected.Proxies, actual.Proxies)
+		if diff == heldSame {
+			continue
+		}
+		if diff == heldExtra {
+			changes = append(changes, Change{
+				Description: "Has extra proxy: " + proxied,
+				Stmt:        fmt.Sprintf("REVOKE PROXY ON %s FROM %s", proxied, expected.User),
+			})
+			continue
+		}
+		stmt := fmt.Sprintf("GRANT PROXY ON %s TO %s", proxied, expected.User)
+		if expected.Proxies[proxied] {
+			stmt += " WITH GRANT OPTION"
+			setsGrantOption = true
+		}
+		changes = append(changes, Change{Description: problems[diff] + proxied, Stmt: stmt})
+	}
+	return changes, setsGrantOption
+}
+
+// diffRoles returns the role grants and revokes. It returns an error if an expected role
+// has an ADMIN OPTION that is not expected, because neither way to remove it is safe:
+//   - Granting the role again without the option removes it only from the server's memory.
+//     mysql.role_edges keeps it, so it returns after FLUSH PRIVILEGES or a restart.
+//   - Revoking the role and granting it again also removes it from the account's default
+//     roles, which SHOW GRANTS does not report, so Diff cannot restore them.
+func diffRoles(expected, actual *privilegeSet) ([]Change, error) {
 	var changes []Change
-	diffs := getDiffs(expected.Roles, actual.Roles)
-	slices.Sort(diffs)
-	for _, diff := range diffs {
-		if slices.Contains(actual.Roles, diff) {
+	for _, role := range sortedKeys(expected.Roles, actual.Roles) {
+		grant := fmt.Sprintf("GRANT %s TO %s", role, expected.User)
+		if expected.Roles[role] {
+			grant += " WITH ADMIN OPTION"
+		}
+		switch compareHeld(role, expected.Roles, actual.Roles) {
+		case heldSame:
+		case heldExtra:
 			changes = append(changes, Change{
-				Description: fmt.Sprintf("Has extra role: %s", diff),
-				Stmt:        fmt.Sprintf("REVOKE %s FROM %s", diff, expected.User),
+				Description: "Has extra role: " + role,
+				Stmt:        fmt.Sprintf("REVOKE %s FROM %s", role, expected.User),
 			})
-		} else {
-			changes = append(changes, Change{
-				Description: fmt.Sprintf("Missing role: %s", diff),
-				Stmt:        fmt.Sprintf("GRANT %s TO %s", diff, expected.User),
-			})
+		case heldMissing:
+			changes = append(changes, Change{Description: "Missing role: " + role, Stmt: grant})
+		case heldMissingOption:
+			changes = append(changes, Change{Description: "Missing admin option on role: " + role, Stmt: grant})
+		case heldExtraOption:
+			return nil, fmt.Errorf("removing WITH ADMIN OPTION is not supported: %s has it on role %s; "+
+				"revoke the role, grant it again and restore the account's default roles", expected.User, role)
 		}
 	}
-	return changes
+	return changes, nil
 }
 
 func extractPrivs(privs []string) (*privilegeSet, error) {
 	p := parser.New()
 	ps := &privilegeSet{
 		IndividualPrivs: make(map[string][]string),
+		Roles:           make(map[string]bool),
+		Proxies:         make(map[string]bool),
 		GrantOption:     make(map[string]bool),
 	}
 	stmtNodes, _, err := p.Parse(strings.Join(privs, ";"), "", "")
@@ -246,58 +368,103 @@ func extractPrivs(privs []string) (*privilegeSet, error) {
 		return nil, fmt.Errorf("failed to parse privileges: %w", err)
 	}
 	for _, stmt := range stmtNodes {
-		switch grantStmt := (stmt).(type) {
-		case *ast.GrantStmt:
-			// Check for multiple users
-			if (ps.User != "" && ps.User != escapeUser(grantStmt.Users[0].User)) || len(grantStmt.Users) > 1 {
-				return nil, fmt.Errorf("multiple users in privileges, ps.User=%s, grantStmt.Users[0].User.String()=%v len(grantStmt.Users)=%v",
-					ps.User, escapeUser(grantStmt.Users[0].User), len(grantStmt.Users),
-				)
-
-			}
-			// Record the account before skipping USAGE: an account with no privileges
-			// reads back as only GRANT USAGE, and it still has to match the expected user.
-			ps.User = escapeUser(grantStmt.Users[0].User)
-			if err := validateGrant(grantStmt); err != nil {
-				return nil, fmt.Errorf("%w: %s", err, ps.User)
-			}
-			key, err := levelKey(grantStmt)
-			if err != nil {
-				return nil, err
-			}
-			expandAll(grantStmt)
-			ps.recordGrantOption(key, grantStmt)
-			if !slices.ContainsFunc(grantStmt.Privs, isNotUsage) {
-				continue // ignore USAGE
-			}
-			if key == globalKey {
-				ps.GlobalPrivs = append(ps.GlobalPrivs, extractPrivsFromElem(grantStmt.Privs)...)
-			} else {
-				ps.IndividualPrivs[key] = append(ps.IndividualPrivs[key], extractPrivsFromElem(grantStmt.Privs)...)
-			}
-		case *ast.GrantRoleStmt:
-			// Check for multiple users
-			if (ps.User != "" && ps.User != escapeUser(grantStmt.Users[0])) || len(grantStmt.Users) > 1 {
-				return nil, fmt.Errorf("multiple users in privileges, ps.User=%s, grantStmt.Users[0].String()=%v len(grantStmt.Users)=%v",
-					ps.User, escapeUser(grantStmt.Users[0]), len(grantStmt.Users),
-				)
-			}
-			ps.User = escapeUser(grantStmt.Users[0])
-			if grantStmt.WithAdminOption {
-				return nil, fmt.Errorf("WITH ADMIN OPTION is not supported: %s", ps.User)
-			}
-
-			// Add the privileges to the ps struct
-			for _, role := range grantStmt.Roles {
-				ps.Roles = append(ps.Roles, quoteIdent(role.Username)+"@"+quoteIdent(role.Hostname))
-			}
-		default:
-			return nil, fmt.Errorf("not a valid grant statement: %#v", stmt)
+		if err := ps.addStmt(stmt); err != nil {
+			return nil, err
 		}
-
 	}
 	ps.sort() // force sort
 	return ps, nil
+}
+
+// addStmt records one statement of the kinds that SHOW GRANTS returns.
+func (ps *privilegeSet) addStmt(stmt ast.StmtNode) error {
+	switch stmt := stmt.(type) {
+	case *ast.GrantStmt:
+		return ps.addGrant(stmt)
+	case *ast.GrantRoleStmt:
+		return ps.addRoles(stmt)
+	case *ast.GrantProxyStmt:
+		return ps.addProxy(stmt)
+	case *ast.RevokeStmt:
+		// With partial_revokes=ON, SHOW GRANTS reports the databases that a global
+		// privilege does not apply to as REVOKE statements.
+		return fmt.Errorf("REVOKE statements (partial revokes) are not supported: %s", stmt.Text())
+	default:
+		return fmt.Errorf("not a GRANT statement: %T", stmt)
+	}
+}
+
+// addGrant records a grant of privileges on one level.
+func (ps *privilegeSet) addGrant(grantStmt *ast.GrantStmt) error {
+	users := make([]*auth.UserIdentity, 0, len(grantStmt.Users))
+	for _, u := range grantStmt.Users {
+		users = append(users, u.User)
+	}
+	// Record the account before skipping USAGE: an account with no privileges
+	// reads back as only GRANT USAGE, and it still has to match the expected user.
+	if err := ps.setUser(users); err != nil {
+		return err
+	}
+	if err := validateGrant(grantStmt); err != nil {
+		return fmt.Errorf("%w: %s", err, ps.User)
+	}
+	key, err := levelKey(grantStmt)
+	if err != nil {
+		return err
+	}
+	expandAll(grantStmt)
+	ps.recordGrantOption(key, grantStmt)
+	if !slices.ContainsFunc(grantStmt.Privs, isNotUsage) {
+		return nil // ignore USAGE
+	}
+	if key == globalKey {
+		ps.GlobalPrivs = append(ps.GlobalPrivs, extractPrivsFromElem(grantStmt.Privs)...)
+	} else {
+		ps.IndividualPrivs[key] = append(ps.IndividualPrivs[key], extractPrivsFromElem(grantStmt.Privs)...)
+	}
+	return nil
+}
+
+// addRoles records a grant of roles. Granting a held role without WITH ADMIN OPTION does
+// not remove the option from it, so the option is kept if any of the grants has it.
+func (ps *privilegeSet) addRoles(grantStmt *ast.GrantRoleStmt) error {
+	if err := ps.setUser(grantStmt.Users); err != nil {
+		return err
+	}
+	for _, role := range grantStmt.Roles {
+		key := quoteIdent(role.Username) + "@" + quoteIdent(role.Hostname)
+		ps.Roles[key] = ps.Roles[key] || grantStmt.WithAdminOption
+	}
+	return nil
+}
+
+// addProxy records a grant of PROXY. The last grant for an account decides its grant
+// option, as it does in MySQL.
+func (ps *privilegeSet) addProxy(grantStmt *ast.GrantProxyStmt) error {
+	if err := ps.setUser(grantStmt.ExternalUsers); err != nil {
+		return err
+	}
+	// The parser leaves the name of CURRENT_USER() empty, which would read as the
+	// anonymous account ''@''. A proxy grant on that one covers every account.
+	if grantStmt.LocalUser.CurrentUser {
+		return fmt.Errorf("GRANT PROXY ON CURRENT_USER is not supported, name the account: %s", ps.User)
+	}
+	ps.Proxies[escapeUser(grantStmt.LocalUser)] = grantStmt.WithGrant
+	return nil
+}
+
+// setUser records the account that a grant is for. All grants in a set must be for the
+// same single account.
+func (ps *privilegeSet) setUser(users []*auth.UserIdentity) error {
+	user := escapeUser(users[0])
+	if len(users) > 1 {
+		return fmt.Errorf("multiple users in privileges: one grant names %d users, starting with %s", len(users), user)
+	}
+	if ps.User != "" && ps.User != user {
+		return fmt.Errorf("multiple users in privileges: %s and %s", ps.User, user)
+	}
+	ps.User = user
+	return nil
 }
 
 // levelKey returns the key that a grant's privileges and GRANT OPTION are recorded
@@ -360,6 +527,11 @@ func dynamicPrivNames(privs []*ast.PrivElem) []string {
 
 // validateGrant rejects grants that Diff cannot represent as a set of privilege names.
 func validateGrant(grantStmt *ast.GrantStmt) error {
+	// AS user applies that user's partial revokes to the grant, so the account may get
+	// less than the privilege list says.
+	if grantStmt.As != nil {
+		return errors.New("GRANT ... AS is not supported")
+	}
 	// GRANT GRANT OPTION ON *.* also gives GRANT OPTION on every dynamic privilege the
 	// account holds when it runs, so its result depends on the order of the grants.
 	// WITH GRANT OPTION says which privileges it applies to.
@@ -519,7 +691,7 @@ func extractPrivsFromElem(privs []*ast.PrivElem) []string {
 
 // sortedKeys returns the keys that are in either map, sorted, so that Diff returns
 // its changes in the same order on every call.
-func sortedKeys(m1, m2 map[string][]string) []string {
+func sortedKeys[V any](m1, m2 map[string]V) []string {
 	keys := slices.Collect(maps.Keys(m1))
 	for k := range m2 {
 		if _, ok := m1[k]; !ok {

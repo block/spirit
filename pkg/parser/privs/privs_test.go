@@ -501,12 +501,6 @@ func TestDiff(t *testing.T) {
 			err:         true,
 		},
 		{
-			description: "WITH ADMIN OPTION is rejected",
-			expected:    []string{"GRANT `reader`@`%` TO `u`"},
-			observed:    []string{"GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION"},
-			err:         true,
-		},
-		{
 			description: "a database-level grant without a database name is rejected",
 			expected:    []string{"GRANT SELECT ON * TO `u`"},
 			observed:    []string{"GRANT SELECT ON `db`.* TO `u`@`%`"},
@@ -898,8 +892,195 @@ func TestDiffGrantOption(t *testing.T) {
 				},
 			},
 		},
+		{
+			description: "revoking the global GRANT OPTION is followed by granting the expected dynamic one again",
+			expected:    []string{"GRANT SELECT ON *.* TO `u`", "GRANT CONNECTION_ADMIN ON *.* TO `u` WITH GRANT OPTION"},
+			observed: []string{
+				"GRANT SELECT ON *.* TO `u`@`%` WITH GRANT OPTION",
+				"GRANT CONNECTION_ADMIN,XA_RECOVER_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION",
+			},
+			diffs: []Change{
+				{Description: "Has extra privilege: XA_RECOVER_ADMIN on *.*", Stmt: "REVOKE XA_RECOVER_ADMIN ON *.* FROM `u`@`%`"},
+				{Description: "Has extra grant option on *.*", Stmt: "REVOKE GRANT OPTION ON *.* FROM `u`@`%`"},
+				{
+					Description: "Grant option removed by the revoke on *.*: CONNECTION_ADMIN on *.*",
+					Stmt:        "GRANT CONNECTION_ADMIN ON *.* TO `u`@`%` WITH GRANT OPTION",
+				},
+			},
+		},
 	}
 	runDiffCases(t, tests)
+}
+
+// TestDiffRoles covers roles held with and without WITH ADMIN OPTION.
+func TestDiffRoles(t *testing.T) {
+	runDiffCases(t, []testCase{
+		{
+			description: "the same admin option on both sides has no changes",
+			expected:    []string{"GRANT `reader`, `writer` TO `u` WITH ADMIN OPTION"},
+			observed:    []string{"GRANT `reader`@`%`,`writer`@`%` TO `u`@`%` WITH ADMIN OPTION"},
+		},
+		{
+			description: "a missing role is granted with its admin option",
+			expected:    []string{"GRANT `reader` TO `u` WITH ADMIN OPTION"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u`@`%`"},
+			diffs: []Change{{
+				Description: "Missing role: `reader`@`%`",
+				Stmt:        "GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION",
+			}},
+		},
+		{
+			description: "a held role gains the admin option",
+			expected:    []string{"GRANT `reader` TO `u` WITH ADMIN OPTION"},
+			observed:    []string{"GRANT `reader`@`%` TO `u`@`%`"},
+			diffs: []Change{{
+				Description: "Missing admin option on role: `reader`@`%`",
+				Stmt:        "GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION",
+			}},
+		},
+		{
+			description: "an extra role with the admin option is revoked",
+			expected:    []string{"GRANT USAGE ON *.* TO `u`"},
+			observed:    []string{"GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION"},
+			diffs: []Change{{
+				Description: "Has extra role: `reader`@`%`",
+				Stmt:        "REVOKE `reader`@`%` FROM `u`@`%`",
+			}},
+		},
+		{
+			description: "a later grant without the admin option does not remove it",
+			expected:    []string{"GRANT `reader` TO `u` WITH ADMIN OPTION", "GRANT `reader` TO `u`"},
+			observed:    []string{"GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION"},
+		},
+	})
+}
+
+// TestDiffProxies covers GRANT PROXY and the global GRANT OPTION that it can set.
+func TestDiffProxies(t *testing.T) {
+	runDiffCases(t, []testCase{
+		{
+			description: "the same proxies on both sides have no changes",
+			expected:    []string{"GRANT PROXY ON `app`@`LOCALHOST` TO `u`", "GRANT PROXY ON ''@'' TO `u`"},
+			observed: []string{
+				"GRANT USAGE ON *.* TO `u`@`%`",
+				"GRANT PROXY ON `app`@`localhost` TO `u`@`%`",
+				"GRANT PROXY ON ``@`` TO `u`@`%`",
+			},
+		},
+		{
+			description: "missing proxies are granted and extra ones are revoked",
+			expected:    []string{"GRANT PROXY ON `app` TO `u`"},
+			observed:    []string{"GRANT PROXY ON `old`@`%` TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{
+				{Description: "Missing proxy: `app`@`%`", Stmt: "GRANT PROXY ON `app`@`%` TO `u`@`%`"},
+				{Description: "Has extra proxy: `old`@`%`", Stmt: "REVOKE PROXY ON `old`@`%` FROM `u`@`%`"},
+			},
+		},
+		{
+			description: "a proxy loses its grant option by being granted again",
+			expected:    []string{"GRANT PROXY ON `app` TO `u`"},
+			observed:    []string{"GRANT PROXY ON `app`@`%` TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{{
+				Description: "Has extra grant option on proxy: `app`@`%`",
+				Stmt:        "GRANT PROXY ON `app`@`%` TO `u`@`%`",
+			}},
+		},
+		{
+			description: "the global grant option that granting proxies adds is revoked once",
+			expected:    []string{"GRANT PROXY ON `a` TO `u` WITH GRANT OPTION", "GRANT PROXY ON `b` TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT PROXY ON `a`@`%` TO `u`@`%`"},
+			diffs: []Change{
+				{Description: "Missing grant option on proxy: `a`@`%`", Stmt: "GRANT PROXY ON `a`@`%` TO `u`@`%` WITH GRANT OPTION"},
+				{Description: "Missing proxy: `b`@`%`", Stmt: "GRANT PROXY ON `b`@`%` TO `u`@`%` WITH GRANT OPTION"},
+				{Description: "Grant option on *.* added by granting a proxy WITH GRANT OPTION", Stmt: "REVOKE GRANT OPTION ON *.* FROM `u`@`%`"},
+			},
+		},
+		{
+			description: "an extra global grant option is revoked once, after the proxy is granted",
+			expected:    []string{"GRANT PROXY ON `a` TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{
+				{Description: "Missing proxy: `a`@`%`", Stmt: "GRANT PROXY ON `a`@`%` TO `u`@`%` WITH GRANT OPTION"},
+				{Description: "Has extra grant option on *.*", Stmt: "REVOKE GRANT OPTION ON *.* FROM `u`@`%`"},
+			},
+		},
+		{
+			description: "an expected global grant option is not revoked",
+			expected:    []string{"GRANT USAGE ON *.* TO `u` WITH GRANT OPTION", "GRANT PROXY ON `a` TO `u` WITH GRANT OPTION"},
+			observed:    []string{"GRANT USAGE ON *.* TO `u`@`%` WITH GRANT OPTION"},
+			diffs: []Change{
+				{Description: "Missing proxy: `a`@`%`", Stmt: "GRANT PROXY ON `a`@`%` TO `u`@`%` WITH GRANT OPTION"},
+			},
+		},
+		{
+			description: "the last grant for a proxied account decides its grant option",
+			expected:    []string{"GRANT PROXY ON `a` TO `u` WITH GRANT OPTION", "GRANT PROXY ON `a` TO `u`"},
+			observed:    []string{"GRANT PROXY ON `a`@`%` TO `u`@`%`"},
+		},
+	})
+}
+
+// TestDiffRejects covers statements that Diff cannot represent or cannot change safely.
+// Each error has to say what is wrong, because the caller sees nothing else.
+func TestDiffRejects(t *testing.T) {
+	const usage = "GRANT USAGE ON *.* TO `u`@`%`"
+	tests := []struct {
+		name     string
+		expected string
+		observed string
+		err      string
+	}{
+		{
+			name:     "removing the admin option from a role",
+			expected: "GRANT `reader` TO `u`",
+			observed: "GRANT `reader`@`%` TO `u`@`%` WITH ADMIN OPTION",
+			err:      "removing WITH ADMIN OPTION is not supported: `u`@`%` has it on role `reader`@`%`",
+		},
+		{
+			name:     "GRANT AS",
+			expected: "GRANT SELECT ON *.* TO `u` AS `root`",
+			observed: usage,
+			err:      "GRANT ... AS is not supported: `u`@`%`",
+		},
+		{
+			name:     "GRANT AS with a role",
+			expected: "GRANT SELECT ON *.* TO `u` AS `root` WITH ROLE NONE",
+			observed: usage,
+			err:      "GRANT ... AS is not supported: `u`@`%`",
+		},
+		{
+			name:     "a partial revoke",
+			expected: usage,
+			observed: "REVOKE INSERT ON `mysql`.* FROM `u`@`%`",
+			err:      "REVOKE statements (partial revokes) are not supported: REVOKE INSERT ON `mysql`.* FROM `u`@`%`",
+		},
+		{
+			name:     "a statement that is not a grant",
+			expected: "CREATE USER `u` IDENTIFIED BY 'secret'",
+			observed: usage,
+			err:      "not a GRANT statement: *ast.CreateUserStmt",
+		},
+		{
+			name:     "a proxy grant on CURRENT_USER",
+			expected: "GRANT PROXY ON CURRENT_USER() TO `u`",
+			observed: usage,
+			err:      "GRANT PROXY ON CURRENT_USER is not supported, name the account: `u`@`%`",
+		},
+		{
+			name:     "a proxy grant to several users",
+			expected: "GRANT PROXY ON `app` TO `u`, `v`",
+			observed: usage,
+			err:      "multiple users in privileges",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			changes, err := Diff([]string{tt.expected}, []string{tt.observed})
+			require.ErrorContains(t, err, tt.err)
+			require.NotContains(t, err.Error(), "secret")
+			require.Empty(t, changes)
+		})
+	}
 }
 
 func runDiffCases(t *testing.T, tests []testCase) {
