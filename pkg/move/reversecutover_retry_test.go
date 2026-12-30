@@ -87,11 +87,14 @@ func TestMoveReverseCutoverRetriesAfterLockTimeout(t *testing.T) {
 // retired, and the checkpoint still records the reverse window, so a re-run
 // resumes it.
 //
-// Not parallel: every attempt runs under a 200ms cutover lock timeout and the
-// test asserts their spacing, and short lock timeouts flake on a busy binlog
-// (#1486, #1513).
+// Not parallel: the forward cutover must fit in the test's short cutover lock
+// timeout, which load from parallel moves makes less certain (#1513, #1638).
 func TestMoveReverseCutoverGivesUpAfterMaxRetries(t *testing.T) {
 	const backoff = 500 * time.Millisecond
+	// Every reverse attempt waits out this whole timeout in the hook. The
+	// forward cutover has the same bound and must fit in it, or the reverse
+	// window never opens: 200ms was not always enough on CI (#1638).
+	const lockTimeout = 2 * time.Second
 	var attempts atomic.Int32
 	var mu sync.Mutex
 	var started []time.Time
@@ -102,7 +105,7 @@ func TestMoveReverseCutoverGivesUpAfterMaxRetries(t *testing.T) {
 		TargetDSN:          targetDSN,
 		Common:             flags.Common{Threads: 1, WriteThreads: 1},
 		ReverseWindow:      30 * time.Second,
-		CutoverLockTimeout: 200 * time.Millisecond,
+		CutoverLockTimeout: lockTimeout,
 	})
 	require.NoError(t, err)
 	shortenReverseWindowPolling(runner)
@@ -131,7 +134,7 @@ func TestMoveReverseCutoverGivesUpAfterMaxRetries(t *testing.T) {
 	// locks, rather than locking the targets again on the next tick.
 	mu.Lock()
 	for i := 1; i < len(started); i++ {
-		require.GreaterOrEqual(t, started[i].Sub(started[i-1]), 200*time.Millisecond+backoff,
+		require.GreaterOrEqual(t, started[i].Sub(started[i-1]), lockTimeout+backoff,
 			"attempt %d started too soon after attempt %d", i+1, i)
 	}
 	mu.Unlock()
