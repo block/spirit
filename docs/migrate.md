@@ -91,6 +91,8 @@ tls-ca=$tls-ca
 tls-mode=$tls-mode
 ```
 
+A `#` or `;` in an unquoted value starts a comment. Quote a value that contains either one, for example `password="pa#ss"`.
+
 ### database
 
 - Type: String

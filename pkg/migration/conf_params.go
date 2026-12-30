@@ -1,6 +1,6 @@
 package migration
 
-import "github.com/go-ini/ini"
+import "gopkg.in/ini.v1"
 
 // confParams abstracts parameters loaded from ini file. Will provide defaults
 // when receiver is nil or parameter is not defined.
