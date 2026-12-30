@@ -188,8 +188,8 @@ It also returns an error for grants it cannot diff as a list of privileges:
 privileges and depends on the MySQL version, so list the privileges
 instead), `GRANT OPTION` in the privilege list (use `WITH GRANT OPTION`),
 `GRANT ... AS`, the `REVOKE` statements that `SHOW GRANTS` reports for
-partial revokes, `GRANT PROXY ON CURRENT_USER`, and grants that do not name
-the database, such as `ON *` or `ON t`.
+partial revokes, grants to or `PROXY` on `CURRENT_USER`, and grants that do
+not name the database, such as `ON *` or `ON t`.
 
 `Diff` reads statements in the default SQL mode. Under `ANSI_QUOTES`,
 `SHOW GRANTS` quotes names with double quotes, and `Diff` returns a parse

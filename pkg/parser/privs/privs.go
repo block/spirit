@@ -444,8 +444,8 @@ func (ps *privilegeSet) addProxy(grantStmt *ast.GrantProxyStmt) error {
 	if err := ps.setUser(grantStmt.ExternalUsers); err != nil {
 		return err
 	}
-	// The parser leaves the name of CURRENT_USER() empty, which would read as the
-	// anonymous account ''@''. A proxy grant on that one covers every account.
+	// CURRENT_USER() would read as the anonymous account here too, see setUser. A proxy
+	// grant on that one covers every account.
 	if grantStmt.LocalUser.CurrentUser {
 		return fmt.Errorf("GRANT PROXY ON CURRENT_USER is not supported, name the account: %s", ps.User)
 	}
@@ -454,8 +454,12 @@ func (ps *privilegeSet) addProxy(grantStmt *ast.GrantProxyStmt) error {
 }
 
 // setUser records the account that a grant is for. All grants in a set must be for the
-// same single account.
+// same single account, given by name. The parser leaves the name of CURRENT_USER() empty,
+// which would read as the anonymous account.
 func (ps *privilegeSet) setUser(users []*auth.UserIdentity) error {
+	if slices.ContainsFunc(users, func(u *auth.UserIdentity) bool { return u.CurrentUser }) {
+		return errors.New("grants to CURRENT_USER are not supported, name the account")
+	}
 	user := escapeUser(users[0])
 	if len(users) > 1 {
 		return fmt.Errorf("multiple users in privileges: one grant names %d users, starting with %s", len(users), user)

@@ -1067,6 +1067,24 @@ func TestDiffRejects(t *testing.T) {
 			err:      "GRANT PROXY ON CURRENT_USER is not supported, name the account: `u`@`%`",
 		},
 		{
+			name:     "a proxy grant to CURRENT_USER, which is not the anonymous account",
+			expected: "GRANT PROXY ON `app` TO CURRENT_USER()",
+			observed: "GRANT USAGE ON *.* TO ``@``",
+			err:      "grants to CURRENT_USER are not supported",
+		},
+		{
+			name:     "a privilege grant to CURRENT_USER",
+			expected: "GRANT SELECT ON *.* TO CURRENT_USER()",
+			observed: "GRANT USAGE ON *.* TO ``@``",
+			err:      "grants to CURRENT_USER are not supported",
+		},
+		{
+			name:     "a role grant to CURRENT_USER",
+			expected: "GRANT `reader` TO CURRENT_USER",
+			observed: "GRANT USAGE ON *.* TO ``@``",
+			err:      "grants to CURRENT_USER are not supported",
+		},
+		{
 			name:     "a proxy grant to several users",
 			expected: "GRANT PROXY ON `app` TO `u`, `v`",
 			observed: usage,
