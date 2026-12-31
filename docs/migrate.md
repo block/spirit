@@ -372,6 +372,7 @@ There are some restrictions to `--statement`:
 - When sending multiple statements, all statements must be `ALTER TABLE` statements.
 - When sending multiple statements, the `INSTANT` and `INPLACE` optimizations will be skipped. This means that metadata-only changes that would execute instantly if submitted alone will require a full table copy.
 - When sending multiple statements, all statements must operate on tables in the same underlying database (aka schema).
+- Spirit runs your statement in strict SQL mode, whatever the server's `sql_mode` is. A definition that MySQL only accepts by changing it, such as an index that is too long (which would become a prefix index) or a `VARCHAR` that is too long (which would become a `TEXT` type), is an error. The zero-date checks stay off, so a `DEFAULT '0000-00-00'` is accepted.
 - `CHECK` constraint names are not preserved by a table copy. MySQL requires them to be unique per schema rather than per table, so the copy of your table cannot carry your names while your table still exists — it gets server-generated `<table>_chk_<n>` names instead. Statements that refer to a `CHECK` constraint by name still work: Spirit rewrites the name to match the copy. That includes dropping a constraint and re-adding it under the same name (widening an allowed-values list, say), but the re-added constraint is server-named too, and Spirit logs a warning saying so.
 
 ### target-chunk-size
@@ -545,15 +546,16 @@ That is deliberate, because the number has to be one an operator can budget agai
 
 Everything shares that one pool — copier reads, applier writes, the change feed's drain, and the periodic control-plane queries (see [threads](#threads) for the full list). Their ceilings can add up to more than the pool, and on a large instance under [autoscaling](#skip-autoscaling) they will. Above the pool size the copier and applier contend for connections instead of each being guaranteed one, which costs throughput and nothing else. The alternative on a busy server is `Error 1040: Too many connections`, which is not a slower migration but a dead one. Read workers and the drain are the two exceptions, and are given reserved capacity rather than left to contend — see [threads](#threads).
 
-For a full accounting against `max_user_connections`, Spirit also opens two connection pools outside this one, both small and both fixed:
+For a full accounting against `max_user_connections`, Spirit also opens three connection pools outside this one, all small and all fixed:
 
 | Pool | Size | When |
 | ---- | ---- | ---- |
 | main | `max-connections` | always |
+| your DDL | `2` | while it runs, before the copy starts |
 | throttler monitor | `2` | only on a target with a continuous load signal (currently Aurora) |
 | replica lag checker | `max-connections` | only with [replica-dsn](#replica-dsn) — and on the *replica*, not the target |
 
-So the worst case on the target is `max-connections + 2`.
+So the worst case on the target is `max-connections + 2`: the DDL pool closes before the main pool fills up.
 
 Values that cannot work are rejected at startup rather than discovered mid-migration:
 

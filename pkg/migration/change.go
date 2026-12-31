@@ -47,7 +47,7 @@ func (c *tableChange) createNewTable(ctx context.Context) error {
 		return err
 	}
 	if c.runner.migration.EnableExperimentalForeignKeys {
-		exec, err := c.foreignKeyExec(ctx, newName)
+		exec, err := c.foreignKeyExec(ctx, c.runner.db, newName)
 		if err != nil {
 			return err
 		}
@@ -135,11 +135,16 @@ func (c *tableChange) alterNewTable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ddlDB, err := c.runner.openDDLPool()
+	if err != nil {
+		return err
+	}
+	defer utils.CloseAndLog(ddlDB)
 	exec := func(ctx context.Context, stmt string) error {
-		return dbconn.ExecKillOnCancel(ctx, c.runner.db, c.runner.logger, "%r", sqlescape.RawSQL(stmt))
+		return dbconn.ExecKillOnCancel(ctx, ddlDB, c.runner.logger, "%r", sqlescape.RawSQL(stmt))
 	}
 	if c.runner.migration.EnableExperimentalForeignKeys {
-		if exec, err = c.foreignKeyExec(ctx, c.newTable.TableName); err != nil {
+		if exec, err = c.foreignKeyExec(ctx, ddlDB, c.newTable.TableName); err != nil {
 			return err
 		}
 	}
@@ -218,14 +223,14 @@ func (c *tableChange) retryExpressionDefaults(ctx context.Context, exec execFunc
 // table that may have foreign keys. DDL on a table with foreign keys waits for
 // every open transaction that has read or written a table they reference, so
 // the force-kill covers those tables as well as the new table.
-func (c *tableChange) foreignKeyExec(ctx context.Context, newName string) (execFunc, error) {
+func (c *tableChange) foreignKeyExec(ctx context.Context, db *sql.DB, newName string) (execFunc, error) {
 	tables, err := referencedTables(ctx, c.runner.db, c.table)
 	if err != nil {
 		return nil, err
 	}
 	tables = append(tables, table.NewTableInfo(c.runner.db, c.table.SchemaName, newName))
 	return func(ctx context.Context, stmt string) error {
-		return dbconn.ForceExec(ctx, c.runner.db, tables, c.runner.dbConfig, c.runner.logger, "%r", sqlescape.RawSQL(stmt))
+		return dbconn.ForceExec(ctx, db, tables, c.runner.dbConfig, c.runner.logger, "%r", sqlescape.RawSQL(stmt))
 	}, nil
 }
 
@@ -524,12 +529,12 @@ func (c *tableChange) oldTableName() string {
 	return utils.OldTableNameWithTimestamp(c.table.TableName, timestamp)
 }
 
-func (c *tableChange) attemptInstantDDL(ctx context.Context) error {
+func (c *tableChange) attemptInstantDDL(ctx context.Context, db *sql.DB) error {
 	// The user's ALTER clause is spliced in with %r so that % characters in
 	// its literals are not interpreted as format specifiers.
 	return dbconn.ForceExec(
 		ctx,
-		c.runner.db,
+		db,
 		[]*table.TableInfo{c.table},
 		c.runner.dbConfig,
 		c.runner.logger,
@@ -539,11 +544,11 @@ func (c *tableChange) attemptInstantDDL(ctx context.Context) error {
 	)
 }
 
-func (c *tableChange) attemptInplaceDDL(ctx context.Context) error {
+func (c *tableChange) attemptInplaceDDL(ctx context.Context, db *sql.DB) error {
 	// As in attemptInstantDDL, the user's ALTER clause is spliced in with %r.
 	return dbconn.ForceExec(
 		ctx,
-		c.runner.db,
+		db,
 		[]*table.TableInfo{c.table},
 		c.runner.dbConfig,
 		c.runner.logger,
@@ -587,10 +592,16 @@ func ambiguousDDLError(err error) error {
 // and could possibly be specific to the table.
 //
 // Most failures here are expected and are ignored by the caller, which then
-// proceeds with the copy algorithm. The exception is an ownership-ambiguous
-// failure (see ambiguousDDLError): the caller must abort on those instead.
+// proceeds with the copy algorithm. The exceptions are an ownership-ambiguous
+// failure (see ambiguousDDLError) and a pool that did not open (errDDLPool):
+// the caller must abort on those instead.
 func (c *tableChange) attemptMySQLDDL(ctx context.Context) error {
-	err := c.attemptInstantDDL(ctx)
+	db, err := c.runner.openDDLPool()
+	if err != nil {
+		return err
+	}
+	defer utils.CloseAndLog(db)
+	err = c.attemptInstantDDL(ctx, db)
 	if err == nil {
 		c.runner.usedInstantDDL = true // success
 		return nil
@@ -608,7 +619,7 @@ func (c *tableChange) attemptMySQLDDL(ctx context.Context) error {
 	// the INPLACE algorithm without blocking read replicas.
 	err = c.stmt.AlgorithmInplaceConsideredSafe()
 	if err == nil {
-		err = c.attemptInplaceDDL(ctx)
+		err = c.attemptInplaceDDL(ctx, db)
 		if err == nil {
 			c.runner.usedInplaceDDL = true // success
 			return nil
