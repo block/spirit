@@ -609,6 +609,7 @@ func (c *tableChange) attemptMySQLDDL(ctx context.Context) error {
 	if ambiguous := ambiguousDDLError(err); ambiguous != nil {
 		return ambiguous
 	}
+	c.runner.logger.Info("unable to use INSTANT", "error", err)
 
 	// Many "inplace" operations (such as adding an index)
 	// are only online-safe to do in Aurora GLOBAL
