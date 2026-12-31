@@ -352,6 +352,27 @@ func unconfirmedEnd(err error) error {
 	return nil
 }
 
+// errDDLPool matches an error from openDDLPool. No DDL was sent, so it does not
+// mean that MySQL can only make the change by a copy.
+var errDDLPool = errors.New("failed to open a connection pool for DDL")
+
+// openDDLPool opens a pool for the user's DDL, which the caller closes. Its
+// sessions are strict, unlike those of r.db: a non-strict session accepts some
+// invalid definitions by changing them. An index that is too long becomes a
+// prefix index, a VARCHAR that is too long becomes a TEXT type, and an unknown
+// engine becomes InnoDB, each with only a warning. The checksum compares rows,
+// so it can not see any of these.
+func (r *Runner) openDDLPool() (*sql.DB, error) {
+	dbConfig := *r.dbConfig // Copy the config
+	dbConfig.StrictSQLMode = true
+	dbConfig.MaxOpenConnections = 2 // the DDL, and the kill of its blockers
+	db, err := dbconn.New(r.dsn(), &dbConfig)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errDDLPool, err)
+	}
+	return db, nil
+}
+
 // attemptMySQLDDL tries to perform the DDL using MySQL's built-in
 // either with INSTANT or known safe INPLACE operations.
 func (r *Runner) attemptMySQLDDL(ctx context.Context) error {
@@ -443,7 +464,12 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 			// '100%new') that must not be format-interpreted.
 			// A DROP or RENAME can wait for a metadata lock, so a cancel must
 			// end it on the server rather than leave it to take effect later.
-			err := dbconn.ExecKillOnCancel(ctx, r.db, r.logger, "%r", sqlescape.RawSQL(r.changes[0].stmt.Statement))
+			ddlDB, err := r.openDDLPool()
+			if err != nil {
+				return err
+			}
+			defer utils.CloseAndLog(ddlDB)
+			err = dbconn.ExecKillOnCancel(ctx, ddlDB, r.logger, "%r", sqlescape.RawSQL(r.changes[0].stmt.Statement))
 			if err != nil {
 				if ambiguous := ambiguousDDLError(err); ambiguous != nil {
 					return ambiguous
@@ -540,8 +566,9 @@ func (r *Runner) Run(ctx context.Context) (retErr error) {
 	// A direct-DDL failure is normally expected and ignored: we fall through
 	// to the copy algorithm below. But if the DDL's outcome is unknown, the
 	// source table may already carry the ALTER, and copying from it would
-	// build the _new table from an unexpected schema. Abort instead.
-	if errors.Is(err, status.ErrOwnershipAmbiguous) {
+	// build the _new table from an unexpected schema. Abort instead. Abort too
+	// if the DDL was never sent: MySQL may not need a copy for it.
+	if errors.Is(err, status.ErrOwnershipAmbiguous) || errors.Is(err, errDDLPool) {
 		return err
 	}
 

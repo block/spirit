@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/block/mysql"
 	"github.com/block/spirit/pkg/checkpoint"
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
+	parsermysql "github.com/block/spirit/pkg/parser/mysql"
 	"github.com/block/spirit/pkg/testutils"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/require"
@@ -509,4 +511,86 @@ func TestNativeDDLKeepsNewTableWithoutCheckpoint(t *testing.T) {
 	require.NoError(t, tt.DB.QueryRowContext(t.Context(),
 		"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_stalenockpt_new'").Scan(&n))
 	require.Equal(t, 1, n, "a _new table without a checkpoint table may not be Spirit's and must be kept")
+}
+
+// TestDDLRefusedWhenMySQLWouldChangeDefinition checks that a statement MySQL
+// refuses in strict mode also fails through Spirit. In a non-strict session
+// MySQL changes the definition to one it accepts: the index becomes a prefix
+// index, the VARCHAR a MEDIUMTEXT, and the engine InnoDB.
+func TestDDLRefusedWhenMySQLWouldChangeDefinition(t *testing.T) {
+	t.Parallel()
+	tt := testutils.NewTestTable(t, "ddlstrict", `CREATE TABLE ddlstrict (
+		id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		v VARCHAR(1000) NOT NULL,
+		KEY v (v)
+	) CHARSET=utf8mb3`)
+	testutils.RunSQL(t, "INSERT INTO ddlstrict (v) VALUES ('a'), ('b')")
+	before := showCreateTable(t, tt.DB, "ddlstrict")
+
+	for _, tc := range []struct {
+		alter  string
+		errNum uint16
+	}{
+		{"CONVERT TO CHARACTER SET utf8mb4", parsermysql.ErrTooLongKey},                                                   // too long for KEY v
+		{"ADD COLUMN big VARCHAR(20000) CHARACTER SET utf8mb4", parsermysql.ErrTooBigFieldlength},                         // INSTANT in a non-strict session
+		{"ADD COLUMN big VARCHAR(20000) CHARACTER SET utf8mb4, ADD INDEX id_v (id, v)", parsermysql.ErrTooBigFieldlength}, // copy
+		{"ENGINE=notanengine", parsermysql.ErrUnknownStorageEngine},
+	} {
+		m := NewTestRunner(t, "ddlstrict", tc.alter, WithThreads(1))
+		err := m.Run(t.Context())
+		require.NoError(t, m.Close())
+		var myErr *mysql.MySQLError
+		require.ErrorAs(t, err, &myErr, tc.alter)
+		require.Equal(t, tc.errNum, myErr.Number, tc.alter)
+		require.Equal(t, before, showCreateTable(t, tt.DB, "ddlstrict"), tc.alter)
+	}
+
+	// Statements that are not an ALTER run directly.
+	t.Cleanup(func() { testutils.RunSQL(t, "DROP TABLE IF EXISTS ddlstrict_create") })
+	m := NewTestRunnerFromStatement(t,
+		"CREATE TABLE ddlstrict_create (id INT NOT NULL PRIMARY KEY, v VARCHAR(20000)) CHARSET=utf8mb4", WithThreads(1))
+	require.ErrorContains(t, m.Run(t.Context()), "Column length too big")
+	require.NoError(t, m.Close())
+
+	// The zero-date checks stay off, for the direct DDL and for the copy.
+	for _, alter := range []string{"ADD COLUMN d DATE NOT NULL DEFAULT '0000-00-00'", "ADD INDEX d (d)"} {
+		m := NewTestRunner(t, "ddlstrict", alter, WithThreads(1))
+		require.NoError(t, m.Run(t.Context()), alter)
+		require.NoError(t, m.Close())
+	}
+}
+
+// TestRunStopsWhenDDLPoolCannotOpen checks that a run whose DDL pool can not
+// connect returns the error. A copy instead would take hours on a large table
+// for a change that MySQL makes at once.
+func TestRunStopsWhenDDLPoolCannotOpen(t *testing.T) {
+	t.Parallel()
+	tt := testutils.NewTestTable(t, "ddlpool", "CREATE TABLE ddlpool (id INT NOT NULL PRIMARY KEY)")
+	before := showCreateTable(t, tt.DB, "ddlpool")
+
+	// The main pool and the advisory lock use the two connections allowed.
+	const user = "testddlpooluser"
+	for _, stmt := range []string{
+		"DROP USER IF EXISTS " + user,
+		"CREATE USER " + user + " WITH MAX_USER_CONNECTIONS 2",
+		"GRANT ALL ON *.* TO " + user,
+	} {
+		testutils.RunSQLInDatabaseAsRoot(t, "", stmt)
+	}
+	t.Cleanup(func() { testutils.RunSQLInDatabaseAsRoot(t, "", "DROP USER IF EXISTS "+user) })
+
+	m := NewTestRunner(t, "ddlpool", "ADD COLUMN c INT", WithThreads(1), func(m *Migration) {
+		m.Username = user
+		m.Password = new("")
+	})
+	err := m.Run(t.Context())
+	require.NoError(t, m.Close())
+	require.ErrorIs(t, err, &mysql.MySQLError{Number: parsermysql.ErrUserLimitReached})
+	require.ErrorContains(t, err, "failed to open a connection pool for DDL")
+	require.Equal(t, before, showCreateTable(t, tt.DB, "ddlpool"))
+
+	var n int
+	require.NoError(t, tt.DB.QueryRowContext(t.Context(),
+		"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_ddlpool_new'").Scan(&n))
+	require.Zero(t, n, "no copy may start")
 }
