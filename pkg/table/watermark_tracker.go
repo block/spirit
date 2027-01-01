@@ -39,13 +39,30 @@ type watermarkTracker struct {
 	bufferedHighUnknown bool
 
 	// inflightChunks counts chunks that have been dispatched via Next()
-	// but not yet returned via Feedback(). Dispatch and commit are
+	// but not yet returned via Feedback() or Retire(). Dispatch and commit are
 	// decoupled (e.g. the buffered copier queues chunklets that async
 	// write workers commit later), so "the final chunk has been
 	// dispatched" does NOT imply "everything has been copied". Only when
 	// the final chunk has been dispatched AND inflightChunks is zero has
 	// every dispatched chunk been committed and fed back.
 	inflightChunks uint64
+
+	// watermarkFrozen is set once the watermark reaches a chunk finished via
+	// retireChunk rather than bumpWatermark. Because that chunk was never
+	// verified, the watermark cannot advance past it for the rest of this
+	// pass, so subsequent chunks are discarded instead of buffered in
+	// lowerBoundWatermarkMap. Cleared on Reset/open.
+	watermarkFrozen bool
+
+	// nextDispatchSeq assigns a monotonically increasing sequence number to
+	// each chunk handed out by Next(). minRetiredSeq records the lowest
+	// dispatchSeq of a chunk retired via retireChunk in this pass (0 if none),
+	// allowing chunks dispatched after an out-of-order retired chunk to be
+	// evicted and discarded immediately without relying on MySQL collation
+	// order. Cleared on Reset/open.
+	nextDispatchSeq uint64
+	minRetiredSeq   uint64
+	minRetiredKey   string
 }
 
 // noteBufferedKey implements contract.BufferedKeyNoter.NoteBufferedKey for both chunkers.
@@ -129,10 +146,38 @@ func (w *watermarkTracker) discardSuppressedByBufferedKey(key Datum, logger *slo
 	return atOrAbove
 }
 
-// chunkDispatched records that Next() handed out a chunk.
+// chunkDispatched records that Next() handed out a chunk and assigns it a
+// monotonic dispatchSeq for this pass.
 // Caller must hold the chunker's mutex.
-func (w *watermarkTracker) chunkDispatched() {
+func (w *watermarkTracker) chunkDispatched(chunk *Chunk) {
 	w.inflightChunks++
+	w.nextDispatchSeq++
+	if chunk != nil {
+		chunk.dispatchSeq = w.nextDispatchSeq
+	}
+}
+
+// resetWatermarkState clears per-pass watermark tracking state (frozen flag,
+// retirement sequence, dispatch sequence, inflight count, and buffered map).
+// Caller must hold the chunker's mutex.
+func (w *watermarkTracker) resetWatermarkState() {
+	w.watermarkFrozen = false
+	w.minRetiredSeq = 0
+	w.minRetiredKey = ""
+	w.nextDispatchSeq = 0
+	w.inflightChunks = 0
+	if w.lowerBoundWatermarkMap == nil {
+		w.lowerBoundWatermarkMap = make(map[string]*Chunk)
+	} else {
+		clear(w.lowerBoundWatermarkMap)
+	}
+}
+
+// hasRetiredChunks reports whether any chunk in this pass was retired instead
+// of verified via Feedback(). When true, KeyBelowLowWatermark must not assume
+// the entire key space is below the low watermark even after all chunks finish.
+func (w *watermarkTracker) hasRetiredChunks() bool {
+	return w.watermarkFrozen || w.minRetiredSeq > 0
 }
 
 // chunkFedBack records that a previously-dispatched chunk completed and
@@ -185,7 +230,10 @@ func (w *watermarkTracker) waterMarkMapNotEmpty() bool {
 // ambiguous-field-promotion clash with dynamicChunkSizer when both are
 // embedded into the same chunker struct.
 func (w *watermarkTracker) bumpWatermark(chunk *Chunk, logger *slog.Logger) {
-	if chunk.UpperBound == nil {
+	if w.watermarkFrozen || chunk.UpperBound == nil {
+		return
+	}
+	if w.minRetiredSeq > 0 && chunk.dispatchSeq >= w.minRetiredSeq {
 		return
 	}
 	// First chunk, or the special restored chunk: set and drain stored chunks.
@@ -216,14 +264,72 @@ func (w *watermarkTracker) bumpWatermark(chunk *Chunk, logger *slog.Logger) {
 	w.drainAlignedChunks()
 }
 
+// retireChunk marks a chunk as finished without advancing the watermark.
+// If the chunk is at the current watermark frontier (the first/restored chunk
+// before any watermark is set, or aligned with watermark.UpperBound), the
+// watermark is frozen for the rest of the pass and any buffered out-of-order
+// chunks behind it are dropped immediately. Otherwise a nil tombstone is
+// recorded in lowerBoundWatermarkMap so drainAlignedChunks freezes the
+// watermark and drops everything behind it as soon as the preceding chunks
+// catch up.
+//
+// Caller must hold the chunker's mutex.
+func (w *watermarkTracker) retireChunk(chunk *Chunk) {
+	if w.watermarkFrozen || chunk == nil {
+		return
+	}
+	if w.minRetiredSeq > 0 && chunk.dispatchSeq >= w.minRetiredSeq {
+		return
+	}
+	if chunk.LowerBound == nil {
+		w.freezeWatermark()
+		return
+	}
+	if w.watermark != nil && w.watermark.LowerBound != nil && chunk.LowerBound.comparesTo(w.watermark.LowerBound) {
+		w.freezeWatermark()
+		return
+	}
+	if w.watermark != nil && w.watermark.UpperBound != nil && w.watermark.UpperBound.comparesTo(chunk.LowerBound) {
+		w.freezeWatermark()
+		return
+	}
+	key := chunk.LowerBound.valuesString()
+	if chunk.dispatchSeq > 0 && (w.minRetiredSeq == 0 || chunk.dispatchSeq < w.minRetiredSeq) {
+		if w.minRetiredKey != "" {
+			delete(w.lowerBoundWatermarkMap, w.minRetiredKey)
+		}
+		w.minRetiredSeq = chunk.dispatchSeq
+		w.minRetiredKey = key
+		for k, buffered := range w.lowerBoundWatermarkMap {
+			if buffered != nil && buffered.dispatchSeq >= w.minRetiredSeq {
+				delete(w.lowerBoundWatermarkMap, k)
+			}
+		}
+	}
+	w.lowerBoundWatermarkMap[key] = nil
+}
+
+func (w *watermarkTracker) freezeWatermark() {
+	w.watermarkFrozen = true
+	w.minRetiredKey = ""
+	clear(w.lowerBoundWatermarkMap)
+}
+
 // drainAlignedChunks pulls chunks out of lowerBoundWatermarkMap whose
 // lowerBound matches the current watermark.UpperBound, advancing the
-// watermark each time. Stops when nothing aligns or the map is empty.
+// watermark each time. Stops when nothing aligns, a retired tombstone is
+// reached, or the map is empty.
 func (w *watermarkTracker) drainAlignedChunks() {
 	for w.waterMarkMapNotEmpty() && w.watermark.UpperBound != nil {
 		key := w.watermark.UpperBound.valuesString()
 		next, ok := w.lowerBoundWatermarkMap[key]
 		if !ok {
+			return
+		}
+		if next == nil {
+			// Hit a retired chunk tombstone: watermark cannot advance past
+			// this point, so freeze it and drop all buffered chunks behind it.
+			w.freezeWatermark()
 			return
 		}
 		w.watermark = next
