@@ -719,10 +719,10 @@ Persist `Checker.ResumeWatermark()`, never the chunker's traversal watermark.
 The watermark is not gated on a mismatch counter: optimistic reads mismatch
 routinely on a table taking writes and almost all of those resolve on retry, so
 gating on the counter would discard the watermark on essentially every real
-migration. What makes the prefix trustworthy instead is that a chunk is reported to the
-chunker only once it has resolved clean, so a chunk that was repaired, deferred
-as hot, or split parks the watermark below itself and a resumed run re-verifies
-from there. The published answer never moves backwards: a retried attempt, and
+migration. The checker gives feedback only for chunks verified clean by a read.
+On a fresh walk, a repaired, deferred, or split chunk stops the verified prefix
+before that range. Retiring a range already covered by a restored watermark
+does not roll back that progress. The published answer never moves backwards: a retried attempt, and
 the second pass within an attempt, both re-walk from the start of the table, and
 the further-along prefix stays valid because the change feed has been keeping it
 equal.

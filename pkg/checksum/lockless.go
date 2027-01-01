@@ -1905,6 +1905,7 @@ func (c *LocklessChecker) handleResult(res *workResult, enqueueRetry func(*retry
 		}
 		// Replace the unresolved parent with independently verified leaves.
 		// The parent is recorded as split, never as passed.
+		c.retireUnresolved(res)
 		c.cfg.Logger.Info("lockless checksum: splitting hot range", "chunk", res.item.chunk.String(), "depth", res.item.splitDepth+1, "children", len(res.children))
 		// Children are fresh, so enqueueRetry pushes each to the front; walk
 		// them backwards so they are read in key order.
@@ -1920,10 +1921,13 @@ func (c *LocklessChecker) handleResult(res *workResult, enqueueRetry func(*retry
 		c.recordResolvedChunk(res)
 		if !res.recopied {
 			c.feedbackResolved(res)
+		} else {
+			c.retireUnresolved(res)
 		}
 		return nil
 	}
 	if res.deferHot {
+		c.retireUnresolved(res)
 		if res.snapshot != nil {
 			c.cfg.Logger.Info("lockless checksum: unresolved snapshot deferred", "chunk", res.item.chunk.String(), "rows_remaining", len(res.snapshot.pending), "attempts", res.snapshot.attempts)
 		}
@@ -1944,6 +1948,7 @@ func (c *LocklessChecker) handleResult(res *workResult, enqueueRetry func(*retry
 	// known, forever, and the run would never return the divergence.
 	if res.permanent {
 		// Counted and logged by the worker; see reportPermanent.
+		c.retireUnresolved(res)
 		return res.divergenceError()
 	}
 	if res.snapshot != nil {
@@ -2012,37 +2017,18 @@ func (c *LocklessChecker) handleResult(res *workResult, enqueueRetry func(*retry
 	return nil
 }
 
-// feedbackResolved reports a resolved chunk to the chunker. It is the hinge the
-// resume watermark hangs on: the chunker's watermark tracker advances over the
-// contiguous prefix of chunks it has been given feedback for, so reporting a
-// chunk only once it has been READ-verified makes chunker.GetLowWatermark()
-// mean "every row below here was observed equal", which is exactly the evidence
-// a resumed run may skip. A chunk that was repaired, deferred as hot, or split
-// is deliberately never reported, so the watermark stops below it and a resume
-// re-verifies from there. (Reporting at read time, as this did before, advanced
-// the watermark over chunks that were still queued for retry.)
+// feedbackResolved reports a walked chunk only once a read verifies it
+// clean. Reporting it earlier would let a resume skip chunks queued for retry.
+// Split children were never dispatched by the chunker and must not count
+// toward its in-flight total.
 //
-// Only walked chunks are reported. Split children are synthetic ranges the
-// chunker never handed out, and feeding them back would corrupt its
-// bookkeeping; splitting therefore parks the watermark at the parent, which is
-// the conservative answer.
+// On a fresh walk, retiring an unresolved chunk stops the verified prefix
+// before that chunk. On resume, retiring a re-dispatched range does not
+// roll back progress already covered by the restored watermark.
 //
 // The duration and row count are the fresh-walk read's, carried on the entry,
 // so chunk sizing still sees the initial read rather than the slower retry
 // path — just delivered later.
-//
-// Withholding feedback has a cost inside the chunker's watermark tracker: a
-// chunk that is never fed back is never retired, so every chunk resolved after
-// it stays buffered in the tracker's out-of-order map until the next Reset, and
-// the tracker's in-flight count never returns to zero. The first repaired or
-// deferred range in a large table therefore makes the pass's tracker memory
-// O(remaining chunks), and chunker.IsRead() stays false for the rest of it.
-// Nothing reads IsRead() on the checksum chunker today — the runner status
-// block reads the copy chunker — but a future caller would be surprised. Both
-// are consequences of the tracker having one signal for "this chunk is done"
-// and "this chunk is verified"; separating them is tracked in block/spirit#1272
-// rather than done here, because the watermark meaning above is what this
-// change is for and it is correct as written.
 func (c *LocklessChecker) feedbackResolved(res *workResult) {
 	if res.item.splitDepth != 0 {
 		return
@@ -2052,6 +2038,16 @@ func (c *LocklessChecker) feedbackResolved(res *workResult) {
 		duration, rows = res.readDuration, res.newTgt.count
 	}
 	c.chunker.Feedback(res.item.chunk, duration, rows)
+}
+
+// retireUnresolved tells the chunker a walked chunk is finished without
+// advancing the verified-clean watermark. Split children are synthetic ranges
+// the chunker never handed out and are ignored.
+func (c *LocklessChecker) retireUnresolved(res *workResult) {
+	if res.item.splitDepth != 0 {
+		return
+	}
+	c.chunker.Retire(res.item.chunk)
 }
 
 // ResumeWatermark returns the verified-clean prefix of the table for the walk

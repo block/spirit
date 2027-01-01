@@ -198,6 +198,23 @@ func (m *multiChunker) Feedback(chunk *Chunk, duration time.Duration, actualRows
 	}
 }
 
+// Retire forwards chunk retirement to the appropriate chunker based on the chunk's table
+func (m *multiChunker) Retire(chunk *Chunk) {
+	if chunk == nil {
+		return
+	}
+	m.Lock()
+	defer m.Unlock()
+
+	for _, chunker := range m.chunkers {
+		tables := chunker.Tables()
+		if slices.Contains(tables, chunk.Table) {
+			chunker.Retire(chunk)
+			return
+		}
+	}
+}
+
 // Progress returns aggregate progress across all chunkers
 func (m *multiChunker) RowsCopied() uint64 {
 	m.Lock()

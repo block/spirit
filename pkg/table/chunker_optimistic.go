@@ -236,7 +236,7 @@ func (t *chunkerOptimistic) Next() (*Chunk, error) {
 	if err != nil {
 		return nil, err
 	}
-	t.chunkDispatched()
+	t.chunkDispatched(chunk)
 	return chunk, nil
 }
 
@@ -458,8 +458,7 @@ func (t *chunkerOptimistic) Reset() error {
 	t.finalChunkSent = false
 	t.chunkSize = StartingChunkSize
 	t.watermark = nil
-	t.lowerBoundWatermarkMap = make(map[string]*Chunk, 0)
-	t.inflightChunks = 0
+	t.resetWatermarkState()
 	t.chunkTimingInfo = []time.Duration{}
 	t.chunkPrefetchingEnabled = false
 	t.keyDensity.reset()
@@ -520,6 +519,18 @@ func (t *chunkerOptimistic) Feedback(chunk *Chunk, d time.Duration, actualRows u
 		return
 	}
 	t.feedbackTime(t.logger, d, t.maybeSwitchToPrefetch)
+}
+
+// Retire marks a previously-dispatched chunk as finished without advancing
+// the low watermark.
+func (t *chunkerOptimistic) Retire(chunk *Chunk) {
+	if chunk == nil {
+		return
+	}
+	t.Lock()
+	defer t.Unlock()
+	t.chunkFedBack()
+	t.retireChunk(chunk)
 }
 
 // recordKeyDensity feeds one completed chunk into the key-space density window
@@ -745,7 +756,7 @@ func (t *chunkerOptimistic) open() (err error) {
 	t.chunkPtr = NewNilDatum(t.Ti.keyDatums[0])
 	t.finalChunkSent = false
 	t.chunkSize = StartingChunkSize
-	t.inflightChunks = 0
+	t.resetWatermarkState()
 	t.keyDensity.reset()
 	t.lastDenseChunkSize = 0
 	t.prePrefetchChunkSize = 0
@@ -1014,7 +1025,7 @@ func (t *chunkerOptimistic) KeyBelowLowWatermark(key0 any) bool {
 	// A false return merely defers the key to a later flush; the cutover
 	// flush bypasses this filter entirely (see
 	// change.bufferedMap.flushMapLocked).
-	if t.finalChunkSent && t.allDispatchedChunksFedBack() {
+	if t.finalChunkSent && t.allDispatchedChunksFedBack() && !t.hasRetiredChunks() {
 		return true // we're done, so everything is below.
 	}
 	if t.watermark == nil || t.watermark.LowerBound == nil || t.watermark.UpperBound == nil {

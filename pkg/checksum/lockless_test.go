@@ -1621,6 +1621,38 @@ func TestLocklessStatsReportConfirmedDifferences(t *testing.T) {
 	require.Equal(t, uint64(1), c.Stats().ConfirmedDifferences)
 }
 
+func TestRetireUnresolvedWalkedChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result workResult
+		depth  int
+	}{
+		{"split parent", workResult{children: []*table.Chunk{{}, {}}}, 0},
+		{"deferred hot", workResult{deferHot: true}, 0},
+		{"permanent divergence", workResult{permanent: true}, 0},
+		{"deferred split child", workResult{deferHot: true}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunker := newWatermarkChunker(1)
+			c := newTestChecker(t, chunker, fastConfig(), nil)
+			chunk := chunker.Chunks()[0]
+			tc.result.item = &workItem{chunk: chunk, splitDepth: tc.depth}
+			err := c.handleResult(&tc.result, func(*retryEntry) {})
+			if tc.result.permanent {
+				require.ErrorIs(t, err, ErrPermanentDivergence)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Empty(t, chunker.GetFeedbackCalls())
+			if tc.depth == 0 {
+				require.Equal(t, []*table.Chunk{chunk}, chunker.GetRetiredChunks())
+			} else {
+				require.Empty(t, chunker.GetRetiredChunks())
+			}
+		})
+	}
+}
+
 // A chunk the checker repaired is not verified evidence. The repair happened
 // after the read that condemned it, so nothing has compared source and target
 // since; publishing it would let a resume skip a range no one has checked.
@@ -1650,6 +1682,7 @@ func TestRepairedChunkIsNotResumeEvidence(t *testing.T) {
 	for _, fb := range chunker.GetFeedbackCalls() {
 		require.NotSame(t, bad, fb.Chunk)
 	}
+	require.Equal(t, []*table.Chunk{bad}, chunker.GetRetiredChunks(), "the repaired chunk must be retired without advancing the watermark")
 	wm, err := c.ResumeWatermark()
 	require.NoError(t, err)
 	require.Empty(t, wm, "the repaired chunk is the first, so no prefix is verified")

@@ -44,6 +44,13 @@ type Chunk struct {
 	// reports, and the two are interchangeable for density purposes because an
 	// empty chunk's affected-row count is zero too.
 	SourceRows uint64
+
+	// dispatchSeq is a monotonically increasing sequence number assigned by
+	// watermarkTracker.chunkDispatched when Next() hands out this chunk.
+	// Transient and absent from checkpoint JSON; used to evict/discard chunks
+	// dispatched after an out-of-order retired chunk without comparing key
+	// collations.
+	dispatchSeq uint64
 }
 
 // Boundary is used by chunk for lower or upper boundary

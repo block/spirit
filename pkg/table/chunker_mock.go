@@ -47,6 +47,7 @@ type MockChunker struct {
 	// feedbackCalls and counts itself in resets, so a test can see what
 	// happened across passes.
 	feedbackCalls []FeedbackCall
+	retiredChunks []*Chunk
 	nextCalls     int
 	progressCalls int
 	resets        int
@@ -322,6 +323,22 @@ func (m *MockChunker) Feedback(chunk *Chunk, duration time.Duration, actualRows 
 		Timestamp:  time.Now(),
 	})
 	m.rowsCopied += actualRows
+}
+
+func (m *MockChunker) Retire(chunk *Chunk) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.retiredChunks = append(m.retiredChunks, chunk)
+}
+
+func (m *MockChunker) GetRetiredChunks() []*Chunk {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	out := make([]*Chunk, len(m.retiredChunks))
+	copy(out, m.retiredChunks)
+	return out
 }
 
 // KeyAboveHighWatermark returns true if the given key is above the current watermark

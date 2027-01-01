@@ -79,7 +79,7 @@ func (t *chunkerComposite) Next() (*Chunk, error) {
 	if err != nil {
 		return nil, err
 	}
-	t.chunkDispatched()
+	t.chunkDispatched(chunk)
 	return chunk, nil
 }
 
@@ -327,8 +327,7 @@ func (t *chunkerComposite) Reset() error {
 	t.finalChunkSent = false
 	t.chunkSize = StartingChunkSize
 	t.watermark = nil
-	t.lowerBoundWatermarkMap = make(map[string]*Chunk, 0)
-	t.inflightChunks = 0
+	t.resetWatermarkState()
 	t.chunkTimingInfo = []time.Duration{}
 
 	// Reset progress tracking
@@ -368,6 +367,18 @@ func (t *chunkerComposite) Feedback(chunk *Chunk, d time.Duration, actualRows ui
 		return
 	}
 	t.feedbackTime(t.logger, d, nil)
+}
+
+// Retire marks a previously-dispatched chunk as finished without advancing
+// the low watermark.
+func (t *chunkerComposite) Retire(chunk *Chunk) {
+	if chunk == nil {
+		return
+	}
+	t.Lock()
+	defer t.Unlock()
+	t.chunkFedBack()
+	t.retireChunk(chunk)
 }
 
 // GetLowWatermark returns the highest known value that has been safely copied,
@@ -421,7 +432,7 @@ func (t *chunkerComposite) open() (err error) {
 	}
 	t.finalChunkSent = false
 	t.chunkSize = StartingChunkSize
-	t.inflightChunks = 0
+	t.resetWatermarkState()
 	t.checkpointHighPtr = Datum{} // reset checkpoint high pointer
 
 	// Initialize progress tracking
@@ -597,7 +608,7 @@ func (t *chunkerComposite) KeyBelowLowWatermark(key0 any) bool {
 	// A false return merely defers the key to a later flush; the cutover
 	// flush bypasses this filter entirely (see
 	// change.bufferedMap.flushMapLocked).
-	if t.finalChunkSent && t.allDispatchedChunksFedBack() {
+	if t.finalChunkSent && t.allDispatchedChunksFedBack() && !t.hasRetiredChunks() {
 		return true
 	}
 

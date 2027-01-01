@@ -73,7 +73,13 @@ type Chunker interface {
 	MarkRead() error
 	Close() error
 	Next() (*Chunk, error)
+	// Complete each dispatched chunk exactly once with Feedback or Retire.
+	// Both decrement the in-flight count checked by MarkRead.
 	Feedback(chunk *Chunk, duration time.Duration, actualRows uint64)
+	// Retire finishes a chunk without advancing the low watermark. Use it
+	// when the chunk was not verified clean so the tracker can discard
+	// later results instead of buffering them for the rest of the pass.
+	Retire(chunk *Chunk)
 	Progress() (rowsRead uint64, chunksCopied uint64, totalRowsExpected uint64)
 	// RowsCopied returns the number of rows the applier has actually settled,
 	// summed from the actualRows reported to Feedback. It is deliberately not
